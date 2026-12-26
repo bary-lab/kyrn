@@ -1,0 +1,48 @@
+// Industrial Assembly 7: Drafted Die-Cast Poppet Valve & Helical Compression Spring
+// Showcases:
+// - True analytic `draft(angle=4deg)` tapered die-cast valve turret (`CONICAL_SURFACE`)
+// - Unified axisymmetric `Plane-Cone` exact `TOROIDAL_SURFACE` rim fillet (r=2.5mm)
+// - True 3D zero-twist NURBS helical compression spring (`helix`, 4.5 turns, Brass)
+// - Machined Steel conical poppet plunger with stem & flanged spring cap
+// - Anodized Blue aluminum lower spring seat collar
+// - Full multi-body STEP AP242 + zero-clash B-Rep verification
+
+// 1. Drafted Die-Cast Poppet Valve Body (Aluminum 6061)
+let base_flange = box(w=58mm, d=58mm, h=8mm, centered=false, at=(-29mm, -29mm, 0))
+  | edges(parallel="z", outer=true) | fillet(r=8mm)
+  | edges(on_face="top", outer=true) | chamfer(d=1.0mm)
+
+let drafted_turret = cylinder(d=40mm, h=28mm, at=(0, 0, 8mm))
+  | draft(angle=4deg, neutral_z=8mm)
+  | edges(on_face="top", outer=true) | fillet(r=2.5mm)
+
+let valve_body = base_flange
+  | union(drafted_turret)
+  | hole(at=(0, 0, 36mm), axis="-z", d=14mm, depth="through", cbore_d=26mm, cbore_depth=26mm)
+  | pattern_circular(count=4, axis="z", angle=360deg) {
+        hole(at=(21mm, 21mm, 8mm), axis="-z", d=5.2mm, depth="through")
+    }
+
+// 2. Precision 4.5-Turn Helical Compression Spring (Brass, exact NURBS helical sweep)
+let comp_spring = helix(r=10.2mm, pitch=5.0mm, turns=4.5, wire_r=1.35mm)
+  | translate(0, 0, 14.5mm)
+
+// 3. Lower Spring Seat Retainer Collar (Anodized Blue Aluminum, seated at z=10.1..13.1mm)
+let seat_collar = cylinder(d=25.4mm, h=3.0mm, at=(0, 0, 10.1mm))
+  | hole(at=(0, 0, 13.1mm), axis="-z", d=15.0mm, depth="through")
+
+// 4. Machined Poppet Valve Plunger (Machined Steel, stem inside spring + upper cap resting above spring)
+let plunger_stem = cylinder(d=8.4mm, h=46mm, at=(0, 0, -6mm))
+  | edges(on_face="bottom", outer=true) | chamfer(d=1.2mm, angle=35deg)
+let plunger_cap = cylinder(d=24.4mm, h=6.5mm, at=(0, 0, 39.0mm))
+  | edges(on_face="top", outer=true) | chamfer(d=1.8mm, angle=35deg)
+let poppet_plunger = plunger_stem
+  | union(plunger_cap)
+  | edges(kind="circle", convex=false, z=39.0mm) | fillet(r=1.2mm)
+
+assembly helical_spring_valve_assembly {
+    instance(valve_body,     name="drafted_valve_body",   material="aluminum")
+    instance(seat_collar,    name="spring_seat_collar",   material="blue")
+    instance(comp_spring,    name="compression_spring",   material="brass")
+    instance(poppet_plunger, name="poppet_valve_plunger", material="steel")
+}

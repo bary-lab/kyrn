@@ -316,8 +316,10 @@ fn render_assembly_meshes(
         Vec3::new(0.74, 0.44, 0.36), // Terracotta (Housing)
         Vec3::new(0.42, 0.58, 0.76), // Blueprint steel-blue (Sun Gear)
         Vec3::new(0.80, 0.66, 0.32), // Warm brass-ochre (Planet Gears)
-        Vec3::new(0.46, 0.70, 0.54), // Sage engineering green (Carrier/Shaft)
-        Vec3::new(0.68, 0.50, 0.72), // Muted plum
+        Vec3::new(0.46, 0.70, 0.54), // Sage engineering green (Plunger / Carrier)
+        Vec3::new(0.66, 0.48, 0.72), // Muted plum (Planet 3)
+        Vec3::new(0.36, 0.64, 0.68), // Precision teal (Input Shaft)
+        Vec3::new(0.50, 0.60, 0.82), // Anodized cobalt (Carrier Plate)
     ];
 
     let mut all_cut_segs_3d: Vec<(Vec3, Vec3)> = Vec::new();

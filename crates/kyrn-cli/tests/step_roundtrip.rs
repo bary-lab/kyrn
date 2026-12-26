@@ -181,3 +181,44 @@ fn test_multi_body_assembly_dsl_step_roundtrip_and_clash_audit() {
         assert!(err < 1e-5, "Body {} STEP roundtrip vol err {err:.2e}", part.name);
     }
 }
+
+#[test]
+fn test_industrial_assemblies_6_and_7_zero_clash_and_step_roundtrip() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest_dir.parent().unwrap().parent().unwrap();
+    for (rel, exp_bodies) in [
+        ("examples/06_planetary_gearbox_assembly.kyrn", 7usize),
+        ("examples/07_helical_spring_valve_assembly.kyrn", 4usize),
+    ] {
+        let src = fs::read_to_string(root.join(rel)).expect("read assembly");
+        let out = eval_script(&src).expect("eval assembly");
+        let asm = out.assembly.expect("expected Assembly");
+        assert_eq!(asm.parts.len(), exp_bodies, "{rel}: body count mismatch");
+        assert!(
+            !asm.has_hard_clash(),
+            "{rel}: unexpected hard clash: {:?}",
+            asm.check_clashes()
+        );
+        let refs: Vec<(&str, &kyrn_brep::BRep)> = asm
+            .parts
+            .iter()
+            .map(|p| (p.name.as_str(), &p.brep))
+            .collect();
+        let step = export_step_assembly(&refs, &asm.name, StepSchema::Ap242);
+        let audit = validate_step(&step);
+        assert!(audit.valid_iso_10303_21, "{rel}: STEP invalid: {:?}", audit.issues);
+        assert_eq!(audit.faceted_breps, 0);
+        assert_eq!(audit.manifold_solid_breps, exp_bodies);
+        let imp = import_step(&step).expect("import assembly STEP");
+        assert_eq!(imp.solids.len(), exp_bodies);
+        for (idx, part) in asm.parts.iter().enumerate() {
+            let sid = SolidId(idx);
+            let t = imp.validate(Some(sid));
+            assert!(t.valid, "{rel} body {} invalid after STEP import: {:?}", part.name, t.issues);
+            let mp0 = part.brep.mass_properties(Some(SolidId(0)));
+            let mp1 = imp.mass_properties(Some(sid));
+            let err = (mp1.volume - mp0.volume).abs() / mp0.volume;
+            assert!(err < 1e-4, "{rel} body {} STEP vol err {err:.2e}", part.name);
+        }
+    }
+}

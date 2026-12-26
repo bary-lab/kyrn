@@ -325,6 +325,21 @@ pub(crate) fn tessellate_face_uv(
         }
     }
 
+    // Fast-path O(N) exact conformal structured UV grid for untrimmed rectangular curved patches
+    // (lofts, sweeps, multi-turn helical springs, gears, cylinders, cones, spheres, tori)!
+    // Guarantees zero T-junctions on all 4 shared boundary chains and zero chord-cutting even on
+    // high-aspect-ratio multi-turn NURBS helices!
+    if !matches!(surface, Surface::Plane { .. }) && holes.is_empty() {
+        if let Some(mut grid_mesh) = try_tessellate_rect_uv_grid(surface, &outer, cfg) {
+            if !same_sense {
+                for tri in &mut grid_mesh.tris {
+                    tri.swap(1, 2);
+                }
+            }
+            return grid_mesh;
+        }
+    }
+
     // Merge holes into outer boundary via visibility bridges (Eberly algorithm)
     let merged = merge_holes_into_outer(&outer, &holes);
     let mut uvs = merged.clone();
@@ -463,9 +478,188 @@ fn compute_uv_steps(surface: &Surface, outer: &[Vec2], cfg: TessellationConfig) 
             (ang_u.max(0.06), ang_v.max(0.06))
         }
         Surface::Extruded { .. } => (du / 8.0, dv),
-        Surface::Revolved { .. } | Surface::Nurbs(_) => (du / 10.0, dv / 10.0),
+        Surface::Revolved { .. } => (du / 12.0, dv / 12.0),
+        Surface::Nurbs(ns) => {
+            let nu_ctrl = ns.ctrl_pts.len();
+            let nv_ctrl = ns.ctrl_pts.first().map(|r| r.len()).unwrap_or(2);
+            let su = (nu_ctrl.saturating_mul(2)).clamp(10, 160) as f64;
+            let sv = (nv_ctrl.saturating_mul(2)).clamp(10, 160) as f64;
+            (du / su, dv / sv)
+        }
         Surface::Plane { .. } => (du, dv),
     }
+}
+
+/// Exact edge-conformal O(nu * nv) structured UV triangulation for untrimmed rectangular curved faces.
+/// Connects the 4 exact boundary chains of `outer` (which already match adjacent faces' shared edge
+/// discretizations bit-for-bit) to a regular interior `(nu-1) x (nv-1)` grid via strictly-CCW
+/// trapezoid strips — zero T-junctions, zero crossing chords, and instant even for 160-step helices!
+fn try_tessellate_rect_uv_grid(
+    surface: &Surface,
+    outer: &[Vec2],
+    cfg: TessellationConfig,
+) -> Option<FaceUvMesh> {
+    if outer.len() < 4 {
+        return None;
+    }
+    let mut min_u = f64::INFINITY;
+    let mut max_u = f64::NEG_INFINITY;
+    let mut min_v = f64::INFINITY;
+    let mut max_v = f64::NEG_INFINITY;
+    for &p in outer {
+        min_u = min_u.min(p.x);
+        max_u = max_u.max(p.x);
+        min_v = min_v.min(p.y);
+        max_v = max_v.max(p.y);
+    }
+    let du = max_u - min_u;
+    let dv = max_v - min_v;
+    if du < 1e-7 || dv < 1e-7 {
+        return None;
+    }
+    let tol_u = du * 1e-3 + 1e-5;
+    let tol_v = dv * 1e-3 + 1e-5;
+
+    // Verify EVERY boundary vertex lies strictly on one of the 4 sides of [min_u, max_u] x [min_v, max_v]
+    for &p in outer {
+        let on_l = (p.x - min_u).abs() <= tol_u;
+        let on_r = (p.x - max_u).abs() <= tol_u;
+        let on_b = (p.y - min_v).abs() <= tol_v;
+        let on_t = (p.y - max_v).abs() <= tol_v;
+        if !(on_l || on_r || on_b || on_t) {
+            return None;
+        }
+    }
+
+    // Collect the 4 boundary chains with their indices into `outer`
+    let mut bot: Vec<(f64, usize)> = Vec::new();
+    let mut top: Vec<(f64, usize)> = Vec::new();
+    let mut left: Vec<(f64, usize)> = Vec::new();
+    let mut right: Vec<(f64, usize)> = Vec::new();
+    for (idx, &p) in outer.iter().enumerate() {
+        if (p.y - min_v).abs() <= tol_v {
+            bot.push((p.x, idx));
+        }
+        if (p.y - max_v).abs() <= tol_v {
+            top.push((p.x, idx));
+        }
+        if (p.x - min_u).abs() <= tol_u {
+            left.push((p.y, idx));
+        }
+        if (p.x - max_u).abs() <= tol_u {
+            right.push((p.y, idx));
+        }
+    }
+    bot.sort_by(|a, b| a.0.total_cmp(&b.0));
+    top.sort_by(|a, b| a.0.total_cmp(&b.0));
+    left.sort_by(|a, b| a.0.total_cmp(&b.0));
+    right.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    // Must have all 4 corners properly anchored
+    if bot.len() < 2 || top.len() < 2 || left.len() < 2 || right.len() < 2 {
+        return None;
+    }
+    if bot[0].1 != left[0].1
+        || bot.last()?.1 != right[0].1
+        || top[0].1 != left.last()?.1
+        || top.last()?.1 != right.last()?.1
+    {
+        return None;
+    }
+
+    let (u_step, v_step) = compute_uv_steps(surface, outer, cfg);
+    let nu_step = ((du / u_step).ceil() as usize).clamp(2, 180);
+    let nv_step = ((dv / v_step).ceil() as usize).clamp(2, 180);
+    // Match boundary sampling density on high-resolution curved borders (e.g. helical seam edges!)
+    let nu = nu_step.max((bot.len().max(top.len()) - 1).min(180)).max(2);
+    let nv = nv_step.max((left.len().max(right.len()) - 1).min(180)).max(2);
+
+    // Start `uvs` with the exact `outer` boundary vertices (preserving exact indices 0..outer.len())
+    let mut uvs: Vec<Vec2> = outer.to_vec();
+    let mut tris: Vec<[usize; 3]> = Vec::with_capacity(nu * nv * 2 + outer.len() * 2);
+
+    // Build regular interior grid `(nu - 1) x (nv - 1)` strictly inside `(min_u, max_u) x (min_v, max_v)`
+    let ni_u = nu - 1;
+    let ni_v = nv - 1;
+    let grid_base = uvs.len();
+    for j in 0..ni_v {
+        let v = min_v + dv * ((j + 1) as f64) / (nv as f64);
+        for i in 0..ni_u {
+            let u = min_u + du * ((i + 1) as f64) / (nu as f64);
+            uvs.push(Vec2::new(u, v));
+        }
+    }
+    let gidx = |i: usize, j: usize| -> usize { grid_base + j * ni_u + i };
+
+    // 1. Interior grid quads (strictly UV-CCW)
+    for j in 0..(ni_v - 1) {
+        for i in 0..(ni_u - 1) {
+            let a = gidx(i, j);
+            let b = gidx(i + 1, j);
+            let c = gidx(i + 1, j + 1);
+            let d = gidx(i, j + 1);
+            tris.push([a, b, c]);
+            tris.push([a, c, d]);
+        }
+    }
+
+    // Helper: monotonically stitch an outer chain (increasing coord) against a parallel inner chain
+    // such that `(outer_a, outer_b, inner)` is UV-CCW when `flip == false`, or reversed when `flip == true`.
+    let stitch_strip = |tris: &mut Vec<[usize; 3]>,
+                        outer_chain: &[(f64, usize)],
+                        inner_chain: &[(f64, usize)],
+                        flip: bool| {
+        let mut oi = 0usize;
+        let mut ii = 0usize;
+        while oi + 1 < outer_chain.len() || ii + 1 < inner_chain.len() {
+            let adv_outer = if oi + 1 >= outer_chain.len() {
+                false
+            } else if ii + 1 >= inner_chain.len() {
+                true
+            } else {
+                outer_chain[oi + 1].0 <= inner_chain[ii + 1].0
+            };
+            let t = if adv_outer {
+                let tri = [outer_chain[oi].1, outer_chain[oi + 1].1, inner_chain[ii].1];
+                oi += 1;
+                tri
+            } else {
+                let tri = [outer_chain[oi].1, inner_chain[ii + 1].1, inner_chain[ii].1];
+                ii += 1;
+                tri
+            };
+            if flip {
+                tris.push([t[0], t[2], t[1]]);
+            } else {
+                tris.push(t);
+            }
+        }
+    };
+
+    // 2. Stitch all 4 border trapezoid strips!
+    let inner_bot: Vec<(f64, usize)> = (0..ni_u)
+        .map(|i| (uvs[gidx(i, 0)].x, gidx(i, 0)))
+        .collect();
+    let inner_top: Vec<(f64, usize)> = (0..ni_u)
+        .map(|i| (uvs[gidx(i, ni_v - 1)].x, gidx(i, ni_v - 1)))
+        .collect();
+    let inner_left: Vec<(f64, usize)> = (0..ni_v)
+        .map(|j| (uvs[gidx(0, j)].y, gidx(0, j)))
+        .collect();
+    let inner_right: Vec<(f64, usize)> = (0..ni_v)
+        .map(|j| (uvs[gidx(ni_u - 1, j)].y, gidx(ni_u - 1, j)))
+        .collect();
+
+    // Bottom: outer is below inner (v_out < v_in), u increases -> (bot[i], bot[i+1], in) is CCW!
+    stitch_strip(&mut tris, &bot, &inner_bot, false);
+    // Top: outer is above inner (v_out > v_in), u increases -> flip for CCW!
+    stitch_strip(&mut tris, &top, &inner_top, true);
+    // Right: outer is right of inner (u_out > u_in), v increases -> (right[i], right[i+1], in) is CCW!
+    stitch_strip(&mut tris, &right, &inner_right, false);
+    // Left: outer is left of inner (u_out < u_in), v increases -> flip for CCW!
+    stitch_strip(&mut tris, &left, &inner_left, true);
+
+    Some(FaceUvMesh { uvs, tris })
 }
 
 fn dedup_ring(pts: &[Vec2]) -> Vec<Vec2> {
