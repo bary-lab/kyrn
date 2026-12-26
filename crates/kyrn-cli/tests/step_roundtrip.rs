@@ -1,0 +1,74 @@
+//! End-to-End ISO-10303-21 STEP AP214 & AP242 Export -> Import Round-Trip Verification
+//! across ALL 4 industrial mechanical parts (including PLANE, CYLINDRICAL_SURFACE,
+//! CONICAL_SURFACE, TOROIDAL_SURFACE, and B_SPLINE_SURFACE_WITH_KNOTS!).
+
+use kyrn_brep::SolidId;
+use kyrn_dsl::eval_script;
+use kyrn_io::{export_step, import_step, validate_step, StepSchema};
+use std::fs;
+use std::path::Path;
+
+#[test]
+fn test_step_ap242_and_ap214_exact_roundtrip_all_4_industrial_parts() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest_dir.parent().unwrap().parent().unwrap();
+    let examples = [
+        "examples/01_servo_motor_flange.kyrn",
+        "examples/02_planetary_gearbox_housing.kyrn",
+        "examples/03_swept_fluid_valve_block.kyrn",
+        "examples/04_heatsink_fin_enclosure.kyrn",
+    ];
+
+    for rel_path in examples {
+        let full = root.join(rel_path);
+        let src = fs::read_to_string(&full).expect("read example");
+        let out = eval_script(&src).expect("eval example");
+        let topo_orig = out.solid.validate(Some(SolidId(0)));
+        assert!(
+            topo_orig.valid,
+            "{rel_path}: original solid invalid: {:?}",
+            topo_orig.issues
+        );
+        let mp_orig = out.solid.mass_properties(Some(SolidId(0)));
+
+        for schema in [StepSchema::Ap242, StepSchema::Ap214] {
+            let step_txt = export_step(&out.solid, Some(SolidId(0)), &out.part_name, schema);
+            let audit = validate_step(&step_txt);
+            assert!(
+                audit.valid_iso_10303_21,
+                "{rel_path} ({schema:?}): STEP audit invalid: {:?}",
+                audit.issues
+            );
+            assert_eq!(audit.faceted_breps, 0);
+
+            let imported = import_step(&step_txt)
+                .unwrap_or_else(|e| panic!("{rel_path} ({schema:?}): STEP import failed: {e}"));
+            let topo_imp = imported.validate(Some(SolidId(0)));
+            assert!(
+                topo_imp.valid,
+                "{rel_path} ({schema:?}): imported B-Rep invalid: {:?}",
+                topo_imp.issues
+            );
+            assert_eq!(topo_imp.vertices, topo_orig.vertices, "{rel_path}: vertex mismatch");
+            assert_eq!(topo_imp.edges, topo_orig.edges, "{rel_path}: edge mismatch");
+            assert_eq!(topo_imp.faces, topo_orig.faces, "{rel_path}: face mismatch");
+            assert_eq!(topo_imp.genus, topo_orig.genus, "{rel_path}: genus mismatch");
+
+            let mp_imp = imported.mass_properties(Some(SolidId(0)));
+            let vol_err = (mp_imp.volume - mp_orig.volume).abs() / mp_orig.volume;
+            let area_err = (mp_imp.surface_area - mp_orig.surface_area).abs() / mp_orig.surface_area;
+            assert!(
+                vol_err < 1e-5,
+                "{rel_path} ({schema:?}): STEP roundtrip volume error {vol_err:.2e} (orig={}, imp={})",
+                mp_orig.volume,
+                mp_imp.volume
+            );
+            assert!(
+                area_err < 1e-5,
+                "{rel_path} ({schema:?}): STEP roundtrip area error {area_err:.2e} (orig={}, imp={})",
+                mp_orig.surface_area,
+                mp_imp.surface_area
+            );
+        }
+    }
+}

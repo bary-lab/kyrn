@@ -138,3 +138,12 @@ Tracking every autonomous local milestone (`v0.1.0` → `v1.0.0` → `v2.0.0` �
   - `kyrn-dsl/src/eval.rs`: Wired full 2D parametric constraint directives into `.kyrn` `sketch { ... }` blocks (`arc`, `coincident`, `horizontal`, `vertical`, `equal_length`, `equal_radius`, `midpoint`, `symmetric_x/y/line`, `point_on_line`, `point_on_circle`, `horizontal_dist`, `vertical_dist`, `concentric`, `tangent_circles`, `tangent` line-to-arc, `radius` for arcs, `construction=true`) and stored solved sketch SVG previews in `EvalOutput::sketch_svgs`. Verified full constrained tangent-arc mechanical rocker-link (`max_residual < 1e-8`, exact stadium extrusion volume `< 1e-5`, genus 2).
   - `kyrn-cli/src/main.rs`: Added `kyrn sketch <file.kyrn> [--svg out.svg]` subcommand printing DOF, status, Jacobian rank, max residual, and exporting sketch SVG.
 - **Checks:** `RUSTFLAGS="-D warnings" cargo test --workspace` — 39/39 passed, zero warnings.
+
+
+## v1.5.0 — Exact Analytic ISO-10303-21 STEP AP214/AP242 B-Rep Importer & Round-Trip Proof (`kyrn-io`, `kyrn-cli`)
+- **Deliverables:**
+  - `kyrn-io/src/step_import.rs`: Zero-dependency ISO-10303-21 Part 21 AST parser and exact B-Rep geometry/topology loader (`import_step`) reconstructing `MANIFOLD_SOLID_BREP`, `CLOSED_SHELL`, `ADVANCED_FACE`, `PLANE`, `CYLINDRICAL_SURFACE`, `CONICAL_SURFACE`, `SPHERICAL_SURFACE`, `TOROIDAL_SURFACE`, `SURFACE_OF_LINEAR_EXTRUSION`, `SURFACE_OF_REVOLUTION`, `B_SPLINE_SURFACE_WITH_KNOTS`, complex `RATIONAL_B_SPLINE_SURFACE`, `LINE`, `CIRCLE`, `ELLIPSE`, `B_SPLINE_CURVE_WITH_KNOTS`, and complex `RATIONAL_B_SPLINE_CURVE`.
+  - `kyrn-io/src/step.rs`: Fixed genuine ISO-10303-42 `CONICAL_SURFACE` normal-sense bug caught by the round-trip importer (`frame.flipped()` + `semi_angle.abs()` preserves exact natural outward normal `rad*cos(a) - z*sin(a)`, requiring `flip_sense = false`).
+  - `kyrn-cli/src/main.rs`: Upgraded `kyrn inspect` to accept `.step`/`.stp` files directly via `import_step` and compute live STEP round-trip volume error on `--step-audit`.
+  - `crates/kyrn-cli/tests/step_roundtrip.rs`: Proved exact AP242 **and** AP214 STEP export → import round-trip invariance (`VALID & WATERTIGHT`, identical `V/E/F/G`, `< 1e-5` volume & surface area delta) across all 4 industrial parts!
+- **Checks:** `RUSTFLAGS="-D warnings" cargo test --workspace` — 41/41 passed, zero warnings.

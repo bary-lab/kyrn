@@ -232,7 +232,8 @@ impl StepWriter {
                 semi_angle,
             } => {
                 // ISO 10303-42 requires CONICAL_SURFACE semi_angle >= 0!
-                // If semi_angle < 0, flip Z axis (-z, -y) so cone expands along new +Z and flip face same_sense.
+                // If semi_angle < 0, flip Z axis (-z, -y) and negate semi_angle: the 3D surface AND
+                // its natural outward normal `rad*cos(a) - z*sin(a)` remain IDENTICAL (`flip_sense = false`)!
                 if *semi_angle < 0.0 {
                     let flipped = frame.flipped();
                     let ax = self.axis2(flipped);
@@ -242,7 +243,7 @@ impl StepWriter {
                             radius,
                             semi_angle.abs()
                         )),
-                        true,
+                        false,
                     )
                 } else {
                     let ax = self.axis2(*frame);

@@ -8,7 +8,7 @@ use kyrn_brep::{SolidId, TessellationConfig};
 use kyrn_dsl::eval_script;
 use kyrn_io::{
     export_3mf, export_dxf, export_glb, export_step, export_stl_binary, export_svg_4view,
-    validate_step, StepSchema,
+    import_step, validate_step, StepSchema,
 };
 use std::env;
 use std::fs;
@@ -354,17 +354,38 @@ fn cmd_render(args: &[String]) -> Result<(), String> {
 
 fn cmd_inspect(args: &[String]) -> Result<(), String> {
     if args.is_empty() {
-        return Err("Usage: kyrn inspect <file.kyrn> [--step-audit]".to_string());
+        return Err("Usage: kyrn inspect <file.kyrn|file.step> [--step-audit]".to_string());
     }
-    let src = load_script(&args[0])?;
-    let out = eval_script(&src)?;
-    let fids = out.solid.solid_faces(SolidId(0));
+    let path = &args[0];
+    let (part_name, solid) = if path.ends_with(".step") || path.ends_with(".stp") {
+        let step_txt = load_script(path)?;
+        let audit = validate_step(&step_txt);
+        let brep = import_step(&step_txt)?;
+        let topo = brep.validate(Some(SolidId(0)));
+        let mp = brep.mass_properties(Some(SolidId(0)));
+        println!(
+            "STEP Import '{}': valid_iso={} entities={} FACETED_BREP={} | B-Rep valid={} V={} E={} F={} G={} vol={:.3} mm3",
+            path, audit.valid_iso_10303_21, audit.total_entities, audit.faceted_breps,
+            topo.valid, topo.vertices, topo.edges, topo.faces, topo.genus, mp.volume
+        );
+        let name = brep
+            .solids
+            .first()
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| path.clone());
+        (name, brep)
+    } else {
+        let src = load_script(path)?;
+        let out = eval_script(&src)?;
+        (out.part_name, out.solid)
+    };
+    let fids = solid.solid_faces(SolidId(0));
     println!("Part '{}' — {} faces, {} edges, {} vertices",
-        out.part_name, fids.len(), out.solid.edges.len(), out.solid.vertices.len());
+        part_name, fids.len(), solid.edges.len(), solid.vertices.len());
     for fid in fids {
-        let f = &out.solid.faces[fid.0];
-        let (u, v, pt) = out.solid.face_interior_sample(fid);
-        let n = out.solid.face_normal(fid, u, v);
+        let f = &solid.faces[fid.0];
+        let (u, v, pt) = solid.face_interior_sample(fid);
+        let n = solid.face_normal(fid, u, v);
         println!(
             "  F{:02}: {:10} role={:14} pt=({:6.2},{:6.2},{:6.2}) n=({:5.2},{:5.2},{:5.2}) loops=1+{}",
             fid.0,
@@ -376,10 +397,16 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
         );
     }
     if args.iter().any(|a| a == "--step-audit") {
-        let step = export_step(&out.solid, Some(SolidId(0)), &out.part_name, StepSchema::Ap242);
+        let step = export_step(&solid, Some(SolidId(0)), &part_name, StepSchema::Ap242);
         let a = validate_step(&step);
-        println!("\nSTEP AP242 Audit: valid={} entities={} dangling={} FACETED_BREP={} surfaces={:?}",
-            a.valid_iso_10303_21, a.total_entities, a.dangling_refs, a.faceted_breps, a.surface_counts);
+        let rt = import_step(&step)?;
+        let mp0 = solid.mass_properties(Some(SolidId(0)));
+        let mp1 = rt.mass_properties(Some(SolidId(0)));
+        let rel = (mp1.volume - mp0.volume).abs() / mp0.volume.max(1e-9);
+        println!(
+            "\nSTEP AP242 Audit: valid={} entities={} dangling={} FACETED_BREP={} roundtrip_vol_err={:.2e} surfaces={:?}",
+            a.valid_iso_10303_21, a.total_entities, a.dangling_refs, a.faceted_breps, rel, a.surface_counts
+        );
     }
     Ok(())
 }
