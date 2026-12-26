@@ -11,9 +11,10 @@ use kyrn_brep::{FaceId, SolidId, TessellationConfig};
 use kyrn_dsl::eval_script;
 use kyrn_geom::Surface;
 use kyrn_io::{
-    export_3mf, export_dxf, export_glb, export_step, export_stl_binary, export_svg_4view,
-    StepSchema,
+    export_3mf, export_dxf, export_glb, export_step, export_step_assembly, export_stl_binary,
+    export_svg_4view, StepSchema,
 };
+use kyrn_ops::ClashStatus;
 use kyrn_sketch::{Constraint, Sketch};
 use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
@@ -103,7 +104,16 @@ fn dispatch_tool(tool: &str, args: Option<&Json>) -> Result<String, String> {
                 StepSchema::Ap214
             };
             if let Some(p) = args.get("step_path").and_then(|v| v.as_str()) {
-                let s = export_step(&out.solid, Some(SolidId(0)), &out.part_name, schema);
+                let s = if let Some(ref asm) = out.assembly {
+                    let refs: Vec<(&str, &kyrn_brep::BRep)> = asm
+                        .parts
+                        .iter()
+                        .map(|pt| (pt.name.as_str(), &pt.brep))
+                        .collect();
+                    export_step_assembly(&refs, &asm.name, schema)
+                } else {
+                    export_step(&out.solid, Some(SolidId(0)), &out.part_name, schema)
+                };
                 std::fs::write(p, s).map_err(|e| e.to_string())?;
                 exported.push(format!("step:{p}"));
             }
@@ -180,6 +190,26 @@ fn dispatch_tool(tool: &str, args: Option<&Json>) -> Result<String, String> {
                 .and_then(|v| v.as_f64())
                 .unwrap_or(1.5);
             let out = eval_script(script)?;
+            if let Some(ref asm) = out.assembly {
+                let (total_vol, total_mass, com) = asm.mass_summary();
+                let clashes = asm.check_clashes();
+                let hard = clashes
+                    .iter()
+                    .filter(|c| c.status == ClashStatus::HardClash)
+                    .count();
+                return Ok(format!(
+                    r#"{{"assembly":"{}","bodies":{},"total_volume_mm3":{:.3},"total_mass_g":{:.3},"centroid_mm":[{:.3},{:.3},{:.3}],"hard_clashes":{},"checked_pairs":{}}}"#,
+                    escape_str(&asm.name),
+                    asm.parts.len(),
+                    total_vol,
+                    total_mass,
+                    com.x,
+                    com.y,
+                    com.z,
+                    hard,
+                    clashes.len()
+                ));
+            }
             let audit =
                 run_engineering_audit(&out.solid, Some(SolidId(0)), &out.part_name, material, min_wall);
             Ok(audit.to_json())
@@ -207,7 +237,34 @@ fn dispatch_tool(tool: &str, args: Option<&Json>) -> Result<String, String> {
                     _ => kyrn_render::MaterialPreset::Aluminum6061,
                 };
                 let out = eval_script(script)?;
-                let img = if quad {
+                let img = if let Some(ref asm) = out.assembly {
+                    let render_parts: Vec<(&str, &kyrn_brep::BRep, kyrn_render::MaterialPreset)> =
+                        asm.parts
+                            .iter()
+                            .map(|p| {
+                                let pm = match p.material.to_ascii_lowercase().as_str() {
+                                    "steel" => kyrn_render::MaterialPreset::MachinedSteel,
+                                    "titanium" => kyrn_render::MaterialPreset::Titanium,
+                                    "blue" => kyrn_render::MaterialPreset::AnodizedBlue,
+                                    "brass" => kyrn_render::MaterialPreset::MachinedBrass,
+                                    _ => kyrn_render::MaterialPreset::Aluminum6061,
+                                };
+                                (p.name.as_str(), &p.brep, pm)
+                            })
+                            .collect();
+                    if quad {
+                        kyrn_render::render_assembly_quad_sheet(&render_parts, &asm.name)
+                    } else {
+                        kyrn_render::render_assembly_view(
+                            &render_parts,
+                            800,
+                            600,
+                            kyrn_render::CameraPreset::HeroIso,
+                            None,
+                            Some(&asm.name),
+                        )
+                    }
+                } else if quad {
                     kyrn_render::render_quad_sheet(&out.solid, Some(SolidId(0)), &out.part_name, mat)
                 } else {
                     kyrn_render::render_view(

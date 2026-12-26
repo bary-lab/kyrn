@@ -469,7 +469,149 @@ pub fn export_step(
     ));
     let _sdr = w.add(format!("SHAPE_DEFINITION_REPRESENTATION(#{pds},#{abrep})"));
 
-    let mut out = String::with_capacity(w.lines.len() * 64 + 512);
+    format_step_document(&w.lines, part_name, schema)
+}
+
+/// Export a multi-body mechanical assembly (multiple named `MANIFOLD_SOLID_BREP` / `BREP_WITH_VOIDS`
+/// bodies) to a single compliant ISO-10303-21 STEP AP214/AP242 file!
+pub fn export_step_assembly(
+    parts: &[(&str, &BRep)],
+    assembly_name: &str,
+    schema: StepSchema,
+) -> String {
+    let mut w = StepWriter::new();
+
+    let app_ctx = w.add(format!(
+        "APPLICATION_CONTEXT('{}')",
+        if schema == StepSchema::Ap242 {
+            "managed model based 3d engineering"
+        } else {
+            "core data for automotive mechanical design processes"
+        }
+    ));
+    let _app_proto = w.add(format!(
+        "APPLICATION_PROTOCOL_DEFINITION('international standard','{}',{},#{app_ctx})",
+        schema.protocol_name(),
+        schema.protocol_year()
+    ));
+    let prod_ctx = w.add(format!("PRODUCT_CONTEXT('',#{},'mechanical')", app_ctx));
+    let prod = w.add(format!(
+        "PRODUCT('{0}','{0}','Kyrn Analytic Multi-Body B-Rep Assembly',(#{prod_ctx}))",
+        assembly_name
+    ));
+    let pdf = w.add(format!("PRODUCT_DEFINITION_FORMATION('1','Initial',#{prod})"));
+    let pdc = w.add(format!("PRODUCT_DEFINITION_CONTEXT('part definition',#{app_ctx},'design')"));
+    let pd = w.add(format!("PRODUCT_DEFINITION('design','',#{pdf},#{pdc})"));
+    let pds = w.add(format!("PRODUCT_DEFINITION_SHAPE('','',#{pd})"));
+
+    let u_len = w.add("( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) )".to_string());
+    let u_ang = w.add("( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.) )".to_string());
+    let u_sol = w.add("( NAMED_UNIT(*) SOLID_ANGLE_UNIT() SI_UNIT($,.STERADIAN.) )".to_string());
+    let unc = w.add(format!(
+        "UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-06),#{u_len},'distance_accuracy_value','confusion accuracy')"
+    ));
+    let geom_ctx = w.add(format!(
+        "( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{unc})) \
+         GLOBAL_UNIT_ASSIGNED_CONTEXT((#{u_len},#{u_ang},#{u_sol})) \
+         REPRESENTATION_CONTEXT('3D Context','TOP_LEVEL_SPACE') )"
+    ));
+    let world_ax = w.axis2(Frame3::WORLD);
+
+    let mut items = vec![world_ax];
+    for &(pname, brep) in parts {
+        let (outer_fids, inner_shell_fids): (Vec<FaceId>, Vec<Vec<FaceId>>) =
+            if !brep.solids.is_empty() {
+                let s = &brep.solids[0];
+                (
+                    brep.shells[s.outer_shell.0].faces.clone(),
+                    s.inner_shells
+                        .iter()
+                        .map(|&ish| brep.shells[ish.0].faces.clone())
+                        .collect(),
+                )
+            } else {
+                ((0..brep.faces.len()).map(FaceId).collect(), Vec::new())
+            };
+
+        let mut vp_map: HashMap<VertexId, usize> = HashMap::new();
+        let mut ec_map: HashMap<EdgeId, usize> = HashMap::new();
+        let mut emit_shell_faces = |w: &mut StepWriter, fids: &[FaceId]| -> usize {
+            let mut step_faces = Vec::with_capacity(fids.len());
+            for &fid in fids {
+                let f = &brep.faces[fid.0];
+                let (surf_id, flip_sense) = w.write_surface(&f.surface);
+                let effective_sense = if flip_sense { !f.same_sense } else { f.same_sense };
+                let mut emit_bound = |w: &mut StepWriter, lid: LoopId, is_outer: bool| -> usize {
+                    let lp = &brep.loops[lid.0];
+                    let mut oe_ids = Vec::with_capacity(lp.edges.len());
+                    for &oe in &lp.edges {
+                        let ec_id = if let Some(&id) = ec_map.get(&oe.edge) {
+                            id
+                        } else {
+                            let e = &brep.edges[oe.edge.0];
+                            let vs = *vp_map.entry(e.start).or_insert_with(|| {
+                                let p_id = w.pt(brep.vertices[e.start.0].point);
+                                w.add(format!("VERTEX_POINT('',#{p_id})"))
+                            });
+                            let ve = *vp_map.entry(e.end).or_insert_with(|| {
+                                let p_id = w.pt(brep.vertices[e.end.0].point);
+                                w.add(format!("VERTEX_POINT('',#{p_id})"))
+                            });
+                            let c_id = w.write_curve(&e.curve);
+                            let same = if e.t_end >= e.t_start { ".T." } else { ".F." };
+                            let id = w.add(format!("EDGE_CURVE('',#{vs},#{ve},#{c_id},{same})"));
+                            ec_map.insert(oe.edge, id);
+                            id
+                        };
+                        let ori = if oe.forward { ".T." } else { ".F." };
+                        oe_ids.push(w.add(format!("ORIENTED_EDGE('',*,*,#{ec_id},{ori})")));
+                    }
+                    let el_id = w.add(format!("EDGE_LOOP('',({}))", fmt_ref_list(&oe_ids)));
+                    let kw = if is_outer { "FACE_OUTER_BOUND" } else { "FACE_BOUND" };
+                    w.add(format!("{kw}('',#{el_id},.T.)"))
+                };
+                let mut bound_ids = vec![emit_bound(w, f.outer_loop, true)];
+                for &il in &f.inner_loops {
+                    bound_ids.push(emit_bound(w, il, false));
+                }
+                let sense_str = if effective_sense { ".T." } else { ".F." };
+                step_faces.push(w.add(format!(
+                    "ADVANCED_FACE('{}',({}),#{surf_id},{sense_str})",
+                    f.feature.role,
+                    fmt_ref_list(&bound_ids)
+                )));
+            }
+            w.add(format!("CLOSED_SHELL('',({}))", fmt_ref_list(&step_faces)))
+        };
+
+        let cs_id = emit_shell_faces(&mut w, &outer_fids);
+        let msb_id = if inner_shell_fids.is_empty() {
+            w.add(format!("MANIFOLD_SOLID_BREP('{pname}',#{cs_id})"))
+        } else {
+            let mut void_ids = Vec::with_capacity(inner_shell_fids.len());
+            for inner_fids in &inner_shell_fids {
+                let inner_cs = emit_shell_faces(&mut w, inner_fids);
+                void_ids.push(w.add(format!("ORIENTED_CLOSED_SHELL('',*,#{inner_cs},.T.)")));
+            }
+            w.add(format!(
+                "BREP_WITH_VOIDS('{pname}',#{cs_id},({}))",
+                fmt_ref_list(&void_ids)
+            ))
+        };
+        items.push(msb_id);
+    }
+
+    let abrep = w.add(format!(
+        "ADVANCED_BREP_SHAPE_REPRESENTATION('{assembly_name}',({}),#{geom_ctx})",
+        fmt_ref_list(&items)
+    ));
+    let _sdr = w.add(format!("SHAPE_DEFINITION_REPRESENTATION(#{pds},#{abrep})"));
+
+    format_step_document(&w.lines, assembly_name, schema)
+}
+
+fn format_step_document(lines: &[String], name: &str, schema: StepSchema) -> String {
+    let mut out = String::with_capacity(lines.len() * 64 + 512);
     out.push_str("ISO-10303-21;\n");
     out.push_str("HEADER;\n");
     out.push_str(&format!(
@@ -477,12 +619,12 @@ pub fn export_step(
         schema.schema_id()
     ));
     out.push_str(&format!(
-        "FILE_NAME('{part_name}.step','2026-12-26T00:00:00',('Kyrn'),('Kyrn CAD Kernel'),'Kyrn STEP Writer 1.0','Kyrn','');\n"
+        "FILE_NAME('{name}.step','2026-12-27T00:00:00',('Kyrn'),('Kyrn CAD Kernel'),'Kyrn STEP Writer 2.0','Kyrn','');\n"
     ));
     out.push_str(&format!("FILE_SCHEMA(('{}'));\n", schema.schema_id()));
     out.push_str("ENDSEC;\n");
     out.push_str("DATA;\n");
-    for line in &w.lines {
+    for line in lines {
         out.push_str(line);
         out.push('\n');
     }

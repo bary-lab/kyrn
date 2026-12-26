@@ -34,6 +34,10 @@ pub enum Stmt {
         name: String,
         body: Vec<Stmt>,
     },
+    Assembly {
+        name: String,
+        body: Vec<Stmt>,
+    },
     Expr(Expr),
 }
 
@@ -229,6 +233,17 @@ impl Parser {
                 let body = self.parse_block_stmts()?;
                 self.expect(TokenKind::RBrace)?;
                 Ok(Stmt::Part { name, body })
+            }
+            TokenKind::Ident(s) if s == "assembly" => {
+                self.bump();
+                let name = match self.bump().kind {
+                    TokenKind::Ident(n) => n,
+                    other => return Err(format!("Expected assembly name, got {:?}", other)),
+                };
+                self.expect(TokenKind::LBrace)?;
+                let body = self.parse_block_stmts()?;
+                self.expect(TokenKind::RBrace)?;
+                Ok(Stmt::Assembly { name, body })
             }
             TokenKind::Ident(_) if self.peek_next().kind == TokenKind::Eq => {
                 let name = match self.bump().kind {

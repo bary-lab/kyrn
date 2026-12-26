@@ -6,5 +6,6 @@ pub mod renderer;
 
 pub use png::encode_png_rgb;
 pub use renderer::{
-    render_quad_sheet, render_view, CameraPreset, MaterialPreset, RenderConfig, RgbImage,
+    render_assembly_quad_sheet, render_assembly_view, render_quad_sheet, render_view, CameraPreset,
+    MaterialPreset, RenderConfig, RgbImage,
 };

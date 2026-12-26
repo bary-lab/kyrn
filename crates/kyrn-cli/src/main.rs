@@ -4,12 +4,13 @@ mod json;
 mod mcp;
 
 use audit::run_engineering_audit;
-use kyrn_brep::{SolidId, TessellationConfig};
+use kyrn_brep::{SolidId, TessellationConfig, TriMesh};
 use kyrn_dsl::eval_script;
 use kyrn_io::{
-    export_3mf, export_dxf, export_glb, export_step, export_stl_binary, export_svg_4view,
-    import_step, validate_step, StepSchema,
+    export_3mf, export_dxf, export_glb, export_step, export_step_assembly, export_stl_binary,
+    export_svg_4view, import_step, validate_step, StepSchema,
 };
+use kyrn_ops::{density_g_cm3, Assembly, ClashStatus};
 use std::env;
 use std::fs;
 use std::process;
@@ -139,6 +140,20 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
+    if let Some(ref asm) = out.assembly {
+        return finish_assembly_build(
+            asm,
+            build_ms,
+            step_out.as_deref(),
+            schema,
+            stl_out.as_deref(),
+            tmf_out.as_deref(),
+            glb_out.as_deref(),
+            png_out.as_deref(),
+            quad_out.as_deref(),
+        );
+    }
+
     let topo = out.solid.validate(Some(SolidId(0)));
     let mp = out.solid.mass_properties(Some(SolidId(0)));
     println!(
@@ -264,6 +279,10 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
     }
 
     let out = eval_script(&src)?;
+    if let Some(ref asm) = out.assembly {
+        print_assembly_eval(asm, as_json);
+        return Ok(());
+    }
     let audit = run_engineering_audit(&out.solid, Some(SolidId(0)), &out.part_name, &material, min_wall);
     if as_json {
         println!("{}", audit.to_json());
@@ -329,7 +348,25 @@ fn cmd_render(args: &[String]) -> Result<(), String> {
             i += 1;
         }
         let out = eval_script(&src)?;
-        let img = if quad {
+        let img = if let Some(ref asm) = out.assembly {
+            let render_parts: Vec<(&str, &kyrn_brep::BRep, kyrn_render::MaterialPreset)> = asm
+                .parts
+                .iter()
+                .map(|p| (p.name.as_str(), &p.brep, parse_material(&p.material)))
+                .collect();
+            if quad {
+                kyrn_render::render_assembly_quad_sheet(&render_parts, &asm.name)
+            } else {
+                kyrn_render::render_assembly_view(
+                    &render_parts,
+                    width,
+                    height,
+                    camera,
+                    None,
+                    Some(&asm.name),
+                )
+            }
+        } else if quad {
             kyrn_render::render_quad_sheet(&out.solid, Some(SolidId(0)), &out.part_name, material)
         } else {
             kyrn_render::render_view(
@@ -484,10 +521,258 @@ fn cmd_bench() -> Result<(), String> {
 #[cfg(feature = "render")]
 fn parse_material(s: &str) -> kyrn_render::MaterialPreset {
     match s.to_ascii_lowercase().as_str() {
-        "steel" => kyrn_render::MaterialPreset::MachinedSteel,
-        "titanium" => kyrn_render::MaterialPreset::Titanium,
-        "blue" => kyrn_render::MaterialPreset::AnodizedBlue,
+        "steel" | "304" | "stainless" => kyrn_render::MaterialPreset::MachinedSteel,
+        "titanium" | "ti64" => kyrn_render::MaterialPreset::Titanium,
+        "blue" | "anodized_blue" => kyrn_render::MaterialPreset::AnodizedBlue,
         "brass" => kyrn_render::MaterialPreset::MachinedBrass,
         _ => kyrn_render::MaterialPreset::Aluminum6061,
+    }
+}
+
+fn merge_assembly_meshes(asm: &Assembly, cfg: TessellationConfig) -> TriMesh {
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    let mut indices = Vec::new();
+    let mut tri_faces = Vec::new();
+    let mut edge_polylines = Vec::new();
+    for part in &asm.parts {
+        let m = part.brep.tessellate(Some(SolidId(0)), cfg);
+        let base = positions.len() as u32;
+        positions.extend(m.positions);
+        normals.extend(m.normals);
+        for [i0, i1, i2] in m.indices {
+            indices.push([i0 + base, i1 + base, i2 + base]);
+        }
+        tri_faces.extend(m.tri_faces);
+        edge_polylines.extend(m.edge_polylines);
+    }
+    TriMesh {
+        positions,
+        normals,
+        indices,
+        tri_faces,
+        edge_polylines,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_assembly_build(
+    asm: &Assembly,
+    build_ms: f64,
+    step_out: Option<&str>,
+    schema: StepSchema,
+    stl_out: Option<&str>,
+    tmf_out: Option<&str>,
+    glb_out: Option<&str>,
+    png_out: Option<&str>,
+    quad_out: Option<&str>,
+) -> Result<(), String> {
+    let (total_vol, total_mass, _com) = asm.mass_summary();
+    let all_valid = asm
+        .parts
+        .iter()
+        .all(|p| p.brep.validate(Some(SolidId(0))).valid);
+    println!(
+        "Built assembly '{}' ({} bodies) in {:.1} ms | vol={:.2} mm3 | mass={:.2} g | {}",
+        asm.name,
+        asm.parts.len(),
+        build_ms,
+        total_vol,
+        total_mass,
+        if all_valid {
+            "ALL BODIES VALID & WATERTIGHT"
+        } else {
+            "CHECK TOPOLOGY"
+        }
+    );
+
+    if let Some(p) = step_out {
+        let part_refs: Vec<(&str, &kyrn_brep::BRep)> = asm
+            .parts
+            .iter()
+            .map(|pt| (pt.name.as_str(), &pt.brep))
+            .collect();
+        let s = export_step_assembly(&part_refs, &asm.name, schema);
+        let audit = validate_step(&s);
+        fs::write(p, &s).map_err(|e| e.to_string())?;
+        println!(
+            "  STEP -> {p} ({} bytes, valid={}, bodies={}, FACETED_BREP={}, faces={})",
+            s.len(),
+            audit.valid_iso_10303_21,
+            audit.manifold_solid_breps,
+            audit.faceted_breps,
+            audit.advanced_faces
+        );
+    }
+
+    if stl_out.is_some() || tmf_out.is_some() || glb_out.is_some() {
+        let mesh = merge_assembly_meshes(asm, TessellationConfig::fine());
+        if let Some(p) = stl_out {
+            let bytes = export_stl_binary(&mesh, &asm.name);
+            fs::write(p, &bytes).map_err(|e| e.to_string())?;
+            println!("  STL  -> {p} ({} tris, {} bytes)", mesh.indices.len(), bytes.len());
+        }
+        if let Some(p) = tmf_out {
+            let bytes = export_3mf(&mesh, &asm.name);
+            fs::write(p, &bytes).map_err(|e| e.to_string())?;
+            println!("  3MF  -> {p} ({} bytes)", bytes.len());
+        }
+        if let Some(p) = glb_out {
+            let bytes = export_glb(&mesh, &asm.name, [0.76, 0.79, 0.83, 1.0], 0.82, 0.28);
+            fs::write(p, &bytes).map_err(|e| e.to_string())?;
+            println!("  GLB  -> {p} ({} bytes)", bytes.len());
+        }
+    }
+
+    #[cfg(feature = "render")]
+    {
+        let render_parts: Vec<(&str, &kyrn_brep::BRep, kyrn_render::MaterialPreset)> = asm
+            .parts
+            .iter()
+            .map(|p| (p.name.as_str(), &p.brep, parse_material(&p.material)))
+            .collect();
+        if let Some(p) = png_out {
+            let img = kyrn_render::render_assembly_view(
+                &render_parts,
+                800,
+                600,
+                kyrn_render::CameraPreset::HeroIso,
+                None,
+                Some(&asm.name),
+            );
+            let bytes = img.to_png_bytes();
+            fs::write(p, &bytes).map_err(|e| e.to_string())?;
+            println!("  PNG  -> {p} ({}x{}, {} bytes)", img.width, img.height, bytes.len());
+        }
+        if let Some(p) = quad_out {
+            let img = kyrn_render::render_assembly_quad_sheet(&render_parts, &asm.name);
+            let bytes = img.to_png_bytes();
+            fs::write(p, &bytes).map_err(|e| e.to_string())?;
+            println!("  QUAD -> {p} ({}x{}, {} bytes)", img.width, img.height, bytes.len());
+        }
+    }
+    #[cfg(not(feature = "render"))]
+    {
+        let _ = (png_out, quad_out);
+    }
+
+    Ok(())
+}
+
+fn print_assembly_eval(asm: &Assembly, as_json: bool) {
+    let (total_vol, total_mass, com) = asm.mass_summary();
+    let clashes = asm.check_clashes();
+    let hard_clashes = clashes
+        .iter()
+        .filter(|c| c.status == ClashStatus::HardClash)
+        .count();
+    let part_refs: Vec<(&str, &kyrn_brep::BRep)> = asm
+        .parts
+        .iter()
+        .map(|pt| (pt.name.as_str(), &pt.brep))
+        .collect();
+    let step_txt = export_step_assembly(&part_refs, &asm.name, StepSchema::Ap242);
+    let step_audit = validate_step(&step_txt);
+    let all_valid = asm
+        .parts
+        .iter()
+        .all(|p| p.brep.validate(Some(SolidId(0))).valid);
+
+    if as_json {
+        let parts_json: Vec<String> = asm
+            .parts
+            .iter()
+            .map(|p| {
+                let topo = p.brep.validate(Some(SolidId(0)));
+                let mp = p.brep.mass_properties(Some(SolidId(0)));
+                let mass = mp.volume * 0.001 * density_g_cm3(&p.material);
+                format!(
+                    r#"{{"name":"{}","material":"{}","valid":{},"faces":{},"edges":{},"genus":{},"volume_mm3":{:.3},"mass_g":{:.3}}}"#,
+                    p.name, p.material, topo.valid, topo.faces, topo.edges, topo.genus, mp.volume, mass
+                )
+            })
+            .collect();
+        let clash_json: Vec<String> = clashes
+            .iter()
+            .map(|c| {
+                let st = match c.status {
+                    ClashStatus::Clear => "Clear",
+                    ClashStatus::FlushContact => "FlushContact",
+                    ClashStatus::HardClash => "HardClash",
+                };
+                format!(
+                    r#"{{"part_a":"{}","part_b":"{}","status":"{}","overlap_mm3":{:.6}}}"#,
+                    c.part_a, c.part_b, st, c.overlap_volume_mm3
+                )
+            })
+            .collect();
+        println!(
+            r#"{{"assembly":"{}","bodies":{},"all_valid":{},"total_volume_mm3":{:.3},"total_mass_g":{:.3},"centroid_mm":[{:.3},{:.3},{:.3}],"step_ap242":{{"valid":{},"bodies":{},"faceted_breps":{},"faces":{}}},"hard_clashes":{},"clashes":[{}],"parts":[{}]}}"#,
+            asm.name,
+            asm.parts.len(),
+            all_valid,
+            total_vol,
+            total_mass,
+            com.x,
+            com.y,
+            com.z,
+            step_audit.valid_iso_10303_21,
+            step_audit.manifold_solid_breps,
+            step_audit.faceted_breps,
+            step_audit.advanced_faces,
+            hard_clashes,
+            clash_json.join(","),
+            parts_json.join(",")
+        );
+    } else {
+        let bb = asm.bbox();
+        println!("=== Kyrn Multi-Body Assembly Audit: {} ===", asm.name);
+        println!(
+            "  Bodies:        {} (all_valid={})",
+            asm.parts.len(),
+            all_valid
+        );
+        println!(
+            "  Envelope:      {:.2} x {:.2} x {:.2} mm",
+            bb.size().x,
+            bb.size().y,
+            bb.size().z
+        );
+        println!(
+            "  Total Volume:  {:.3} mm^3 | Total Mass: {:.2} g",
+            total_vol, total_mass
+        );
+        println!(
+            "  Center of Mass:({:.2}, {:.2}, {:.2}) mm",
+            com.x, com.y, com.z
+        );
+        println!(
+            "  STEP AP242:    valid={} | bodies={} | FACETED_BREP={} | faces={}",
+            step_audit.valid_iso_10303_21,
+            step_audit.manifold_solid_breps,
+            step_audit.faceted_breps,
+            step_audit.advanced_faces
+        );
+        println!("  BOM:");
+        for p in &asm.parts {
+            let topo = p.brep.validate(Some(SolidId(0)));
+            let mp = p.brep.mass_properties(Some(SolidId(0)));
+            let mass = mp.volume * 0.001 * density_g_cm3(&p.material);
+            println!(
+                "    - {:22} [{:9}] valid={:<5} F={:<3} G={} vol={:9.2} mm3 mass={:7.2} g",
+                p.name, p.material, topo.valid, topo.faces, topo.genus, mp.volume, mass
+            );
+        }
+        println!(
+            "  Clash Audit:   {} hard clash(es) across {} mating/proximal pairs",
+            hard_clashes,
+            clashes.len()
+        );
+        for c in &clashes {
+            println!(
+                "    * {:20} vs {:20} -> {:?} (overlap={:.6} mm3)",
+                c.part_a, c.part_b, c.status, c.overlap_volume_mm3
+            );
+        }
     }
 }

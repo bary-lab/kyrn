@@ -124,6 +124,493 @@ impl Default for RenderConfig {
     }
 }
 
+/// Render a 2x2 high-resolution multi-material assembly studio inspection sheet (1600x1200)
+/// with per-part PBR metals AND ISO 128 alternating 45°/135° solid cross-section cutaway hatching!
+pub fn render_assembly_quad_sheet(
+    parts: &[(&str, &BRep, MaterialPreset)],
+    title: &str,
+) -> RgbImage {
+    let meshes: Vec<TriMesh> = parts
+        .iter()
+        .map(|(_, b, _)| b.tessellate(Some(SolidId(0)), TessellationConfig::fine()))
+        .collect();
+    let mut bb = BBox3::EMPTY;
+    for (_, b, _) in parts {
+        bb.expand_bbox(&b.bbox());
+    }
+    let center = bb.center();
+    let pw = 800u32;
+    let ph = 600u32;
+
+    let views = [
+        (
+            CameraPreset::HeroIso,
+            None,
+            format!("{} | ASSEMBLY FRONT-RIGHT ISO", title.to_uppercase()),
+        ),
+        (
+            CameraPreset::RearIso,
+            None,
+            "REAR-LEFT ISO".to_string(),
+        ),
+        (
+            CameraPreset::HighPlan,
+            None,
+            "TOP PLAN ISO".to_string(),
+        ),
+        (
+            CameraPreset::Custom {
+                azimuth_deg: -58.0,
+                elevation_deg: 24.0,
+            },
+            Some((center, Vec3::Y)),
+            "ASSEMBLY SECTION CUTAWAY (Y=MID)".to_string(),
+        ),
+    ];
+
+    let panels: Vec<RgbImage> = views
+        .iter()
+        .map(|(cam_p, clip, lbl)| {
+            render_assembly_meshes(parts, &meshes, bb, pw, ph, *cam_p, *clip, Some(lbl.as_str()))
+        })
+        .collect();
+
+    let mut sheet = RgbImage::new(pw * 2, ph * 2);
+    let offsets = [(0, 0), (pw, 0), (0, ph), (pw, ph)];
+    for (panel, (ox, oy)) in panels.iter().zip(offsets.iter()) {
+        for y in 0..ph {
+            let src_row = (y as usize) * (pw as usize) * 3;
+            let dst_row = ((oy + y) as usize) * ((pw * 2) as usize) * 3 + (*ox as usize) * 3;
+            sheet.pixels[dst_row..(dst_row + (pw as usize) * 3)]
+                .copy_from_slice(&panel.pixels[src_row..(src_row + (pw as usize) * 3)]);
+        }
+    }
+    for x in 0..(pw * 2) {
+        sheet.set_pixel(x, ph, 148, 163, 184);
+        sheet.set_pixel(x, ph.saturating_sub(1), 148, 163, 184);
+    }
+    for y in 0..(ph * 2) {
+        sheet.set_pixel(pw, y, 148, 163, 184);
+        sheet.set_pixel(pw.saturating_sub(1), y, 148, 163, 184);
+    }
+    sheet
+}
+
+/// Render a single studio view of a multi-material assembly.
+pub fn render_assembly_view(
+    parts: &[(&str, &BRep, MaterialPreset)],
+    width: u32,
+    height: u32,
+    camera: CameraPreset,
+    clip_plane: Option<(Vec3, Vec3)>,
+    label: Option<&str>,
+) -> RgbImage {
+    let meshes: Vec<TriMesh> = parts
+        .iter()
+        .map(|(_, b, _)| b.tessellate(Some(SolidId(0)), TessellationConfig::fine()))
+        .collect();
+    let mut bb = BBox3::EMPTY;
+    for (_, b, _) in parts {
+        bb.expand_bbox(&b.bbox());
+    }
+    render_assembly_meshes(parts, &meshes, bb, width, height, camera, clip_plane, label)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_assembly_meshes(
+    parts: &[(&str, &BRep, MaterialPreset)],
+    meshes: &[TriMesh],
+    bb: BBox3,
+    width: u32,
+    height: u32,
+    camera: CameraPreset,
+    clip_plane: Option<(Vec3, Vec3)>,
+    label: Option<&str>,
+) -> RgbImage {
+    let sw = (width * 2) as usize;
+    let sh = (height * 2) as usize;
+    let cam = Camera::from_bbox(bb, camera, sw as u32, sh as u32);
+
+    let mut color_buf = vec![Vec3::ZERO; sw * sh];
+    let mut depth_buf = vec![f64::NEG_INFINITY; sw * sh];
+    let mut normal_buf = vec![Vec3::ZERO; sw * sh];
+
+    // Studio backdrop & floor grid
+    let floor_z = bb.min.z - 0.1;
+    let floor_r = bb.size().x.max(bb.size().y) * 0.75;
+    for y in 0..sh {
+        let fy = (y as f64) / (sh as f64);
+        let bg = Vec3::new(0.955 - 0.11 * fy, 0.968 - 0.095 * fy, 0.985 - 0.075 * fy);
+        for x in 0..sw {
+            color_buf[y * sw + x] = bg;
+        }
+    }
+    if cam.view_dir.z.abs() > 0.08 {
+        let cx_w = bb.center().x;
+        let cy_w = bb.center().y;
+        let grid_step = ((bb.diagonal() / 12.0).max(5.0) / 5.0).round().max(1.0) * 5.0;
+        for y in 0..sh {
+            for x in 0..sw {
+                let rx = (x as f64 - cam.cx) / cam.scale;
+                let ry = (cam.cy - y as f64) / cam.scale;
+                let p_ray = cam.origin + cam.right * rx + cam.up * ry;
+                let t = (floor_z - p_ray.z) / cam.view_dir.z;
+                let p_fl = p_ray + cam.view_dir * t;
+                let dist = ((p_fl.x - cx_w).powi(2) + (p_fl.y - cy_w).powi(2)).sqrt();
+                if dist < floor_r * 1.9 {
+                    let gx = ((p_fl.x / grid_step).fract().abs() - 0.5).abs();
+                    let gy = ((p_fl.y / grid_step).fract().abs() - 0.5).abs();
+                    let fade = (1.0 - dist / (floor_r * 1.9)).max(0.0);
+                    let shadow = (-((dist / (floor_r * 0.85)).powi(2)) * 2.2).exp() * 0.16;
+                    let grid_hit = if gx > 0.485 || gy > 0.485 { 0.055 * fade } else { 0.0 };
+                    color_buf[y * sw + x] = color_buf[y * sw + x] * (1.0 - shadow - grid_hit);
+                }
+            }
+        }
+    }
+
+    let key_dir = (cam.right * 0.55 + cam.up * 0.65 + cam.view_dir * 0.52).normalize();
+    let rim_dir = (-cam.right * 0.72 + cam.up * 0.42 - cam.view_dir * 0.25).normalize();
+    let fill_dir = (-cam.right * 0.35 - cam.up * 0.30 + cam.view_dir * 0.85).normalize();
+
+    let clip_basis = clip_plane.map(|(cp, cn)| {
+        let n = cn.normalize();
+        let hint = if n.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
+        let u_ax = hint.cross(n).normalize();
+        let v_ax = n.cross(u_ax).normalize();
+        (cp, n, u_ax, v_ax)
+    });
+
+    // Distinct ISO 128 section-cut tints per assembly part!
+    let section_palette = [
+        Vec3::new(0.74, 0.44, 0.36), // Terracotta (Housing)
+        Vec3::new(0.42, 0.58, 0.76), // Blueprint steel-blue (Sun Gear)
+        Vec3::new(0.80, 0.66, 0.32), // Warm brass-ochre (Planet Gears)
+        Vec3::new(0.46, 0.70, 0.54), // Sage engineering green (Carrier/Shaft)
+        Vec3::new(0.68, 0.50, 0.72), // Muted plum
+    ];
+
+    let mut all_cut_segs_3d: Vec<(Vec3, Vec3)> = Vec::new();
+
+    for (part_idx, ((_, brep, mat), mesh)) in parts.iter().zip(meshes.iter()).enumerate() {
+        let (albedo, metallic, roughness) = mat.pbr_params();
+        let mut part_cut_3d: Vec<(Vec3, Vec3)> = Vec::new();
+        let mut part_cut_2d: Vec<((f64, f64), (f64, f64))> = Vec::new();
+
+        for (ti, &[i0, i1, i2]) in mesh.indices.iter().enumerate() {
+            let p0 = mesh.positions[i0 as usize];
+            let p1 = mesh.positions[i1 as usize];
+            let p2 = mesh.positions[i2 as usize];
+            let n0 = mesh.normals[i0 as usize];
+            let n1 = mesh.normals[i1 as usize];
+            let n2 = mesh.normals[i2 as usize];
+
+            if let Some((cp, cn, u_ax, v_ax)) = clip_basis {
+                if let Some((qa, qb)) = triangle_plane_segment([p0, p1, p2], cp, cn) {
+                    let da = qa - cp;
+                    let db = qb - cp;
+                    part_cut_3d.push((qa, qb));
+                    part_cut_2d.push(((da.dot(u_ax), da.dot(v_ax)), (db.dot(u_ax), db.dot(v_ax))));
+                }
+            }
+
+            let clipped_tris = if let Some((cp, cn)) = clip_plane {
+                clip_triangle_plane([(p0, n0), (p1, n1), (p2, n2)], cp, cn)
+            } else {
+                vec![[(p0, n0), (p1, n1), (p2, n2)]]
+            };
+
+            let fid = mesh.tri_faces[ti];
+            let face_tint = match &brep.faces[fid.0].surface {
+                Surface::Torus { .. } | Surface::Sphere { .. } => Vec3::new(1.03, 1.01, 0.99),
+                Surface::Cylinder { .. } if !brep.faces[fid.0].same_sense => Vec3::new(0.84, 0.87, 0.92),
+                Surface::Cone { .. } => Vec3::new(0.95, 0.97, 1.02),
+                Surface::Nurbs(_) => Vec3::new(0.98, 1.01, 1.03),
+                _ => Vec3::new(1.0, 1.0, 1.0),
+            };
+            let eff_albedo = Vec3::new(
+                albedo.x * face_tint.x,
+                albedo.y * face_tint.y,
+                albedo.z * face_tint.z,
+            );
+
+            for tri in clipped_tris {
+                let (q0, q1, q2) = (tri[0].0, tri[1].0, tri[2].0);
+                let (qn0, qn1, qn2) = (tri[0].1, tri[1].1, tri[2].1);
+                let (x0, y0, z0) = cam.project(q0);
+                let (x1, y1, z1) = cam.project(q1);
+                let (x2, y2, z2) = cam.project(q2);
+                let area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+                if area.abs() < 1e-6 {
+                    continue;
+                }
+                let is_backface = area > 0.0;
+                if is_backface && clip_plane.is_none() {
+                    continue;
+                }
+                let inv_area = 1.0 / area;
+                let min_x = x0.min(x1).min(x2).floor().max(0.0) as usize;
+                let max_x = x0.max(x1).max(x2).ceil().min((sw - 1) as f64) as usize;
+                let min_y = y0.min(y1).min(y2).floor().max(0.0) as usize;
+                let max_y = y0.max(y1).max(y2).ceil().min((sh - 1) as f64) as usize;
+
+                for py in min_y..=max_y {
+                    let fy = py as f64 + 0.5;
+                    for px in min_x..=max_x {
+                        let fx = px as f64 + 0.5;
+                        let w0 = ((x1 - fx) * (y2 - fy) - (y1 - fy) * (x2 - fx)) * inv_area;
+                        let w1 = ((x2 - fx) * (y0 - fy) - (y2 - fy) * (x0 - fx)) * inv_area;
+                        let w2 = 1.0 - w0 - w1;
+                        if w0 < -1e-5 || w1 < -1e-5 || w2 < -1e-5 {
+                            continue;
+                        }
+                        let depth = w0 * z0 + w1 * z1 + w2 * z2;
+                        let idx = py * sw + px;
+                        if depth <= depth_buf[idx] {
+                            continue;
+                        }
+                        depth_buf[idx] = depth;
+                        let mut n = (qn0 * w0 + qn1 * w1 + qn2 * w2).normalize();
+                        if is_backface {
+                            n = -n;
+                        }
+                        normal_buf[idx] = n;
+                        color_buf[idx] = if is_backface {
+                            let ndl = n.dot(key_dir).abs() * 0.55 + 0.35;
+                            Vec3::new(0.42 * ndl, 0.48 * ndl, 0.56 * ndl)
+                        } else {
+                            shade_pbr_ggx(
+                                n,
+                                cam.view_dir,
+                                key_dir,
+                                rim_dir,
+                                fill_dir,
+                                eff_albedo,
+                                metallic,
+                                roughness,
+                            )
+                        };
+                    }
+                }
+            }
+        }
+
+        // Per-part ISO 128 solid cross-section cap with alternating 45° / 135° hatch directions!
+        if let Some((cp, cn, u_ax, v_ax)) = clip_basis {
+            let denom = cam.view_dir.dot(cn);
+            if denom.abs() > 1e-5 && !part_cut_2d.is_empty() {
+                let mut vmin = f64::INFINITY;
+                let mut vmax = f64::NEG_INFINITY;
+                let mut sx_min = sw as f64;
+                let mut sx_max = 0.0_f64;
+                let mut sy_min = sh as f64;
+                let mut sy_max = 0.0_f64;
+                for &((_, va), (_, vb)) in &part_cut_2d {
+                    vmin = vmin.min(va).min(vb);
+                    vmax = vmax.max(va).max(vb);
+                }
+                for &(qa, qb) in &part_cut_3d {
+                    for q in [qa, qb] {
+                        let (sx, sy, _) = cam.project(q);
+                        sx_min = sx_min.min(sx);
+                        sx_max = sx_max.max(sx);
+                        sy_min = sy_min.min(sy);
+                        sy_max = sy_max.max(sy);
+                    }
+                }
+                let n_bins = 128usize;
+                let v_span = (vmax - vmin).max(1e-6);
+                let mut bins: Vec<Vec<usize>> = vec![Vec::new(); n_bins];
+                for (si, &((_, va), (_, vb))) in part_cut_2d.iter().enumerate() {
+                    let lo = va.min(vb);
+                    let hi = va.max(vb);
+                    if (hi - lo).abs() < 1e-12 {
+                        continue;
+                    }
+                    let b0 = (((lo - vmin) / v_span) * n_bins as f64).floor().clamp(0.0, (n_bins - 1) as f64) as usize;
+                    let b1 = (((hi - vmin) / v_span) * n_bins as f64).floor().clamp(0.0, (n_bins - 1) as f64) as usize;
+                    for bin in bins.iter_mut().take(b1 + 1).skip(b0) {
+                        bin.push(si);
+                    }
+                }
+                let px0 = (sx_min.floor() as isize - 1).clamp(0, (sw - 1) as isize) as usize;
+                let px1 = (sx_max.ceil() as isize + 1).clamp(0, (sw - 1) as isize) as usize;
+                let py0 = (sy_min.floor() as isize - 1).clamp(0, (sh - 1) as isize) as usize;
+                let py1 = (sy_max.ceil() as isize + 1).clamp(0, (sh - 1) as isize) as usize;
+
+                let cap_n = if (-cn).dot(cam.view_dir) >= 0.0 { -cn } else { cn };
+                // Alternate hatch pitch & 45° / 135° angle per ISO 128 assembly convention!
+                let hatch_pitch = (bb.diagonal() / 38.0).clamp(1.5, 5.0)
+                    * if part_idx % 3 == 2 { 0.72 } else { 1.0 };
+                let sec_albedo = section_palette[part_idx % section_palette.len()];
+                let base_cap = shade_pbr_ggx(
+                    cap_n, cam.view_dir, key_dir, rim_dir, fill_dir, sec_albedo, 0.22, 0.52,
+                );
+                let hatch_col = base_cap * 0.45;
+                let alt_angle = part_idx % 2 == 1;
+
+                for py in py0..=py1 {
+                    let ry = (cam.cy - (py as f64 + 0.5)) / cam.scale;
+                    for px in px0..=px1 {
+                        let rx = ((px as f64 + 0.5) - cam.cx) / cam.scale;
+                        let p_ray = cam.origin + cam.right * rx + cam.up * ry;
+                        let t = (cp - p_ray).dot(cn) / denom;
+                        let p_cap = p_ray + cam.view_dir * t;
+                        let depth_cap = (p_cap - cam.origin).dot(cam.view_dir);
+                        let idx = py * sw + px;
+                        if depth_cap <= depth_buf[idx] - 1e-4 {
+                            continue;
+                        }
+                        let d_cap = p_cap - cp;
+                        let u = d_cap.dot(u_ax);
+                        let v = d_cap.dot(v_ax);
+                        if v < vmin || v > vmax {
+                            continue;
+                        }
+                        let b_idx = (((v - vmin) / v_span) * n_bins as f64)
+                            .floor()
+                            .clamp(0.0, (n_bins - 1) as f64) as usize;
+                        let mut inside = false;
+                        for &si in &bins[b_idx] {
+                            let ((ua, va), (ub, vb)) = part_cut_2d[si];
+                            if (va > v) != (vb > v) {
+                                let u_cross = ua + (v - va) * (ub - ua) / (vb - va);
+                                if u_cross > u {
+                                    inside = !inside;
+                                }
+                            }
+                        }
+                        if inside {
+                            depth_buf[idx] = depth_cap;
+                            normal_buf[idx] = cap_n;
+                            let coord = if alt_angle { u - v } else { u + v };
+                            let h_phase = (coord / hatch_pitch).rem_euclid(1.0);
+                            color_buf[idx] = if h_phase < 0.16 { hatch_col } else { base_cap };
+                        }
+                    }
+                }
+                all_cut_segs_3d.extend(part_cut_3d);
+            }
+        }
+    }
+
+    // Screen-space cavity AO
+    let mut ao_buf = vec![1.0_f64; sw * sh];
+    let r_ao: isize = 5;
+    let depth_scale = bb.diagonal().max(1.0) * 0.04;
+    for y in 6..(sh.saturating_sub(6)) {
+        for x in 6..(sw.saturating_sub(6)) {
+            let idx = y * sw + x;
+            let d = depth_buf[idx];
+            if !d.is_finite() {
+                continue;
+            }
+            let mut occ = 0.0;
+            for (dx, dy) in [(-r_ao, 0), (r_ao, 0), (0, -r_ao), (0, r_ao), (-3, -3), (3, -3), (-3, 3), (3, 3)] {
+                let nidx = ((y as isize + dy) as usize) * sw + ((x as isize + dx) as usize);
+                let nd = depth_buf[nidx];
+                if nd.is_finite() {
+                    let diff = nd - d;
+                    if diff > 0.15 && diff < depth_scale {
+                        occ += (diff / depth_scale).min(1.0);
+                    }
+                }
+            }
+            ao_buf[idx] = (1.0 - occ * 0.055).clamp(0.55, 1.0);
+        }
+    }
+    for i in 0..(sw * sh) {
+        if depth_buf[i].is_finite() {
+            color_buf[i] = color_buf[i] * ao_buf[i];
+        }
+    }
+
+    // Crisp feature edge overlay across all assembly bodies + section contours
+    let depth_bias = bb.diagonal().max(1.0) * 0.004;
+    for ((_, brep, _), mesh) in parts.iter().zip(meshes.iter()) {
+        for (eid, pts) in &mesh.edge_polylines {
+            let inc = brep.edge_incident_faces(*eid);
+            let mut is_seam = false;
+            if inc.len() == 2 {
+                let mid = brep.edges[eid.0].midpoint();
+                let (u0, v0, _) = brep.faces[inc[0].0 .0].surface.project(mid);
+                let (u1, v1, _) = brep.faces[inc[1].0 .0].surface.project(mid);
+                let angle = brep.face_normal(inc[0].0, u0, v0).angle_to(brep.face_normal(inc[1].0, u1, v1));
+                let same_curved = matches!(
+                    (&brep.faces[inc[0].0 .0].surface, &brep.faces[inc[1].0 .0].surface),
+                    (Surface::Cylinder { .. }, Surface::Cylinder { .. })
+                        | (Surface::Cone { .. }, Surface::Cone { .. })
+                        | (Surface::Sphere { .. }, Surface::Sphere { .. })
+                        | (Surface::Torus { .. }, Surface::Torus { .. })
+                        | (Surface::Nurbs(_), Surface::Nurbs(_))
+                );
+                if angle < 2.0_f64.to_radians() && same_curved {
+                    is_seam = true;
+                }
+            }
+            if is_seam {
+                continue;
+            }
+            let edge_col = Vec3::new(0.10, 0.14, 0.20);
+            for w in pts.windows(2) {
+                let mut a = w[0];
+                let mut b = w[1];
+                if let Some((cp, cn)) = clip_plane {
+                    let da = (a - cp).dot(cn);
+                    let db = (b - cp).dot(cn);
+                    if da < 0.0 && db < 0.0 {
+                        continue;
+                    }
+                    if da < 0.0 {
+                        a = a.lerp(b, -da / (db - da));
+                    } else if db < 0.0 {
+                        b = b.lerp(a, -db / (da - db));
+                    }
+                }
+                let (x0, y0, z0) = cam.project(a);
+                let (x1, y1, z1) = cam.project(b);
+                draw_depth_line(
+                    &mut color_buf, &depth_buf, sw, sh, x0, y0, z0, x1, y1, z1, depth_bias, edge_col, 0.78,
+                );
+            }
+        }
+    }
+    if !all_cut_segs_3d.is_empty() {
+        let cut_col = Vec3::new(0.14, 0.08, 0.08);
+        for &(qa, qb) in &all_cut_segs_3d {
+            let (x0, y0, z0) = cam.project(qa);
+            let (x1, y1, z1) = cam.project(qb);
+            draw_depth_line(
+                &mut color_buf, &depth_buf, sw, sh, x0, y0, z0, x1, y1, z1, depth_bias * 1.4, cut_col, 0.92,
+            );
+        }
+    }
+
+    let mut img = RgbImage::new(width, height);
+    for y in 0..height {
+        for x in 0..width {
+            let sx = (x * 2) as usize;
+            let sy = (y * 2) as usize;
+            let c = (color_buf[sy * sw + sx]
+                + color_buf[sy * sw + sx + 1]
+                + color_buf[(sy + 1) * sw + sx]
+                + color_buf[(sy + 1) * sw + sx + 1])
+                * 0.25;
+            img.set_pixel(
+                x,
+                y,
+                linear_to_srgb_u8(aces_tonemap(c.x)),
+                linear_to_srgb_u8(aces_tonemap(c.y)),
+                linear_to_srgb_u8(aces_tonemap(c.z)),
+            );
+        }
+    }
+    if let Some(lbl) = label {
+        draw_hud_label(&mut img, 14, 14, lbl);
+    }
+    img
+}
+
 /// Render a single studio-lit, 2x2 SSAA, B-Rep feature-edge overlaid CAD image.
 pub fn render_view(brep: &BRep, solid_id: Option<SolidId>, cfg: &RenderConfig) -> RgbImage {
     let mesh = brep.tessellate(solid_id, TessellationConfig::fine());

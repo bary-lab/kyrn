@@ -19,6 +19,7 @@ drawings = []
 kyrn-math = { path = "../kyrn-math" }
 kyrn-geom = { path = "../kyrn-geom" }
 kyrn-brep = { path = "../kyrn-brep" }
+kyrn-ops = { path = "../kyrn-ops" }
 kyrn-io = { path = "../kyrn-io" }
 kyrn-dsl = { path = "../kyrn-dsl" }
 kyrn-sketch = { path = "../kyrn-sketch", optional = true }

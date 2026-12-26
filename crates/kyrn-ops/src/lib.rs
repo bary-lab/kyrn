@@ -2,6 +2,7 @@
 //! sweep, loft, exact analytic booleans, rolling-ball fillets & chamfers,
 //! shell, mechanical holes, patterns, and semantic topological selectors.
 
+pub mod assembly;
 pub mod boolean;
 pub mod draft_helix;
 pub mod extrude;
@@ -13,6 +14,7 @@ pub mod select;
 pub mod ssi;
 pub mod sweep_loft;
 
+pub use assembly::{density_g_cm3, Assembly, AssemblyPart, ClashReport, ClashStatus};
 pub use boolean::{boolean_op, intersect, subtract, union, BoolOp};
 pub use draft_helix::{draft_solid, make_helical_spring, sweep_helix};
 pub use extrude::{extrude_profile, ExtrudeOptions};

@@ -255,3 +255,14 @@ Tracking every autonomous local milestone (`v0.1.0` → `v1.0.0` → `v2.0.0` �
   - `kyrn-dsl/src/eval.rs`: Exposed `involute_gear(m=..., z=..., alpha=..., shift=..., backlash=...)`.
   - `crates/kyrn-cli/tests/step_roundtrip.rs`: Verified 12-tooth extruded & bored involute spur gear with **24 exact `B_SPLINE_SURFACE_WITH_KNOTS` flanks**, `VALID & WATERTIGHT`, `genus = 1`, `FACETED_BREP = 0`, and `< 1e-5` STEP AP242 export → import round-trip volume invariance.
 - **Checks:** `RUSTFLAGS="-D warnings" cargo test -p kyrn-sketch -p kyrn-cli --test step_roundtrip --release` — all passed, zero warnings.
+
+
+## v2.8.0 — Multi-Body Assemblies, Exact B-Rep Clash Detection, Multi-Body STEP AP242 & Multi-Material PBR Cutaway (`kyrn-ops`, `kyrn-io`, `kyrn-render`, `kyrn-dsl`, `kyrn-cli`)
+- **Deliverables:**
+  - `kyrn-ops/src/assembly.rs`: `Assembly`, `AssemblyPart`, `ClashStatus` (`Clear`/`FlushContact`/`HardClash`), `ClashReport`, multi-material BOM `mass_summary()` (mass-weighted exact centroid), and pairwise exact B-Rep `intersect(a, b)` narrow-phase clash audit (`check_clashes()`).
+  - `kyrn-io/src/step.rs`: Added `export_step_assembly(parts, assembly_name, schema)` emitting multi-body ISO-10303-21 STEP AP214/AP242 files with named `MANIFOLD_SOLID_BREP` / `BREP_WITH_VOIDS` solids (`FACETED_BREP == 0`).
+  - `kyrn-render/src/renderer.rs`: Added `render_assembly_quad_sheet` & `render_assembly_view` with per-part metallic PBR shading and ISO 128 alternating 45°/135° cross-section cutaway hatching.
+  - `kyrn-dsl` (`parser.rs`, `eval.rs`): Added `assembly <name> { instance(solid, name=..., material=..., at=..., rotate_z=...) }` block syntax.
+  - `kyrn-cli` (`main.rs`, `mcp.rs`): Wired multi-body assemblies into `build`, `eval` (BOM + exact clash audit + multi-body STEP check), `render`, and Slim 5-tool MCP server (`kyrn_build`, `kyrn_eval`, `kyrn_render`).
+  - `crates/kyrn-cli/tests/step_roundtrip.rs`: Verified 3-body meshed involute gear pair + shaft assembly (`ZERO hard clashes`, 3-body STEP AP242 export → `import_step` round-trip `< 1e-5` vol error on every body).
+- **Checks:** `RUSTFLAGS="-D warnings" cargo test --workspace --release` (all 56 tests passed) + `cargo check -p kyrn-cli --no-default-features --features lite` — zero warnings.

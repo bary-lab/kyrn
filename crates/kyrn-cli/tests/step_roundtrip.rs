@@ -4,7 +4,7 @@
 
 use kyrn_brep::SolidId;
 use kyrn_dsl::eval_script;
-use kyrn_io::{export_step, import_step, validate_step, StepSchema};
+use kyrn_io::{export_step, export_step_assembly, import_step, validate_step, StepSchema};
 use std::fs;
 use std::path::Path;
 
@@ -132,4 +132,52 @@ fn test_involute_spur_gear_nurbs_flanks_step_roundtrip() {
     let mp1 = imp.mass_properties(Some(SolidId(0)));
     let err = (mp1.volume - mp0.volume).abs() / mp0.volume;
     assert!(err < 1e-5, "Gear STEP roundtrip vol err {err:.2e}");
+}
+
+#[test]
+fn test_multi_body_assembly_dsl_step_roundtrip_and_clash_audit() {
+    let src = r#"
+        let g1 = involute_gear(m=2mm, z=12, alpha=20deg)
+          | extrude(h=10mm)
+          | hole(at=(0, 0, 10mm), axis="-z", d=8mm, depth="through")
+        let shaft = cylinder(d=7.8mm, h=22mm, at=(0, 0, -6mm))
+
+        assembly gear_pair_demo {
+            instance(g1, name="sun_gear", material="titanium")
+            instance(g1, name="planet_gear", material="brass", at=(24mm, 0, 0), rotate_z=195deg)
+            instance(shaft, name="sun_shaft", material="steel")
+        }
+    "#;
+    let out = eval_script(src).expect("eval multi-body assembly");
+    let asm = out.assembly.expect("expected Some(Assembly)");
+    assert_eq!(asm.parts.len(), 3);
+    assert!(
+        !asm.has_hard_clash(),
+        "Properly meshed involute gear pair + clearance shaft must have ZERO hard clashes: {:?}",
+        asm.check_clashes()
+    );
+
+    let refs: Vec<(&str, &kyrn_brep::BRep)> = asm
+        .parts
+        .iter()
+        .map(|p| (p.name.as_str(), &p.brep))
+        .collect();
+    let step = export_step_assembly(&refs, &asm.name, StepSchema::Ap242);
+    let audit = validate_step(&step);
+    assert!(audit.valid_iso_10303_21, "Assembly STEP invalid: {:?}", audit.issues);
+    assert_eq!(audit.faceted_breps, 0);
+    assert_eq!(audit.manifold_solid_breps, 3);
+
+    // Import all 3 bodies back via `import_step`!
+    let imported = import_step(&step).expect("import multi-body assembly STEP");
+    assert_eq!(imported.solids.len(), 3, "Expected 3 MANIFOLD_SOLID_BREP bodies imported");
+    for (idx, part) in asm.parts.iter().enumerate() {
+        let sid = SolidId(idx);
+        let t_imp = imported.validate(Some(sid));
+        assert!(t_imp.valid, "Imported body {} invalid: {:?}", part.name, t_imp.issues);
+        let mp0 = part.brep.mass_properties(Some(SolidId(0)));
+        let mp1 = imported.mass_properties(Some(sid));
+        let err = (mp1.volume - mp0.volume).abs() / mp0.volume;
+        assert!(err < 1e-5, "Body {} STEP roundtrip vol err {err:.2e}", part.name);
+    }
 }

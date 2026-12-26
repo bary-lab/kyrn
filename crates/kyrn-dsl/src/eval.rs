@@ -8,8 +8,8 @@ use kyrn_ops::{
     make_helical_spring, make_hole_tool, make_sphere, make_torus, mirror_solid,
     pattern_circular_subtract, pattern_circular_union, pattern_linear_subtract,
     pattern_linear_union, revolve_profile, shell_solid, subtract, sweep_helix,
-    sweep_pipe_polyline, sweep_profile, union, EdgeQuery, EdgeSelector, ExtrudeOptions, FaceQuery,
-    FaceSelector, HoleSpec, RevolveOptions,
+    sweep_pipe_polyline, sweep_profile, union, Assembly, EdgeQuery, EdgeSelector, ExtrudeOptions,
+    FaceQuery, FaceSelector, HoleSpec, RevolveOptions,
 };
 use kyrn_sketch::{involute_gear_loop, Constraint, GearSpec, Loop2D, Profile2D, Sketch};
 use std::collections::HashMap;
@@ -26,6 +26,7 @@ pub struct FeatureRecord {
 pub struct EvalOutput {
     pub part_name: String,
     pub solid: BRep,
+    pub assembly: Option<Assembly>,
     pub features: Vec<FeatureRecord>,
     pub sketch_reports: Vec<(String, kyrn_sketch::SolveReport)>,
     pub sketch_svgs: Vec<(String, String)>,
@@ -59,6 +60,7 @@ struct Env {
     features: Vec<FeatureRecord>,
     sketch_reports: Vec<(String, kyrn_sketch::SolveReport)>,
     sketch_svgs: Vec<(String, String)>,
+    assembly: Option<Assembly>,
     part_name: String,
 }
 
@@ -75,6 +77,7 @@ impl Env {
             features: Vec::new(),
             sketch_reports: Vec::new(),
             sketch_svgs: Vec::new(),
+            assembly: None,
             part_name: "kyrn_part".to_string(),
         }
     }
@@ -144,6 +147,16 @@ impl Env {
                     if let Some(v) = res {
                         self.vars.insert(name.clone(), v.clone());
                         last = Some(v);
+                    }
+                }
+                Stmt::Assembly { name, body } => {
+                    self.part_name = name.clone();
+                    self.assembly = Some(Assembly::new(name.clone()));
+                    let _ = self.eval_stmts(body)?;
+                    if let Some(ref asm) = self.assembly {
+                        if let Some(first) = asm.parts.first() {
+                            last = Some(Value::Solid(first.brep.clone()));
+                        }
                     }
                 }
                 Stmt::Expr(e) => {
@@ -567,6 +580,34 @@ impl Env {
                 let s = subtract(a, b, "subtract");
                 self.record("subtract", &s);
                 Ok(Value::Solid(s))
+            }
+            "instance" | "add_part" => {
+                let mut solid = pos
+                    .first()
+                    .or_else(|| kw.get("part"))
+                    .ok_or("instance() requires a solid part argument")?
+                    .as_solid()?
+                    .clone();
+                if let Some(rot_ang) = kw.get("rotate_z").and_then(|v| v.as_num().ok()) {
+                    solid = solid.transformed(&Transform::rotate_axis(Vec3::ZERO, Vec3::Z, rot_ang));
+                }
+                if let Some(at) = kw.get("at").and_then(|v| v.as_vec3().ok()) {
+                    solid = solid.transformed(&Transform::translate(at));
+                }
+                let inst_name = kw
+                    .get("name")
+                    .and_then(|v| v.as_str().ok())
+                    .unwrap_or("part")
+                    .to_string();
+                let material = kw
+                    .get("material")
+                    .and_then(|v| v.as_str().ok())
+                    .unwrap_or("aluminum")
+                    .to_string();
+                if let Some(ref mut asm) = self.assembly {
+                    asm.add_part(inst_name, solid.clone(), material);
+                }
+                Ok(Value::Solid(solid))
             }
             "intersect" => {
                 let a = pos[0].as_solid()?;
@@ -1440,6 +1481,7 @@ pub fn eval_script(src: &str) -> Result<EvalOutput, String> {
     Ok(EvalOutput {
         part_name: env.part_name,
         solid,
+        assembly: env.assembly,
         features: env.features,
         sketch_reports: env.sketch_reports,
         sketch_svgs: env.sketch_svgs,
