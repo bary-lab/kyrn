@@ -94,85 +94,161 @@ impl BRep {
         mesh.edge_polylines.sort_by_key(|(eid, _)| eid.0);
 
         // Step 2: Tessellate each face conformally to its exact discretized edge loops
-        for &fid in &face_ids {
-            let f = &self.faces[fid.0];
-            let (outer_3d_raw, inners_3d_raw) = self.collect_face_loop_polylines(fid, &edge_pts);
-            let (outer_uv, outer_3d) = self.unwrap_loop_uv_with_3d(fid, &outer_3d_raw);
-            if outer_uv.len() < 3 {
-                continue;
-            }
-            let outer_center =
-                outer_uv.iter().copied().fold(Vec2::ZERO, |a, b| a + b) / (outer_uv.len() as f64);
-            let u_per = f.surface.is_u_periodic();
-            let v_per = f.surface.is_v_periodic();
+        // Uses zero-dependency `std::thread::scope` when face count justifies multi-core parallelism,
+        // assembling results in exact `face_ids` order for bit-for-bit determinism!
+        let n_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(8);
 
-            let mut inners_uv = Vec::with_capacity(inners_3d_raw.len());
-            let mut inners_3d = Vec::with_capacity(inners_3d_raw.len());
-            for hole_3d_raw in &inners_3d_raw {
-                let (mut huv, h3d) = self.unwrap_loop_uv_with_3d(fid, hole_3d_raw);
-                if huv.len() >= 3 {
-                    let c =
-                        huv.iter().copied().fold(Vec2::ZERO, |a, b| a + b) / (huv.len() as f64);
-                    if let Some(per) = u_per {
-                        let k = ((outer_center.x - c.x) / per).round();
-                        for p in &mut huv {
-                            p.x += k * per;
-                        }
+        let face_batches: Vec<(Vec<Vec3>, Vec<Vec3>, Vec<[u32; 3]>, Vec<FaceId>)> =
+            if face_ids.len() >= 12 && n_threads > 1 {
+                let chunk_sz = face_ids.len().div_ceil(n_threads);
+                let edge_pts_ref = &edge_pts;
+                std::thread::scope(|s| {
+                    let mut handles = Vec::new();
+                    for chunk in face_ids.chunks(chunk_sz) {
+                        handles.push(s.spawn(move || {
+                            let mut pos = Vec::new();
+                            let mut nrm = Vec::new();
+                            let mut idx = Vec::new();
+                            let mut fids_out = Vec::new();
+                            for &fid in chunk {
+                                self.tessellate_face_into(
+                                    fid,
+                                    edge_pts_ref,
+                                    cfg,
+                                    &mut pos,
+                                    &mut nrm,
+                                    &mut idx,
+                                    &mut fids_out,
+                                );
+                            }
+                            (pos, nrm, idx, fids_out)
+                        }));
                     }
-                    if let Some(per) = v_per {
-                        let k = ((outer_center.y - c.y) / per).round();
-                        for p in &mut huv {
-                            p.y += k * per;
-                        }
-                    }
-                    inners_uv.push(huv);
-                    inners_3d.push(h3d);
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("tessellate worker panicked"))
+                        .collect()
+                })
+            } else {
+                let mut pos = Vec::new();
+                let mut nrm = Vec::new();
+                let mut idx = Vec::new();
+                let mut fids_out = Vec::new();
+                for &fid in &face_ids {
+                    self.tessellate_face_into(
+                        fid,
+                        &edge_pts,
+                        cfg,
+                        &mut pos,
+                        &mut nrm,
+                        &mut idx,
+                        &mut fids_out,
+                    );
                 }
-            }
+                vec![(pos, nrm, idx, fids_out)]
+            };
 
-            // Record exact boundary 3D positions indexed by UV so boundary vertices remain bit-exact
-            let mut boundary_map: Vec<(Vec2, Vec3)> = Vec::new();
-            for (&uv, &p3) in outer_uv.iter().zip(outer_3d.iter()) {
-                boundary_map.push((uv, p3));
-            }
-            for (huv, h3d) in inners_uv.iter().zip(inners_3d.iter()) {
-                for (&uv, &p3) in huv.iter().zip(h3d.iter()) {
-                    boundary_map.push((uv, p3));
-                }
-            }
-
-            let uv_mesh = tessellate_face_uv(&f.surface, &outer_uv, &inners_uv, f.same_sense, cfg);
+        for (pos, nrm, idx, fids_out) in face_batches {
             let base = mesh.positions.len() as u32;
-
-            for &uv in &uv_mesh.uvs {
-                // Snap boundary vertices strictly to shared edge 3D coordinates!
-                let pos = boundary_map
-                    .iter()
-                    .find(|(buv, _)| buv.distance(uv) < 1e-9)
-                    .map(|(_, p3)| *p3)
-                    .unwrap_or_else(|| f.surface.point(uv.x, uv.y));
-                let normal = self.face_normal(fid, uv.x, uv.y);
-                mesh.positions.push(pos);
-                mesh.normals.push(normal);
+            mesh.positions.extend(pos);
+            mesh.normals.extend(nrm);
+            for [i0, i1, i2] in idx {
+                mesh.indices.push([i0 + base, i1 + base, i2 + base]);
             }
-
-            for tri in uv_mesh.tris {
-                let i0 = (base + tri[0] as u32) as usize;
-                let i1 = (base + tri[1] as u32) as usize;
-                let i2 = (base + tri[2] as u32) as usize;
-                // Skip zero-area degenerate pole triangles (where unfolded pole UV edge collapses in 3D)
-                let p0 = mesh.positions[i0];
-                let p1 = mesh.positions[i1];
-                let p2 = mesh.positions[i2];
-                if (p1 - p0).cross(p2 - p0).norm_sq() < 1e-14 {
-                    continue;
-                }
-                mesh.indices.push([i0 as u32, i1 as u32, i2 as u32]);
-                mesh.tri_faces.push(fid);
-            }
+            mesh.tri_faces.extend(fids_out);
         }
 
         mesh
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tessellate_face_into(
+        &self,
+        fid: FaceId,
+        edge_pts: &HashMap<EdgeId, Vec<Vec3>>,
+        cfg: TessellationConfig,
+        positions: &mut Vec<Vec3>,
+        normals: &mut Vec<Vec3>,
+        indices: &mut Vec<[u32; 3]>,
+        tri_faces: &mut Vec<FaceId>,
+    ) {
+        let f = &self.faces[fid.0];
+        let (outer_3d_raw, inners_3d_raw) = self.collect_face_loop_polylines(fid, edge_pts);
+        let (outer_uv, outer_3d) = self.unwrap_loop_uv_with_3d(fid, &outer_3d_raw);
+        if outer_uv.len() < 3 {
+            return;
+        }
+        let outer_center =
+            outer_uv.iter().copied().fold(Vec2::ZERO, |a, b| a + b) / (outer_uv.len() as f64);
+        let u_per = f.surface.is_u_periodic();
+        let v_per = f.surface.is_v_periodic();
+
+        let mut inners_uv = Vec::with_capacity(inners_3d_raw.len());
+        let mut inners_3d = Vec::with_capacity(inners_3d_raw.len());
+        for hole_3d_raw in &inners_3d_raw {
+            let (mut huv, h3d) = self.unwrap_loop_uv_with_3d(fid, hole_3d_raw);
+            if huv.len() >= 3 {
+                let c = huv.iter().copied().fold(Vec2::ZERO, |a, b| a + b) / (huv.len() as f64);
+                if let Some(per) = u_per {
+                    let k = ((outer_center.x - c.x) / per).round();
+                    for p in &mut huv {
+                        p.x += k * per;
+                    }
+                }
+                if let Some(per) = v_per {
+                    let k = ((outer_center.y - c.y) / per).round();
+                    for p in &mut huv {
+                        p.y += k * per;
+                    }
+                }
+                inners_uv.push(huv);
+                inners_3d.push(h3d);
+            }
+        }
+
+        // Record exact boundary 3D positions indexed by UV so boundary vertices remain bit-exact
+        let mut boundary_map: Vec<(Vec2, Vec3)> = Vec::new();
+        for (&uv, &p3) in outer_uv.iter().zip(outer_3d.iter()) {
+            boundary_map.push((uv, p3));
+        }
+        for (huv, h3d) in inners_uv.iter().zip(inners_3d.iter()) {
+            for (&uv, &p3) in huv.iter().zip(h3d.iter()) {
+                boundary_map.push((uv, p3));
+            }
+        }
+
+        let uv_mesh = tessellate_face_uv(&f.surface, &outer_uv, &inners_uv, f.same_sense, cfg);
+        let base = positions.len() as u32;
+
+        for &uv in &uv_mesh.uvs {
+            // Snap boundary vertices strictly to shared edge 3D coordinates!
+            let pos = boundary_map
+                .iter()
+                .find(|(buv, _)| buv.distance(uv) < 1e-9)
+                .map(|(_, p3)| *p3)
+                .unwrap_or_else(|| f.surface.point(uv.x, uv.y));
+            let normal = self.face_normal(fid, uv.x, uv.y);
+            positions.push(pos);
+            normals.push(normal);
+        }
+
+        for tri in uv_mesh.tris {
+            let i0 = (base + tri[0] as u32) as usize;
+            let i1 = (base + tri[1] as u32) as usize;
+            let i2 = (base + tri[2] as u32) as usize;
+            // Skip zero-area degenerate pole triangles (where unfolded pole UV edge collapses in 3D)
+            let p0 = positions[i0];
+            let p1 = positions[i1];
+            let p2 = positions[i2];
+            if (p1 - p0).cross(p2 - p0).norm_sq() < 1e-14 {
+                continue;
+            }
+            indices.push([i0 as u32, i1 as u32, i2 as u32]);
+            tri_faces.push(fid);
+        }
     }
 
     pub(crate) fn collect_face_loop_polylines(

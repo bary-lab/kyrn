@@ -111,11 +111,8 @@ impl BRep {
             Some(sid) if sid.0 < self.solids.len() => self.solid_faces(sid),
             _ => (0..self.faces.len()).map(FaceId).collect(),
         };
-        let mut solid_bbox = BBox3::EMPTY;
-        let mut faces = Vec::with_capacity(face_ids.len());
-        for fid in face_ids {
+        let build_one = |fid: FaceId| -> FaceAccel {
             let bbox = self.face_bbox(fid);
-            solid_bbox.expand_bbox(&bbox);
             let (outer_uv, inners_uv) = self.face_uv_polygons(fid, 0.015, 0.12);
             let f = &self.faces[fid.0];
             let nurbs_seeds = if matches!(
@@ -142,7 +139,7 @@ impl BRep {
             } else {
                 Vec::new()
             };
-            faces.push(FaceAccel {
+            FaceAccel {
                 fid,
                 bbox,
                 outer_uv,
@@ -150,9 +147,81 @@ impl BRep {
                 u_per: f.surface.is_u_periodic(),
                 v_per: f.surface.is_v_periodic(),
                 nurbs_seeds,
-            });
+            }
+        };
+
+        let n_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(8);
+        let faces: Vec<FaceAccel> = if face_ids.len() >= 16 && n_threads > 1 {
+            let chunk_sz = face_ids.len().div_ceil(n_threads);
+            std::thread::scope(|s| {
+                let mut handles = Vec::new();
+                for chunk in face_ids.chunks(chunk_sz) {
+                    handles.push(s.spawn(move || {
+                        chunk.iter().map(|&fid| build_one(fid)).collect::<Vec<_>>()
+                    }));
+                }
+                let mut out = Vec::with_capacity(face_ids.len());
+                for h in handles {
+                    out.extend(h.join().expect("build_ray_index worker panicked"));
+                }
+                out
+            })
+        } else {
+            face_ids.into_iter().map(build_one).collect()
+        };
+
+        let mut solid_bbox = BBox3::EMPTY;
+        for fa in &faces {
+            solid_bbox.expand_bbox(&fa.bbox);
         }
         RayIndex { solid_bbox, faces }
+    }
+
+    /// Ultra-fast early-exit analytic shadow ray query for HLR visibility testing:
+    /// returns `true` immediately as soon as any occluding face is hit strictly before `target_t - 0.15`
+    /// (zero normal evaluation, zero Vec sorting, zero extra allocations!).
+    pub fn ray_occluded_indexed(
+        &self,
+        idx: &RayIndex,
+        origin: Vec3,
+        dir: Vec3,
+        target_t: f64,
+        owner_faces: &[FaceId],
+    ) -> bool {
+        let d = dir.normalize();
+        if idx.solid_bbox.inflate(1e-2).intersect_ray(origin, d).is_none() {
+            return false;
+        }
+        let max_t = target_t - 0.15;
+        for fa in &idx.faces {
+            let Some((t_near, _)) = fa.bbox.inflate(1e-3).intersect_ray(origin, d) else {
+                continue;
+            };
+            if t_near > max_t {
+                continue;
+            }
+            let f = &self.faces[fa.fid.0];
+            let raw_hits = if !fa.nurbs_seeds.is_empty() {
+                ray_intersect_nurbs_seeded(&f.surface, &fa.nurbs_seeds, origin, d)
+            } else {
+                f.surface.ray_intersect(origin, d)
+            };
+            for (t, u, v) in raw_hits {
+                if t <= 1e-7 || t >= max_t {
+                    continue;
+                }
+                if owner_faces.contains(&fa.fid) && (target_t - t) < 0.8 {
+                    continue;
+                }
+                if fa.uv_in_face(u, v, 1e-5) >= 0 {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Fast accelerated analytic raycast using a prebuilt `RayIndex`.

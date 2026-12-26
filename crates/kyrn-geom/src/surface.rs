@@ -538,53 +538,99 @@ impl Surface {
                 major_radius,
                 minor_radius,
             } => {
-                // Bracket roots of f(t) = (sqrt(x^2+y^2) - R)^2 + z^2 - r^2 along bounding sphere segment
+                // Tight bounding-sphere + Z-slab clip + origin-shifted exact zero-sqrt quartic solver!
                 let o = frame.world_to_local(origin);
                 let dl = frame.vector_to_local(d);
-                let bound_r = major_radius + minor_radius + 1.0;
+                let r_maj = *major_radius;
+                let r_min = *minor_radius;
+                let bound_r = r_maj + r_min + 0.05;
                 let b = 2.0 * o.dot(dl);
                 let c = o.norm_sq() - bound_r * bound_r;
                 let disc = b * b - 4.0 * c;
                 if disc >= 0.0 {
                     let sd = disc.sqrt();
-                    let t_lo = ((-b - sd) * 0.5).max(1e-7);
-                    let t_hi = (-b + sd) * 0.5;
+                    let mut t_lo = ((-b - sd) * 0.5).max(1e-7);
+                    let mut t_hi = (-b + sd) * 0.5;
+                    // Exact Z-slab rejection: torus lies strictly in |z| <= r_min
+                    let z_pad = r_min + 0.05;
+                    if dl.z.abs() > 1e-12 {
+                        let za = (-z_pad - o.z) / dl.z;
+                        let zb = (z_pad - o.z) / dl.z;
+                        t_lo = t_lo.max(za.min(zb));
+                        t_hi = t_hi.min(za.max(zb));
+                    } else if o.z.abs() > z_pad {
+                        t_hi = -1.0;
+                    }
                     if t_hi > t_lo {
-                        let eval_f = |t: f64| -> f64 {
-                            let q = o + dl * t;
-                            let rho = (q.x * q.x + q.y * q.y).sqrt();
-                            let dr = rho - *major_radius;
-                            dr * dr + q.z * q.z - minor_radius * minor_radius
+                        // Shift origin to t_lo so s = t - t_lo stays small (eliminates t^4 cancellation!)
+                        let os = o + dl * t_lo;
+                        let span = t_hi - t_lo;
+                        let k = os.norm_sq() + r_maj * r_maj - r_min * r_min;
+                        let m = 2.0 * os.dot(dl);
+                        let rr4 = 4.0 * r_maj * r_maj;
+                        let axy = dl.x * dl.x + dl.y * dl.y;
+                        let bxy = 2.0 * (os.x * dl.x + os.y * dl.y);
+                        let cxy = os.x * os.x + os.y * os.y;
+                        let c3 = 2.0 * m;
+                        let c2 = m * m + 2.0 * k - rr4 * axy;
+                        let c1 = 2.0 * m * k - rr4 * bxy;
+                        let c0 = k * k - rr4 * cxy;
+
+                        let eval_p = |s: f64| -> (f64, f64) {
+                            let f = (((s + c3) * s + c2) * s + c1) * s + c0;
+                            let df = ((4.0 * s + 3.0 * c3) * s + 2.0 * c2) * s + c1;
+                            (f, df)
                         };
-                        let steps = 64;
-                        let mut prev_t = t_lo;
-                        let mut prev_f = eval_f(prev_t);
+
+                        let steps = 28usize;
+                        let mut prev_s = 0.0;
+                        let mut prev_f = eval_p(0.0).0;
                         for i in 1..=steps {
-                            let cur_t = t_lo + (t_hi - t_lo) * (i as f64) / (steps as f64);
-                            let cur_f = eval_f(cur_t);
+                            let cur_s = span * (i as f64) / (steps as f64);
+                            let cur_f = eval_p(cur_s).0;
                             if prev_f * cur_f <= 0.0 {
-                                // Bisect to 1e-12
-                                let mut a = prev_t;
-                                let mut b_t = cur_t;
+                                // Safeguarded Newton-Bisection to 1e-12 (zero sqrt!)
+                                let mut a = prev_s;
+                                let mut b_s = cur_s;
                                 let mut fa = prev_f;
-                                for _ in 0..48 {
-                                    let m = 0.5 * (a + b_t);
-                                    let fm = eval_f(m);
-                                    if fa * fm <= 0.0 {
-                                        b_t = m;
-                                    } else {
-                                        a = m;
-                                        fa = fm;
+                                let mut s_cur = 0.5 * (a + b_s);
+                                for _ in 0..36 {
+                                    let (fs, dfs) = eval_p(s_cur);
+                                    if (b_s - a) < 1e-11 {
+                                        break;
                                     }
+                                    if fa * fs <= 0.0 {
+                                        b_s = s_cur;
+                                    } else {
+                                        a = s_cur;
+                                        fa = fs;
+                                    }
+                                    let cand = if dfs.abs() > 1e-12 {
+                                        let step = fs / dfs;
+                                        if step.abs() < 1e-12 {
+                                            s_cur -= step;
+                                            break;
+                                        }
+                                        s_cur - step
+                                    } else {
+                                        0.5 * (a + b_s)
+                                    };
+                                    s_cur = if cand > a && cand < b_s {
+                                        cand
+                                    } else {
+                                        0.5 * (a + b_s)
+                                    };
                                 }
-                                let t_hit = 0.5 * (a + b_t);
+                                let t_hit = t_lo + s_cur;
                                 if t_hit > 1e-9 {
-                                    let p = origin + d * t_hit;
-                                    let (u, v, _) = self.project(p);
+                                    let q = o + dl * t_hit;
+                                    let u = normalize_angle(q.y.atan2(q.x));
+                                    let rho = (q.x * q.x + q.y * q.y).sqrt();
+                                    let v = normalize_angle(q.z.atan2(rho - r_maj));
                                     hits.push((t_hit, u, v));
                                 }
                             }
-                            prev_t = cur_t;
+                            prev_s = cur_s;
                             prev_f = cur_f;
                         }
                     }

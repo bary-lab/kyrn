@@ -108,35 +108,30 @@ pub fn project_brep_hlr_indexed(
     let is_point_visible = |p: Vec3, owner_faces: &[FaceId]| -> bool {
         let origin = p + view.view_dir * ray_back;
         let dir = -view.view_dir;
-        let target_t = ray_back;
-        for hit in brep.raycast_indexed(ray_idx, origin, dir) {
-            if hit.t < target_t - 0.15 {
-                if owner_faces.contains(&hit.face) && (target_t - hit.t) < 0.8 {
-                    continue;
-                }
-                return false;
-            }
-            if hit.t >= target_t - 0.15 {
-                break;
-            }
-        }
-        true
+        !brep.ray_occluded_indexed(ray_idx, origin, dir, ray_back, owner_faces)
     };
 
     let mut bbox = BBox2::EMPTY;
     let mut segments: Vec<ProjectedSeg> = Vec::new();
     let mut circles: Vec<ProjectedCircle> = Vec::new();
     let mut seen_edges: HashSet<EdgeId> = HashSet::new();
-
-    // 1. Collect all active edges + classify visibility along subdivided curve segments
+    let mut active_edges: Vec<EdgeId> = Vec::new();
     for &fid in &face_ids {
         for oe in brep.face_oriented_edges(fid) {
-            if !seen_edges.insert(oe.edge) {
-                continue;
+            if seen_edges.insert(oe.edge) {
+                active_edges.push(oe.edge);
             }
-            let e = &brep.edges[oe.edge.0];
+        }
+    }
+
+    let process_edge_slice = |edges_slice: &[EdgeId]| -> (BBox2, Vec<ProjectedSeg>, Vec<ProjectedCircle>) {
+        let mut l_bb = BBox2::EMPTY;
+        let mut l_segs = Vec::new();
+        let mut l_circs = Vec::new();
+        for &eid in edges_slice {
+            let e = &brep.edges[eid.0];
             let inc: Vec<FaceId> = brep
-                .edge_incident_faces(oe.edge)
+                .edge_incident_faces(eid)
                 .into_iter()
                 .map(|(f, _)| f)
                 .collect();
@@ -177,7 +172,7 @@ pub fn project_brep_hlr_indexed(
                         matches!(brep.faces[af.0].surface, Surface::Cylinder { .. })
                             && !brep.faces[af.0].same_sense
                     });
-                    circles.push(ProjectedCircle {
+                    l_circs.push(ProjectedCircle {
                         center: c2,
                         radius: *radius,
                         is_full: (sweep.abs() - std::f64::consts::TAU).abs() < 0.05,
@@ -213,20 +208,52 @@ pub fn project_brep_hlr_indexed(
                 let p1 = w[1];
                 let q0 = view.project(p0);
                 let q1 = view.project(p1);
-                bbox.expand_point(q0);
-                bbox.expand_point(q1);
+                l_bb.expand_point(q0);
+                l_bb.expand_point(q1);
                 if q0.distance(q1) < 1e-4 {
                     continue;
                 }
                 let mid = p0.lerp(p1, 0.5);
                 let visible = is_point_visible(mid, &inc);
-                segments.push(ProjectedSeg {
+                l_segs.push(ProjectedSeg {
                     a: q0,
                     b: q1,
                     visible,
                 });
             }
         }
+        (l_bb, l_segs, l_circs)
+    };
+
+    // 1. Collect all active edges + classify visibility along subdivided curve segments (2-way parallel for dense B-Reps)
+    if active_edges.len() >= 48 {
+        let mid_idx = active_edges.len() / 2;
+        let (left_edges, right_edges) = active_edges.split_at(mid_idx);
+        let ((bb0, s0, c0), (bb1, s1, c1)) = std::thread::scope(|s| {
+            let h0 = s.spawn(|| process_edge_slice(left_edges));
+            let r1 = process_edge_slice(right_edges);
+            (h0.join().expect("HLR edge worker panicked"), r1)
+        });
+        if bb0.min.x.is_finite() {
+            bbox.expand_point(bb0.min);
+            bbox.expand_point(bb0.max);
+        }
+        if bb1.min.x.is_finite() {
+            bbox.expand_point(bb1.min);
+            bbox.expand_point(bb1.max);
+        }
+        segments.extend(s0);
+        segments.extend(s1);
+        circles.extend(c0);
+        circles.extend(c1);
+    } else {
+        let (bb0, s0, c0) = process_edge_slice(&active_edges);
+        if bb0.min.x.is_finite() {
+            bbox.expand_point(bb0.min);
+            bbox.expand_point(bb0.max);
+        }
+        segments.extend(s0);
+        circles.extend(c0);
     }
 
     // 2. Analytic Silhouette Generators for Cylinders, Cones, Tori, Spheres, and Freeform NURBS!
@@ -469,9 +496,18 @@ fn merge_projected_circles(raw: Vec<ProjectedCircle>) -> Vec<ProjectedCircle> {
 /// `LINE`, `CIRCLE`, `ARC`, `CENTER` crosshairs, and real `Ø` / `R` + tolerance `TEXT` dimensions!
 pub fn export_dxf(brep: &BRep, solid_id: Option<SolidId>, part_name: &str) -> String {
     let idx = brep.build_ray_index(solid_id);
-    let top = project_brep_hlr_indexed(brep, solid_id, &idx, OrthoView::TOP);
-    let front = project_brep_hlr_indexed(brep, solid_id, &idx, OrthoView::FRONT);
-    let right = project_brep_hlr_indexed(brep, solid_id, &idx, OrthoView::RIGHT);
+    let idx_ref = &idx;
+    let (top, front, right) = std::thread::scope(|s| {
+        let h_top = s.spawn(|| project_brep_hlr_indexed(brep, solid_id, idx_ref, OrthoView::TOP));
+        let h_front =
+            s.spawn(|| project_brep_hlr_indexed(brep, solid_id, idx_ref, OrthoView::FRONT));
+        let right = project_brep_hlr_indexed(brep, solid_id, idx_ref, OrthoView::RIGHT);
+        (
+            h_top.join().expect("DXF TOP HLR panicked"),
+            h_front.join().expect("DXF FRONT HLR panicked"),
+            right,
+        )
+    });
 
     let gap = top.bbox.size().x.max(top.bbox.size().y).max(20.0) * 0.45;
     let front_off = Vec2::new(0.0, -(top.bbox.size().y + gap));
@@ -611,11 +647,24 @@ pub fn export_dxf(brep: &BRep, solid_id: Option<SolidId>, part_name: &str) -> St
 /// automatic overall & circular Ø/R/tolerance dimensions, and full ISO engineering title block!
 pub fn export_svg_4view(brep: &BRep, solid_id: Option<SolidId>, part_name: &str) -> String {
     let idx = brep.build_ray_index(solid_id);
-    let top = project_brep_hlr_indexed(brep, solid_id, &idx, OrthoView::TOP);
-    let front = project_brep_hlr_indexed(brep, solid_id, &idx, OrthoView::FRONT);
-    let right = project_brep_hlr_indexed(brep, solid_id, &idx, OrthoView::RIGHT);
-    let iso = project_brep_hlr_indexed(brep, solid_id, &idx, OrthoView::isometric());
-    let mp = brep.mass_properties(solid_id);
+    let idx_ref = &idx;
+    let (top, front, right, iso, mp) = std::thread::scope(|s| {
+        let h_top = s.spawn(|| project_brep_hlr_indexed(brep, solid_id, idx_ref, OrthoView::TOP));
+        let h_front =
+            s.spawn(|| project_brep_hlr_indexed(brep, solid_id, idx_ref, OrthoView::FRONT));
+        let h_right =
+            s.spawn(|| project_brep_hlr_indexed(brep, solid_id, idx_ref, OrthoView::RIGHT));
+        let h_iso =
+            s.spawn(|| project_brep_hlr_indexed(brep, solid_id, idx_ref, OrthoView::isometric()));
+        let mp = brep.mass_properties(solid_id);
+        (
+            h_top.join().expect("SVG TOP HLR panicked"),
+            h_front.join().expect("SVG FRONT HLR panicked"),
+            h_right.join().expect("SVG RIGHT HLR panicked"),
+            h_iso.join().expect("SVG ISO HLR panicked"),
+            mp,
+        )
+    });
     let topo = brep.validate(solid_id);
     let bb = brep.bbox();
     let sz3 = bb.size();

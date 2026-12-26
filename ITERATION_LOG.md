@@ -266,3 +266,17 @@ Tracking every autonomous local milestone (`v0.1.0` → `v1.0.0` → `v2.0.0` �
   - `kyrn-cli` (`main.rs`, `mcp.rs`): Wired multi-body assemblies into `build`, `eval` (BOM + exact clash audit + multi-body STEP check), `render`, and Slim 5-tool MCP server (`kyrn_build`, `kyrn_eval`, `kyrn_render`).
   - `crates/kyrn-cli/tests/step_roundtrip.rs`: Verified 3-body meshed involute gear pair + shaft assembly (`ZERO hard clashes`, 3-body STEP AP242 export → `import_step` round-trip `< 1e-5` vol error on every body).
 - **Checks:** `RUSTFLAGS="-D warnings" cargo test --workspace --release` (all 56 tests passed) + `cargo check -p kyrn-cli --no-default-features --features lite` — zero warnings.
+
+
+## v2.9.0 — Zero-Dependency Multi-Core Parallelism (`std::thread::scope`), Origin-Shifted Quartic Torus Raycast & Early-Exit HLR Shadow Rays (`kyrn-geom`, `kyrn-brep`, `kyrn-io`, `kyrn-render`)
+- **Deliverables:**
+  - `kyrn-render/src/renderer.rs`: Parallelized all 4 quad views in `render_quad_sheet` & `render_assembly_quad_sheet` plus per-part assembly tessellation via zero-dep `std::thread::scope`.
+  - `kyrn-io/src/drawing.rs`: Concurrent `TOP`/`FRONT`/`RIGHT`/`ISOMETRIC` HLR projection + `mass_properties` inside `export_svg_4view` & `export_dxf`, plus 2-way parallel edge projection for dense B-Reps (`>= 48` edges).
+  - `kyrn-brep/src/tessellate.rs` & `classify.rs`: Multi-threaded face tessellation (assembling in exact `face_ids` order for bit-for-bit determinism), parallel `build_ray_index`, and zero-alloc early-exit `ray_occluded_indexed` shadow-ray query for HLR visibility.
+  - `kyrn-geom/src/surface.rs`: Replaced brute-force 64-step + 48-bisection `Torus::ray_intersect` with tight Z-slab rejection + origin-shifted zero-`sqrt` monic quartic Horner evaluation + safeguarded Newton-Bisection (`< 1e-11` root accuracy).
+  - **Measured Speedups (end-to-end CLI build + export/render):**
+    - `01_servo_motor_flange`: 4-view SVG `624.0ms → 158.8ms` (**3.9×**), 1600×1200 quad PNG `436.4ms → 179.6ms` (**2.4×**).
+    - `02_planetary_gearbox_housing`: SVG `499.6ms → 323.4ms`, quad PNG `479.4ms → 277.2ms`.
+    - `03_swept_fluid_valve_block`: SVG `331.6ms → 254.8ms`, quad PNG `491.0ms → 243.7ms` (**2.0×**).
+    - `04_heatsink_fin_enclosure`: DXF **36.1ms**, SVG **49.4ms**, quad PNG `371.9ms → 178.1ms` (**2.1×**).
+- **Checks:** `RUSTFLAGS="-D warnings" cargo test --workspace --release` — all 56 tests passed, zero warnings.

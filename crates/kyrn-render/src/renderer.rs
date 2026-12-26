@@ -130,10 +130,19 @@ pub fn render_assembly_quad_sheet(
     parts: &[(&str, &BRep, MaterialPreset)],
     title: &str,
 ) -> RgbImage {
-    let meshes: Vec<TriMesh> = parts
-        .iter()
-        .map(|(_, b, _)| b.tessellate(Some(SolidId(0)), TessellationConfig::fine()))
-        .collect();
+    let meshes: Vec<TriMesh> = std::thread::scope(|s| {
+        let handles: Vec<_> = parts
+            .iter()
+            .map(|(_, b, _)| {
+                let brep = *b;
+                s.spawn(move || brep.tessellate(Some(SolidId(0)), TessellationConfig::fine()))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("assembly tessellate worker panicked"))
+            .collect()
+    });
     let mut bb = BBox3::EMPTY;
     for (_, b, _) in parts {
         bb.expand_bbox(&b.bbox());
@@ -168,12 +177,24 @@ pub fn render_assembly_quad_sheet(
         ),
     ];
 
-    let panels: Vec<RgbImage> = views
-        .iter()
-        .map(|(cam_p, clip, lbl)| {
-            render_assembly_meshes(parts, &meshes, bb, pw, ph, *cam_p, *clip, Some(lbl.as_str()))
-        })
-        .collect();
+    let meshes_ref = &meshes;
+    let panels: Vec<RgbImage> = std::thread::scope(|s| {
+        let handles: Vec<_> = views
+            .iter()
+            .map(|(cam_p, clip, lbl)| {
+                let cam_p = *cam_p;
+                let clip = *clip;
+                let lbl_ref = lbl.as_str();
+                s.spawn(move || {
+                    render_assembly_meshes(parts, meshes_ref, bb, pw, ph, cam_p, clip, Some(lbl_ref))
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("assembly render panel panicked"))
+            .collect()
+    });
 
     let mut sheet = RgbImage::new(pw * 2, ph * 2);
     let offsets = [(0, 0), (pw, 0), (0, ph), (pw, ph)];
@@ -205,10 +226,19 @@ pub fn render_assembly_view(
     clip_plane: Option<(Vec3, Vec3)>,
     label: Option<&str>,
 ) -> RgbImage {
-    let meshes: Vec<TriMesh> = parts
-        .iter()
-        .map(|(_, b, _)| b.tessellate(Some(SolidId(0)), TessellationConfig::fine()))
-        .collect();
+    let meshes: Vec<TriMesh> = std::thread::scope(|s| {
+        let handles: Vec<_> = parts
+            .iter()
+            .map(|(_, b, _)| {
+                let brep = *b;
+                s.spawn(move || brep.tessellate(Some(SolidId(0)), TessellationConfig::fine()))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("assembly tessellate worker panicked"))
+            .collect()
+    });
     let mut bb = BBox3::EMPTY;
     for (_, b, _) in parts {
         bb.expand_bbox(&b.bbox());
@@ -675,10 +705,17 @@ pub fn render_quad_sheet(
         },
     ];
 
-    let panels: Vec<RgbImage> = views
-        .iter()
-        .map(|vc| render_mesh_view(brep, &mesh, vc))
-        .collect();
+    let mesh_ref = &mesh;
+    let panels: Vec<RgbImage> = std::thread::scope(|s| {
+        let handles: Vec<_> = views
+            .iter()
+            .map(|vc| s.spawn(move || render_mesh_view(brep, mesh_ref, vc)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("quad panel worker panicked"))
+            .collect()
+    });
 
     let mut sheet = RgbImage::new(pw * 2, ph * 2);
     let offsets = [(0, 0), (pw, 0), (0, ph), (pw, ph)];
