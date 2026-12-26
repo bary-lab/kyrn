@@ -3,13 +3,13 @@ use kyrn_brep::{BRep, EdgeId, FaceId, SolidId};
 use kyrn_geom::{Curve3D, NurbsCurve, SurfaceKind};
 use kyrn_math::{Frame3, Transform, Vec2, Vec3};
 use kyrn_ops::{
-    add_hole, chamfer_edges, chamfer_edges_angle, chamfer_edges_asymmetric, extrude_profile,
-    fillet_edges, intersect, loft_profiles, make_box,
-    make_cone, make_cylinder, make_hole_tool, make_sphere, make_torus, mirror_solid,
+    add_hole, chamfer_edges, chamfer_edges_angle, chamfer_edges_asymmetric, draft_solid,
+    extrude_profile, fillet_edges, intersect, loft_profiles, make_box, make_cone, make_cylinder,
+    make_helical_spring, make_hole_tool, make_sphere, make_torus, mirror_solid,
     pattern_circular_subtract, pattern_circular_union, pattern_linear_subtract,
-    pattern_linear_union, revolve_profile, shell_solid, subtract, sweep_pipe_polyline,
-    sweep_profile, union, EdgeQuery, EdgeSelector, ExtrudeOptions, FaceQuery, FaceSelector,
-    HoleSpec, RevolveOptions,
+    pattern_linear_union, revolve_profile, shell_solid, subtract, sweep_helix,
+    sweep_pipe_polyline, sweep_profile, union, EdgeQuery, EdgeSelector, ExtrudeOptions, FaceQuery,
+    FaceSelector, HoleSpec, RevolveOptions,
 };
 use kyrn_sketch::{Constraint, Loop2D, Profile2D, Sketch};
 use std::collections::HashMap;
@@ -501,6 +501,35 @@ impl Env {
                 self.record("sweep", &s);
                 Ok(Value::Solid(s))
             }
+            "helix" => {
+                let r = get_num(&pos, &kw, "r", 0)?;
+                let pitch = get_num(&pos, &kw, "pitch", 1)?;
+                let turns = get_num(&pos, &kw, "turns", 2)?;
+                let at = kw
+                    .get("at")
+                    .and_then(|v| v.as_vec3().ok())
+                    .unwrap_or(Vec3::ZERO);
+                let axis = parse_axis(&kw, "axis", Vec3::Z)?;
+                let right_handed = get_bool(&kw, "right_handed", true);
+                let frame = Frame3::from_origin_normal(at, axis);
+                let s = if let Some(prof_v) = kw.get("profile") {
+                    let lp = prof_v.as_loop()?;
+                    sweep_helix(frame, r, pitch, turns, &lp, right_handed, "helix")
+                } else {
+                    let wire_r = if let Some(wd) = kw.get("wire_d") {
+                        0.5 * wd.as_num()?
+                    } else {
+                        get_num(&pos, &kw, "wire_r", 3)?
+                    };
+                    if right_handed {
+                        make_helical_spring(frame, r, pitch, turns, wire_r, "helix")
+                    } else {
+                        sweep_helix(frame, r, pitch, turns, &Loop2D::circle(Vec2::ZERO, wire_r), false, "helix")
+                    }
+                };
+                self.record("helix", &s);
+                Ok(Value::Solid(s))
+            }
 
             // Standalone Hole Tool (for use inside pattern_circular / pattern_linear blocks!)
             "hole" => {
@@ -650,6 +679,18 @@ impl Env {
                 let fids = FaceSelector::select(&solid, Some(SolidId(0)), &fq);
                 let out = shell_solid(&solid, &fids, t, "shell")?;
                 self.record(&format!("shell(t={t:.2})"), &out);
+                Ok(Value::Solid(out))
+            }
+            // Analytic mold/die-cast wall draft (`solid | draft(angle=4deg, axis="z", neutral_z=0mm)`)
+            (Value::Solid(solid), "draft") => {
+                let angle = get_num(&pos, &kw, "angle", 0)?;
+                let axis = parse_axis(&kw, "axis", Vec3::Z)?;
+                let neutral_z = kw
+                    .get("neutral_z")
+                    .and_then(|v| v.as_num().ok())
+                    .unwrap_or_else(|| solid.bbox().min.dot(axis));
+                let out = draft_solid(&solid, axis, neutral_z, angle, "draft")?;
+                self.record(&format!("draft({:.1}deg)", angle.to_degrees()), &out);
                 Ok(Value::Solid(out))
             }
             // Rigid transforms

@@ -238,3 +238,12 @@ Tracking every autonomous local milestone (`v0.1.0` → `v1.0.0` → `v2.0.0` �
   - `kyrn-ops/src/fillet.rs`: Unified `PlaneCylinder` into an exact 2D meridian solver (`EdgeBlendGeom::Axisymmetric`) supporting `Plane-Cylinder`, `Plane-Cone`, `Cylinder-Cone`, and `Cone-Cone` circular edges (both convex and concave) with exact rolling-ball `TOROIDAL_SURFACE` fillets and exact `CONICAL_SURFACE` / `CYLINDRICAL_SURFACE` / `PLANE` chamfers.
   - Verified frustum top torus fillet + bottom conical chamfer and coaxial `Cylinder-Cone` pipe-reducer transition ridge torus fillet (`VALID & WATERTIGHT`, zero warnings).
 - **Checks:** `RUSTFLAGS="-D warnings" cargo test --workspace --release` — 51/51 suites passed, zero warnings.
+
+
+## v2.6.0 — True Analytic Mold/Cast Wall `draft_solid` & Exact 3D NURBS Helical Sweep (`kyrn-ops`, `kyrn-dsl`)
+- **Deliverables:**
+  - `kyrn-ops/src/draft_helix.rs`:
+    - `draft_solid`: True analytic mold/die-cast wall drafting tilting vertical `Plane`s into exact slanted `PLANE`s and transforming vertical `Cylinder`s into exact `CONICAL_SURFACE` frusta around an arbitrary neutral plane (verified `< 1e-5` frustum & prismatoid volume on drafted cylinders, boxes, and rounded die-cast housings).
+    - `sweep_helix` & `make_helical_spring`: Exact 3D NURBS helical sweep with zero-twist radial-locked cross-section frames (local `+X` strictly radially outward, `+Z` strictly helix-tangent) for compression springs and helical ISO threads (verified 3.5-turn compression spring exact Pappus helix volume & watertight B-Rep).
+  - `kyrn-dsl/src/eval.rs`: Exposed `solid | draft(angle=..., axis=..., neutral_z=...)` and `helix(r=..., pitch=..., turns=..., wire_r=..., profile=..., right_handed=...)`.
+- **Checks:** `RUSTFLAGS="-D warnings" cargo test -p kyrn-ops --lib --release` (24/24) and `kyrn-dsl` — passed, zero warnings.

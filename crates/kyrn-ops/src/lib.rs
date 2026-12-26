@@ -3,6 +3,7 @@
 //! shell, mechanical holes, patterns, and semantic topological selectors.
 
 pub mod boolean;
+pub mod draft_helix;
 pub mod extrude;
 pub mod features;
 pub mod fillet;
@@ -13,6 +14,7 @@ pub mod ssi;
 pub mod sweep_loft;
 
 pub use boolean::{boolean_op, intersect, subtract, union, BoolOp};
+pub use draft_helix::{draft_solid, make_helical_spring, sweep_helix};
 pub use extrude::{extrude_profile, ExtrudeOptions};
 pub use features::{
     add_hole, make_hole_tool, mirror_solid, pattern_circular_subtract, pattern_circular_union,
