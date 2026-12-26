@@ -6,8 +6,13 @@ pub mod extrude;
 pub mod primitives;
 pub mod revolve;
 pub mod select;
+pub mod sweep_loft;
 
 pub use extrude::{extrude_profile, ExtrudeOptions};
 pub use primitives::{make_box, make_cone, make_cylinder, make_sphere, make_torus};
 pub use revolve::{revolve_profile, RevolveOptions};
 pub use select::{EdgeQuery, EdgeSelector, FaceQuery, FaceSelector};
+pub use sweep_loft::{
+    compute_bishop_frames, loft_profiles, make_analytic_torus_elbow, sweep_pipe_polyline,
+    sweep_profile,
+};
