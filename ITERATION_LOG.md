@@ -38,3 +38,7 @@ Tracking every autonomous local milestone (`v0.1.0` → `v1.0.0` → `v2.0.0` �
 ## v0.4.0 — 2D Parametric Sketch & Constraint Solver (`kyrn-sketch`)
 - **Deliverables:** Full 2D sketcher (`Point`, `Line`, `Circle`, `Arc`, `Spline`), Levenberg-Marquardt geometric constraint solver (Coincident, Fix, H/V, Parallel, Perpendicular, Tangent line-circle/line-arc/circle-circle, Distance, H/V Dist, PointOnLine/Circle, Radius, Angle, EqualLength/Radius, Midpoint, Symmetry) with DOF & status reporting, automatic closed-loop wire/hole nesting (`Profile2D`), exact 2D corner fillets, and SVG preview generator.
 - **Checks:** `RUSTFLAGS="-D warnings" cargo test -p kyrn-math -p kyrn-geom -p kyrn-brep -p kyrn-sketch` — all tests passed, max residual `< 1e-10`.
+
+## v0.5.0 — Analytic Primitives, Extrude, Revolve & Semantic Selectors (`kyrn-ops`)
+- **Deliverables:** Exact analytic B-Rep primitives (`Box`, `Cylinder`, `Cone`/Frustum, `Sphere`, `Torus`), `extrude_profile` (arbitrary outer + nested hole loops with lines/arcs/circles/splines + optional draft angle), `revolve_profile` (full 360° & partial revolutions generating exact `Plane`/`Cylinder`/`Cone`/`Sphere`/`Torus`/`Nurbs`), and semantic `FaceSelector`/`EdgeSelector` (`parallel`, `on_face`, `outer`, `convex`, `sharp_only`, `kind`, `radius`, `z`).
+- **Checks:** `RUSTFLAGS="-D warnings" cargo test -p kyrn-ops` — all primitives, multi-hole extrude (genus=2), and revolved bearing ring (genus=1) pass Euler-Poincaré & `< 1e-4` exact analytic mass validation.

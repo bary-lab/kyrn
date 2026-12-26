@@ -96,8 +96,8 @@ impl BRep {
         // Step 2: Tessellate each face conformally to its exact discretized edge loops
         for &fid in &face_ids {
             let f = &self.faces[fid.0];
-            let (outer_3d, inners_3d) = self.collect_face_loop_polylines(fid, &edge_pts);
-            let outer_uv = self.unwrap_loop_uv(fid, &outer_3d);
+            let (outer_3d_raw, inners_3d_raw) = self.collect_face_loop_polylines(fid, &edge_pts);
+            let (outer_uv, outer_3d) = self.unwrap_loop_uv_with_3d(fid, &outer_3d_raw);
             if outer_uv.len() < 3 {
                 continue;
             }
@@ -106,9 +106,10 @@ impl BRep {
             let u_per = f.surface.is_u_periodic();
             let v_per = f.surface.is_v_periodic();
 
-            let mut inners_uv = Vec::with_capacity(inners_3d.len());
-            for hole_3d in &inners_3d {
-                let mut huv = self.unwrap_loop_uv(fid, hole_3d);
+            let mut inners_uv = Vec::with_capacity(inners_3d_raw.len());
+            let mut inners_3d = Vec::with_capacity(inners_3d_raw.len());
+            for hole_3d_raw in &inners_3d_raw {
+                let (mut huv, h3d) = self.unwrap_loop_uv_with_3d(fid, hole_3d_raw);
                 if huv.len() >= 3 {
                     let c =
                         huv.iter().copied().fold(Vec2::ZERO, |a, b| a + b) / (huv.len() as f64);
@@ -125,6 +126,7 @@ impl BRep {
                         }
                     }
                     inners_uv.push(huv);
+                    inners_3d.push(h3d);
                 }
             }
 
@@ -155,8 +157,17 @@ impl BRep {
             }
 
             for tri in uv_mesh.tris {
-                mesh.indices
-                    .push([base + tri[0] as u32, base + tri[1] as u32, base + tri[2] as u32]);
+                let i0 = (base + tri[0] as u32) as usize;
+                let i1 = (base + tri[1] as u32) as usize;
+                let i2 = (base + tri[2] as u32) as usize;
+                // Skip zero-area degenerate pole triangles (where unfolded pole UV edge collapses in 3D)
+                let p0 = mesh.positions[i0];
+                let p1 = mesh.positions[i1];
+                let p2 = mesh.positions[i2];
+                if (p1 - p0).cross(p2 - p0).norm_sq() < 1e-14 {
+                    continue;
+                }
+                mesh.indices.push([i0 as u32, i1 as u32, i2 as u32]);
                 mesh.tri_faces.push(fid);
             }
         }

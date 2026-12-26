@@ -393,32 +393,95 @@ impl BRep {
     }
 
     /// Project a 3D closed loop polyline onto `face`'s `(u, v)` parameter space with
-    /// continuous unwrapping across periodic seams (`2*PI`).
-    pub fn unwrap_loop_uv(&self, face_id: FaceId, pts_3d: &[Vec3]) -> Vec<Vec2> {
+    /// continuous unwrapping across periodic seams (`2*PI`) and exact pole-singularity unfolding
+    /// (for spheres and pointed cones). Returns `(uvs, corresponding_3d_points)`.
+    pub fn unwrap_loop_uv_with_3d(&self, face_id: FaceId, pts_3d: &[Vec3]) -> (Vec<Vec2>, Vec<Vec3>) {
         if pts_3d.is_empty() {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
         let surf = &self.faces[face_id.0].surface;
         let u_per = surf.is_u_periodic();
         let v_per = surf.is_v_periodic();
 
-        let mut uvs = Vec::with_capacity(pts_3d.len());
-        let (u0, v0, _) = surf.project(pts_3d[0]);
-        let mut prev_u = u0;
-        let mut prev_v = v0;
-        uvs.push(Vec2::new(prev_u, prev_v));
+        let is_pole = |p: Vec3| -> bool {
+            match surf {
+                Surface::Sphere { frame, radius } => {
+                    let loc = frame.world_to_local(p);
+                    (loc.x * loc.x + loc.y * loc.y).sqrt() < 1e-5 * radius.max(1.0)
+                }
+                Surface::Cone { frame, .. } => {
+                    let loc = frame.world_to_local(p);
+                    (loc.x * loc.x + loc.y * loc.y).sqrt() < 1e-5
+                }
+                _ => false,
+            }
+        };
 
-        for &p in &pts_3d[1..] {
+        // Find first non-pole point to anchor u unwrapping cleanly
+        let n = pts_3d.len();
+        let first_non_pole = (0..n).find(|&i| !is_pole(pts_3d[i])).unwrap_or(0);
+        let (u_anchor, v_anchor, _) = surf.project(pts_3d[first_non_pole]);
+
+        // Pre-unwrap non-pole points starting from `first_non_pole`
+        let mut raw_u = vec![0.0; n];
+        let mut raw_v = vec![0.0; n];
+        let mut pole_flags = vec![false; n];
+        let mut cur_u = u_anchor;
+        let mut cur_v = v_anchor;
+
+        for step in 0..n {
+            let idx = (first_non_pole + step) % n;
+            let p = pts_3d[idx];
             let (mut u, mut v, _) = surf.project(p);
-            if u_per.is_some() {
-                u = prev_u + angle_diff(prev_u, u);
+            if is_pole(p) {
+                pole_flags[idx] = true;
+                raw_u[idx] = cur_u;
+                if v_per.is_some() {
+                    v = cur_v + angle_diff(cur_v, v);
+                }
+                raw_v[idx] = v;
+                cur_v = v;
+            } else {
+                if u_per.is_some() {
+                    u = cur_u + angle_diff(cur_u, u);
+                }
+                if v_per.is_some() {
+                    v = cur_v + angle_diff(cur_v, v);
+                }
+                raw_u[idx] = u;
+                raw_v[idx] = v;
+                cur_u = u;
+                cur_v = v;
             }
-            if v_per.is_some() {
-                v = prev_v + angle_diff(prev_v, v);
+        }
+
+        // Unfold each pole into `(u_in, pole_v)` followed by `(u_out, pole_v)` so the UV domain
+        // covers the exact rectangle without clipping a wedge near the pole!
+        let mut uvs = Vec::with_capacity(n + 2);
+        let mut out_3d = Vec::with_capacity(n + 2);
+        for i in 0..n {
+            if pole_flags[i] {
+                let prev = (i + n - 1) % n;
+                let next = (i + 1) % n;
+                let u_in = raw_u[prev];
+                let mut u_out = raw_u[next];
+                if u_per.is_some() {
+                    // Keep u_out on same sheet as rest of polygon
+                    let diff = u_out - u_in;
+                    if diff.abs() > std::f64::consts::PI + 1e-4 {
+                        u_out = u_in + angle_diff(u_in, u_out);
+                    }
+                }
+                uvs.push(Vec2::new(u_in, raw_v[i]));
+                out_3d.push(pts_3d[i]);
+                if (u_out - u_in).abs() > 1e-7 {
+                    uvs.push(Vec2::new(u_out, raw_v[i]));
+                    out_3d.push(pts_3d[i]);
+                }
+            } else {
+                uvs.push(Vec2::new(raw_u[i], raw_v[i]));
+                out_3d.push(pts_3d[i]);
             }
-            uvs.push(Vec2::new(u, v));
-            prev_u = u;
-            prev_v = v;
         }
 
         // Shift periodic average into [0, TAU) for canonical consistency
@@ -440,7 +503,11 @@ impl BRep {
                 }
             }
         }
-        uvs
+        (uvs, out_3d)
+    }
+
+    pub fn unwrap_loop_uv(&self, face_id: FaceId, pts_3d: &[Vec3]) -> Vec<Vec2> {
+        self.unwrap_loop_uv_with_3d(face_id, pts_3d).0
     }
 
     /// Compute unwrapped `(outer_uv, inner_uvs)` polygons for `face_id`.
