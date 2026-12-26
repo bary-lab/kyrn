@@ -1,0 +1,38 @@
+// Example 5: Levenberg-Marquardt 2D Constrained Parametric Mechanical Rocker Link
+// Demonstrates tangent arc-line constraints, center distance, radius & horizontal locking
+// solved numerically to < 1e-10 mm residual before analytic B-Rep extrusion & filleting!
+// Run: `kyrn sketch examples/05_constrained_rocker_link.kyrn --svg out/rocker_sketch.svg`
+
+sketch rocker_link {
+    point("c0", 0, 0, fixed=true)
+    point("c1", 57, 2)
+    point("t0", -1, 13)
+    point("t1", 59, 16)
+    point("b0", 1, -13)
+    point("b1", 56, -16)
+
+    line("top", "t0", "t1")
+    line("bot", "b1", "b0")
+    arc("left_arc", "c0", "b0", "t0", ccw=false)
+    arc("right_arc", "c1", "t1", "b1", ccw=false)
+
+    horizontal("c0", "c1")
+    distance("c0", "c1", 60mm)
+    radius("left_arc", 15mm)
+    radius("right_arc", 15mm)
+    tangent("top", "left_arc")
+    tangent("top", "right_arc")
+    tangent("bot", "left_arc")
+    tangent("bot", "right_arc")
+    horizontal("top")
+    horizontal("bot")
+
+    circle(at=(0, 0), r=6mm)
+    circle(at=(60, 0), r=6mm)
+}
+
+part constrained_rocker_link {
+    rocker_link
+      | extrude(h=10mm)
+      | edges(on_face="top", outer=true) | chamfer(d=1.0mm)
+}

@@ -207,3 +207,14 @@ Tracking every autonomous local milestone (`v0.1.0` → `v1.0.0` → `v2.0.0` �
 - **Deliverables:**
   - `BENCHMARK_REPORT.md`: Published full measured benchmarks comparing Kyrn's exact analytic B-Rep/NURBS engine against OpenSCAD-style faceted meshes (`$fn = 16..256`), binary linkage (`otool -L`: `/usr/lib/libSystem.B.dylib` only, **832.2 KB** full / **784.0 KB** lite, **2.23 ms** cold start), all 4 industrial parts' STEP AP242 round-trip accuracy (`5.28e-14` to `1.72e-10`, **3.0×–8.6× smaller than STL**), independent validation of STL, OPC 3MF (ZIP+XML), binary glTF 2.0 (GLB), AutoCAD DXF (`CIRCLE`/`ARC`/`LINE`/`TEXT`), and live JSON-RPC 2.0 `kyrn mcp` 5-tool session (`271.4 ms`).
 - **Checks:** All 4 parts' STEP, STL, 3MF, GLB, DXF, SVG, PNG, and MCP formats verified programmatically with 100% pass rate.
+
+
+## v2.3.0 — Curated Showcase Gallery, Constrained Rocker-Link Example & Bilingual Documentation (`README.md`, `README_ZH.md`)
+- **Deliverables:**
+  - `docs/gallery/`: Added curated 1600×1200 PBR studio quad PNGs (with hatched solid cutaways) and rasterized 4-view ISO HLR engineering drawing previews for all 4 industrial parts.
+  - `examples/05_constrained_rocker_link.kyrn`: Added standalone Levenberg-Marquardt 2D tangent-arc constrained sketch + extrusion showcase.
+  - `README.md` & `README_ZH.md`: Authored comprehensive English and Chinese documentation with architecture diagram, visual showcase tables, CLI/DSL/MCP quickstart, and verified benchmark summaries.
+- **Final Verification:**
+  - `RUSTFLAGS="-D warnings" cargo test --workspace --release` — 49/49 suites (including 50-case chaos fuzz + 4-part AP242/AP214 STEP round-trip), zero warnings.
+  - Binary size audit: `release-lite` full **832 KB** (<= 2.5 MB), `lite` **784 KB** (<= 1.2 MB); `otool -L` links only `/usr/lib/libSystem.B.dylib`.
+  - Git red-line check: `git remote -v` empty (100% local only), **27 clean local tags** (`v0.1.0` → `v2.3.0`).
