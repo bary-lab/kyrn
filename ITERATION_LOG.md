@@ -168,3 +168,9 @@ Tracking every autonomous local milestone (`v0.1.0` → `v1.0.0` → `v2.0.0` �
   - `03_swept_fluid_valve_block`: `572.2 ms -> 53.4 ms` (**10.7× faster**; **352×** faster than pre-`v1.0.0`!)
   - `04_heatsink_fin_enclosure`: `58.5 ms -> 9.2 ms` (**6.4× faster**)
 - **Checks:** `RUSTFLAGS="-D warnings" cargo test --workspace --release` — 44/44 passed, zero warnings.
+
+
+## v1.8.0 — Procedural CAD DSL: User Functions (`fn`), Bounded Loops (`for i in a..b`) & Reassignment (`kyrn-dsl`)
+- **Deliverables:**
+  - `kyrn-dsl/src/{parser.rs, eval.rs}`: Added reusable user-defined geometry functions (`fn name(p1, p2) { ... }` with positional & keyword arguments and lexical scoping), bounded procedural loops (`for i in start..end { ... }`), and variable reassignment (`body = body | ...`). Verified with a 4-standoff parametric PCB mounting plate (`< 1e-5` volume accuracy, Euler-Poincaré watertight).
+- **Checks:** `RUSTFLAGS="-D warnings" cargo test -p kyrn-dsl --release` — passed, zero warnings.

@@ -48,8 +48,14 @@ enum Value {
     HoleTool(BRep),
 }
 
+struct FnDefVal {
+    params: Vec<String>,
+    body: Vec<Stmt>,
+}
+
 struct Env {
     vars: HashMap<String, Value>,
+    fns: HashMap<String, FnDefVal>,
     features: Vec<FeatureRecord>,
     sketch_reports: Vec<(String, kyrn_sketch::SolveReport)>,
     sketch_svgs: Vec<(String, String)>,
@@ -65,6 +71,7 @@ impl Env {
         vars.insert("TAU".to_string(), Value::Num(TAU));
         Self {
             vars,
+            fns: HashMap::new(),
             features: Vec::new(),
             sketch_reports: Vec::new(),
             sketch_svgs: Vec::new(),
@@ -84,9 +91,42 @@ impl Env {
         let mut last = None;
         for st in stmts {
             match st {
-                Stmt::Let { name, value } => {
+                Stmt::Let { name, value } | Stmt::Assign { name, value } => {
                     let v = self.eval_expr(value)?;
                     self.vars.insert(name.clone(), v);
+                }
+                Stmt::FnDef { name, params, body } => {
+                    self.fns.insert(
+                        name.clone(),
+                        FnDefVal {
+                            params: params.clone(),
+                            body: body.clone(),
+                        },
+                    );
+                }
+                Stmt::For {
+                    var,
+                    start,
+                    end,
+                    body,
+                } => {
+                    let s = self.eval_expr(start)?.as_num()?.round() as i64;
+                    let e = self.eval_expr(end)?.as_num()?.round() as i64;
+                    if (e - s) > 1000 {
+                        return Err(format!("`for` loop range {s}..{e} exceeds 1000 iterations"));
+                    }
+                    let prev_var = self.vars.get(var).cloned();
+                    for idx in s..e {
+                        self.vars.insert(var.clone(), Value::Num(idx as f64));
+                        if let Some(v) = self.eval_stmts(body)? {
+                            last = Some(v);
+                        }
+                    }
+                    if let Some(pv) = prev_var {
+                        self.vars.insert(var.clone(), pv);
+                    } else {
+                        self.vars.remove(var);
+                    }
                 }
                 Stmt::Sketch { name, body } => {
                     let (prof, rep, svg) = self.eval_sketch(name, body)?;
@@ -492,7 +532,28 @@ impl Env {
                 Ok(Value::Solid(s))
             }
 
-            other => Err(format!("Unknown function '{other}'")),
+            other => {
+                // Dispatch to user-defined `fn name(params...) { ... }`!
+                if let Some(fdef) = self.fns.get(other) {
+                    let params = fdef.params.clone();
+                    let body = fdef.body.clone();
+                    let saved = self.vars.clone();
+                    for (idx, pname) in params.iter().enumerate() {
+                        let val = kw
+                            .get(pname)
+                            .or_else(|| pos.get(idx))
+                            .cloned()
+                            .ok_or_else(|| format!("Function '{other}' missing argument '{pname}'"))?;
+                        self.vars.insert(pname.clone(), val);
+                    }
+                    let res = self.eval_stmts(&body);
+                    self.vars = saved;
+                    let val = res?.ok_or_else(|| format!("Function '{other}' returned no value"))?;
+                    Ok(val)
+                } else {
+                    Err(format!("Unknown function '{other}'"))
+                }
+            }
         }
     }
 
@@ -1426,5 +1487,34 @@ mod tests {
         let exp3 = (60.0 * 30.0 + PI * 225.0 - 2.0 * PI * 36.0) * 10.0;
         let mp3 = out3.solid.mass_properties(Some(SolidId(0)));
         assert!((mp3.volume - exp3).abs() / exp3 < 1e-5);
+
+        // Test user functions `fn`, `for i in 0..N` loops, variable reassignment & trig builtins!
+        let proc_src = r#"
+            fn standoff(cx, cy, h) {
+                cylinder(r=5mm, h=h, at=(cx, cy, 6mm))
+                  | hole(at=(cx, cy, 6mm + h), axis="-z", d=3.2mm, depth=h)
+            }
+            part pcb_plate {
+                let body = box(w=80mm, d=60mm, h=6mm, centered=false, at=(-40mm, -30mm, 0))
+                for i in 0..4 {
+                    let a = i * 90deg + 45deg
+                    let x = 22mm * cos(a)
+                    let y = 18mm * sin(a)
+                    body = body | union(standoff(x, y, 10mm))
+                }
+                body
+            }
+        "#;
+        let out4 = eval_script(proc_src).expect("Procedural fn+for DSL failed");
+        let rep4 = out4.solid.validate(Some(SolidId(0)));
+        assert!(rep4.valid, "Procedural fn+for solid invalid: {:?}", rep4.issues);
+        let exp4 = 80.0 * 60.0 * 6.0 + 4.0 * PI * (25.0 - 1.6 * 1.6) * 10.0;
+        let mp4 = out4.solid.mass_properties(Some(SolidId(0)));
+        assert!(
+            (mp4.volume - exp4).abs() / exp4 < 1e-5,
+            "fn+for vol mismatch: got {}, exp {}",
+            mp4.volume,
+            exp4
+        );
     }
 }

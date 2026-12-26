@@ -11,6 +11,21 @@ pub enum Stmt {
         name: String,
         value: Expr,
     },
+    Assign {
+        name: String,
+        value: Expr,
+    },
+    FnDef {
+        name: String,
+        params: Vec<String>,
+        body: Vec<Stmt>,
+    },
+    For {
+        var: String,
+        start: Expr,
+        end: Expr,
+        body: Vec<Stmt>,
+    },
     Sketch {
         name: String,
         body: Vec<CallExpr>,
@@ -156,6 +171,54 @@ impl Parser {
                 self.expect(TokenKind::RBrace)?;
                 Ok(Stmt::Sketch { name, body: calls })
             }
+            TokenKind::Ident(s) if s == "fn" => {
+                self.bump();
+                let name = match self.bump().kind {
+                    TokenKind::Ident(n) => n,
+                    other => return Err(format!("Expected function name after `fn`, got {:?}", other)),
+                };
+                self.expect(TokenKind::LParen)?;
+                let mut params = Vec::new();
+                while self.peek().kind != TokenKind::RParen && self.peek().kind != TokenKind::Eof {
+                    match self.bump().kind {
+                        TokenKind::Ident(p) => params.push(p),
+                        other => return Err(format!("Expected parameter name, got {:?}", other)),
+                    }
+                    if self.peek().kind == TokenKind::Comma {
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+                self.expect(TokenKind::RParen)?;
+                self.expect(TokenKind::LBrace)?;
+                let body = self.parse_block_stmts()?;
+                self.expect(TokenKind::RBrace)?;
+                Ok(Stmt::FnDef { name, params, body })
+            }
+            TokenKind::Ident(s) if s == "for" => {
+                self.bump();
+                let var = match self.bump().kind {
+                    TokenKind::Ident(n) => n,
+                    other => return Err(format!("Expected loop variable after `for`, got {:?}", other)),
+                };
+                match self.bump().kind {
+                    TokenKind::Ident(ref k) if k == "in" => {}
+                    other => return Err(format!("Expected `in` in `for` loop, got {:?}", other)),
+                }
+                let start = self.parse_expr()?;
+                self.expect(TokenKind::DotDot)?;
+                let end = self.parse_expr()?;
+                self.expect(TokenKind::LBrace)?;
+                let body = self.parse_block_stmts()?;
+                self.expect(TokenKind::RBrace)?;
+                Ok(Stmt::For {
+                    var,
+                    start,
+                    end,
+                    body,
+                })
+            }
             TokenKind::Ident(s) if s == "part" => {
                 self.bump();
                 let name = match self.bump().kind {
@@ -166,6 +229,18 @@ impl Parser {
                 let body = self.parse_block_stmts()?;
                 self.expect(TokenKind::RBrace)?;
                 Ok(Stmt::Part { name, body })
+            }
+            TokenKind::Ident(_) if self.peek_next().kind == TokenKind::Eq => {
+                let name = match self.bump().kind {
+                    TokenKind::Ident(n) => n,
+                    _ => unreachable!(),
+                };
+                self.bump(); // '='
+                let value = self.parse_expr()?;
+                if self.peek().kind == TokenKind::Semi {
+                    self.bump();
+                }
+                Ok(Stmt::Assign { name, value })
             }
             _ => {
                 let e = self.parse_expr()?;
