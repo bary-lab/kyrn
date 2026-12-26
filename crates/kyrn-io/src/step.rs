@@ -1,0 +1,664 @@
+//! True Analytic ISO-10303-21 STEP AP214 / AP242 Exporter & Round-Trip Conformance Validator.
+//!
+//! Exports genuine ISO 10303-42 analytic & NURBS B-Rep entities:
+//! `MANIFOLD_SOLID_BREP`, `CLOSED_SHELL`, `ADVANCED_FACE`, `FACE_OUTER_BOUND`, `FACE_BOUND`,
+//! `EDGE_LOOP`, `ORIENTED_EDGE`, `EDGE_CURVE`, `VERTEX_POINT`, `PLANE`, `CYLINDRICAL_SURFACE`,
+//! `CONICAL_SURFACE`, `SPHERICAL_SURFACE`, `TOROIDAL_SURFACE`, `B_SPLINE_SURFACE_WITH_KNOTS`,
+//! `RATIONAL_B_SPLINE_SURFACE`, `LINE`, `CIRCLE`, `ELLIPSE`, `B_SPLINE_CURVE_WITH_KNOTS`.
+//! Never fakes B-Rep with `FACETED_BREP`!
+
+use kyrn_brep::{BRep, EdgeId, FaceId, LoopId, SolidId, VertexId};
+use kyrn_geom::{Curve3D, NurbsCurve, NurbsSurface, Surface};
+use kyrn_math::{Frame3, Vec3};
+use std::collections::{HashMap, HashSet};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepSchema {
+    Ap214,
+    Ap242,
+}
+
+impl StepSchema {
+    fn schema_id(self) -> &'static str {
+        match self {
+            Self::Ap214 => "AUTOMOTIVE_DESIGN",
+            Self::Ap242 => "AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF",
+        }
+    }
+
+    fn protocol_name(self) -> &'static str {
+        match self {
+            Self::Ap214 => "automotive_design",
+            Self::Ap242 => "ap242_managed_model_based_3d_engineering",
+        }
+    }
+
+    fn protocol_year(self) -> u32 {
+        match self {
+            Self::Ap214 => 2000,
+            Self::Ap242 => 2014,
+        }
+    }
+}
+
+struct StepWriter {
+    next_id: usize,
+    lines: Vec<String>,
+}
+
+impl StepWriter {
+    fn new() -> Self {
+        Self {
+            next_id: 1,
+            lines: Vec::with_capacity(256),
+        }
+    }
+
+    fn add(&mut self, body: String) -> usize {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.lines.push(format!("#{id} = {body};"));
+        id
+    }
+
+    fn pt(&mut self, p: Vec3) -> usize {
+        self.add(format!(
+            "CARTESIAN_POINT('',({:.9},{:.9},{:.9}))",
+            clean_zero(p.x),
+            clean_zero(p.y),
+            clean_zero(p.z)
+        ))
+    }
+
+    fn dir(&mut self, d: Vec3) -> usize {
+        let u = d.normalize();
+        self.add(format!(
+            "DIRECTION('',({:.9},{:.9},{:.9}))",
+            clean_zero(u.x),
+            clean_zero(u.y),
+            clean_zero(u.z)
+        ))
+    }
+
+    fn axis2(&mut self, f: Frame3) -> usize {
+        let o = self.pt(f.origin);
+        let z = self.dir(f.z);
+        let x = self.dir(f.x);
+        self.add(format!("AXIS2_PLACEMENT_3D('',#{o},#{z},#{x})"))
+    }
+
+    fn write_nurbs_curve(&mut self, nc: &NurbsCurve) -> usize {
+        let mut cp_ids = Vec::with_capacity(nc.ctrl_pts.len());
+        for &p in &nc.ctrl_pts {
+            cp_ids.push(self.pt(p));
+        }
+        let cp_list = fmt_ref_list(&cp_ids);
+        let (mults, unique_knots) = nc.knots_and_mults();
+        let m_str = mults
+            .iter()
+            .map(|m| m.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let k_str = unique_knots
+            .iter()
+            .map(|k| format!("{:.9}", clean_zero(*k)))
+            .collect::<Vec<_>>()
+            .join(",");
+
+        if nc.is_rational() {
+            let w_str = nc
+                .weights
+                .iter()
+                .map(|w| format!("{:.9}", w))
+                .collect::<Vec<_>>()
+                .join(",");
+            self.add(format!(
+                "( BOUNDED_CURVE() B_SPLINE_CURVE({},({}),.UNSPECIFIED.,.F.,.F.) \
+                 B_SPLINE_CURVE_WITH_KNOTS(({}),({}),.UNSPECIFIED.) CURVE() \
+                 GEOMETRIC_REPRESENTATION_ITEM() RATIONAL_B_SPLINE_CURVE(({})) \
+                 REPRESENTATION_ITEM('') )",
+                nc.degree, cp_list, m_str, k_str, w_str
+            ))
+        } else {
+            self.add(format!(
+                "B_SPLINE_CURVE_WITH_KNOTS('',{},({}),.UNSPECIFIED.,.F.,.F.,({}),({}),.UNSPECIFIED.)",
+                nc.degree, cp_list, m_str, k_str
+            ))
+        }
+    }
+
+    fn write_nurbs_surface(&mut self, ns: &NurbsSurface) -> usize {
+        let mut row_strs = Vec::with_capacity(ns.ctrl_pts.len());
+        for row in &ns.ctrl_pts {
+            let mut ids = Vec::with_capacity(row.len());
+            for &p in row {
+                ids.push(self.pt(p));
+            }
+            row_strs.push(format!("({})", fmt_ref_list(&ids)));
+        }
+        let cp_grid = row_strs.join(",");
+        let (um, uk) = ns.u_knots_and_mults();
+        let (vm, vk) = ns.v_knots_and_mults();
+        let um_s = um.iter().map(|m| m.to_string()).collect::<Vec<_>>().join(",");
+        let vm_s = vm.iter().map(|m| m.to_string()).collect::<Vec<_>>().join(",");
+        let uk_s = uk
+            .iter()
+            .map(|k| format!("{:.9}", clean_zero(*k)))
+            .collect::<Vec<_>>()
+            .join(",");
+        let vk_s = vk
+            .iter()
+            .map(|k| format!("{:.9}", clean_zero(*k)))
+            .collect::<Vec<_>>()
+            .join(",");
+
+        if ns.is_rational() {
+            let w_rows: Vec<String> = ns
+                .weights
+                .iter()
+                .map(|r| {
+                    format!(
+                        "({})",
+                        r.iter()
+                            .map(|w| format!("{:.9}", w))
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    )
+                })
+                .collect();
+            self.add(format!(
+                "( BOUNDED_SURFACE() B_SPLINE_SURFACE({},{},({}),.UNSPECIFIED.,.F.,.F.,.F.) \
+                 B_SPLINE_SURFACE_WITH_KNOTS(({}),({}),({}),({}),.UNSPECIFIED.) \
+                 GEOMETRIC_REPRESENTATION_ITEM() RATIONAL_B_SPLINE_SURFACE(({})) \
+                 REPRESENTATION_ITEM('') SURFACE() )",
+                ns.u_degree,
+                ns.v_degree,
+                cp_grid,
+                um_s,
+                vm_s,
+                uk_s,
+                vk_s,
+                w_rows.join(",")
+            ))
+        } else {
+            self.add(format!(
+                "B_SPLINE_SURFACE_WITH_KNOTS('',{},{},({}),.UNSPECIFIED.,.F.,.F.,.F.,({}),({}),({}),({}),.UNSPECIFIED.)",
+                ns.u_degree, ns.v_degree, cp_grid, um_s, vm_s, uk_s, vk_s
+            ))
+        }
+    }
+
+    fn write_curve(&mut self, c: &Curve3D) -> usize {
+        match c {
+            Curve3D::Line { origin, dir } => {
+                let p = self.pt(*origin);
+                let d = self.dir(*dir);
+                let v = self.add(format!("VECTOR('',#{d},1.0)"));
+                self.add(format!("LINE('',#{p},#{v})"))
+            }
+            Curve3D::Circle { frame, radius } => {
+                let ax = self.axis2(*frame);
+                self.add(format!("CIRCLE('',#{ax},{:.9})", radius))
+            }
+            Curve3D::Ellipse {
+                frame,
+                major,
+                minor,
+            } => {
+                let ax = self.axis2(*frame);
+                self.add(format!("ELLIPSE('',#{ax},{:.9},{:.9})", major, minor))
+            }
+            Curve3D::Nurbs(nc) => self.write_nurbs_curve(nc),
+        }
+    }
+
+    /// Write exact ISO-10303-42 surface entity. Returns `(surface_entity_id, flip_same_sense)`.
+    fn write_surface(&mut self, s: &Surface) -> (usize, bool) {
+        match s {
+            Surface::Plane { frame } => {
+                let ax = self.axis2(*frame);
+                (self.add(format!("PLANE('',#{ax})")), false)
+            }
+            Surface::Cylinder { frame, radius } => {
+                let ax = self.axis2(*frame);
+                (
+                    self.add(format!("CYLINDRICAL_SURFACE('',#{ax},{:.9})", radius)),
+                    false,
+                )
+            }
+            Surface::Cone {
+                frame,
+                radius,
+                semi_angle,
+            } => {
+                // ISO 10303-42 requires CONICAL_SURFACE semi_angle >= 0!
+                // If semi_angle < 0, flip Z axis (-z, -y) so cone expands along new +Z and flip face same_sense.
+                if *semi_angle < 0.0 {
+                    let flipped = frame.flipped();
+                    let ax = self.axis2(flipped);
+                    (
+                        self.add(format!(
+                            "CONICAL_SURFACE('',#{ax},{:.9},{:.9})",
+                            radius,
+                            semi_angle.abs()
+                        )),
+                        true,
+                    )
+                } else {
+                    let ax = self.axis2(*frame);
+                    (
+                        self.add(format!(
+                            "CONICAL_SURFACE('',#{ax},{:.9},{:.9})",
+                            radius, semi_angle
+                        )),
+                        false,
+                    )
+                }
+            }
+            Surface::Sphere { frame, radius } => {
+                let ax = self.axis2(*frame);
+                (
+                    self.add(format!("SPHERICAL_SURFACE('',#{ax},{:.9})", radius)),
+                    false,
+                )
+            }
+            Surface::Torus {
+                frame,
+                major_radius,
+                minor_radius,
+            } => {
+                let ax = self.axis2(*frame);
+                (
+                    self.add(format!(
+                        "TOROIDAL_SURFACE('',#{ax},{:.9},{:.9})",
+                        major_radius, minor_radius
+                    )),
+                    false,
+                )
+            }
+            Surface::Extruded { profile, dir } => {
+                let c_id = self.write_curve(profile);
+                let d_id = self.dir(*dir);
+                let v_id = self.add(format!("VECTOR('',#{d_id},{:.9})", dir.norm().max(1e-9)));
+                (
+                    self.add(format!("SURFACE_OF_LINEAR_EXTRUSION('',#{c_id},#{v_id})")),
+                    false,
+                )
+            }
+            Surface::Revolved {
+                profile,
+                axis_origin,
+                axis_dir,
+            } => {
+                let c_id = self.write_curve(profile);
+                let p_id = self.pt(*axis_origin);
+                let d_id = self.dir(*axis_dir);
+                let ax1 = self.add(format!("AXIS1_PLACEMENT('',#{p_id},#{d_id})"));
+                (
+                    self.add(format!("SURFACE_OF_REVOLUTION('',#{c_id},#{ax1})")),
+                    false,
+                )
+            }
+            Surface::Nurbs(ns) => (self.write_nurbs_surface(ns), false),
+        }
+    }
+}
+
+fn clean_zero(v: f64) -> f64 {
+    if v.abs() < 1e-12 { 0.0 } else { v }
+}
+
+fn fmt_ref_list(ids: &[usize]) -> String {
+    ids.iter()
+        .map(|id| format!("#{id}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Export a `BRep` solid to a true analytic ISO-10303-21 STEP AP214 or AP242 string.
+pub fn export_step(
+    brep: &BRep,
+    solid_id: Option<SolidId>,
+    part_name: &str,
+    schema: StepSchema,
+) -> String {
+    let mut w = StepWriter::new();
+
+    // Product structure & AP214/AP242 context
+    let app_ctx = w.add(format!(
+        "APPLICATION_CONTEXT('{}')",
+        if schema == StepSchema::Ap242 {
+            "managed model based 3d engineering"
+        } else {
+            "core data for automotive mechanical design processes"
+        }
+    ));
+    let _app_proto = w.add(format!(
+        "APPLICATION_PROTOCOL_DEFINITION('international standard','{}',{},#{app_ctx})",
+        schema.protocol_name(),
+        schema.protocol_year()
+    ));
+    let prod_ctx = w.add(format!("PRODUCT_CONTEXT('',#{},'mechanical')", app_ctx));
+    let prod = w.add(format!(
+        "PRODUCT('{0}','{0}','Kyrn Analytic B-Rep Solid',(#{prod_ctx}))",
+        part_name
+    ));
+    let pdf = w.add(format!(
+        "PRODUCT_DEFINITION_FORMATION('1','Initial',#{prod})"
+    ));
+    let pdc = w.add(format!(
+        "PRODUCT_DEFINITION_CONTEXT('part definition',#{app_ctx},'design')"
+    ));
+    let pd = w.add(format!(
+        "PRODUCT_DEFINITION('design','',#{pdf},#{pdc})"
+    ));
+    let pds = w.add(format!("PRODUCT_DEFINITION_SHAPE('','',#{pd})"));
+
+    // Units: millimeters, radians, steradians, 1e-6 mm uncertainty
+    let u_len = w.add("( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) )".to_string());
+    let u_ang = w.add("( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.) )".to_string());
+    let u_sol = w.add("( NAMED_UNIT(*) SOLID_ANGLE_UNIT() SI_UNIT($,.STERADIAN.) )".to_string());
+    let unc = w.add(format!(
+        "UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-06),#{u_len},'distance_accuracy_value','confusion accuracy')"
+    ));
+    let geom_ctx = w.add(format!(
+        "( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{unc})) \
+         GLOBAL_UNIT_ASSIGNED_CONTEXT((#{u_len},#{u_ang},#{u_sol})) \
+         REPRESENTATION_CONTEXT('3D Context','TOP_LEVEL_SPACE') )"
+    ));
+
+    let world_ax = w.axis2(Frame3::WORLD);
+
+    let face_ids = match solid_id {
+        Some(sid) if sid.0 < brep.solids.len() => brep.solid_faces(sid),
+        _ => (0..brep.faces.len()).map(FaceId).collect(),
+    };
+
+    // Emit shared VERTEX_POINT entities for all active vertices
+    let mut vp_map: HashMap<VertexId, usize> = HashMap::new();
+    let mut ec_map: HashMap<EdgeId, usize> = HashMap::new();
+
+    let mut get_vp = |w: &mut StepWriter, vid: VertexId| -> usize {
+        if let Some(&id) = vp_map.get(&vid) {
+            return id;
+        }
+        let p_id = w.pt(brep.vertices[vid.0].point);
+        let vp_id = w.add(format!("VERTEX_POINT('',#{p_id})"));
+        vp_map.insert(vid, vp_id);
+        vp_id
+    };
+
+    let mut get_ec = |w: &mut StepWriter, eid: EdgeId| -> usize {
+        if let Some(&id) = ec_map.get(&eid) {
+            return id;
+        }
+        let e = &brep.edges[eid.0];
+        let vs = get_vp(w, e.start);
+        let ve = get_vp(w, e.end);
+        let c_id = w.write_curve(&e.curve);
+        let same = if e.t_end >= e.t_start { ".T." } else { ".F." };
+        let ec_id = w.add(format!("EDGE_CURVE('',#{vs},#{ve},#{c_id},{same})"));
+        ec_map.insert(eid, ec_id);
+        ec_id
+    };
+
+    // Emit ADVANCED_FACE entities
+    let mut step_faces = Vec::with_capacity(face_ids.len());
+    for fid in face_ids {
+        let f = &brep.faces[fid.0];
+        let (surf_id, flip_sense) = w.write_surface(&f.surface);
+        let effective_sense = if flip_sense {
+            !f.same_sense
+        } else {
+            f.same_sense
+        };
+
+        let mut emit_bound = |w: &mut StepWriter, lid: LoopId, is_outer: bool| -> usize {
+            let lp = &brep.loops[lid.0];
+            let mut oe_ids = Vec::with_capacity(lp.edges.len());
+            for &oe in &lp.edges {
+                let ec_id = get_ec(w, oe.edge);
+                let ori = if oe.forward { ".T." } else { ".F." };
+                oe_ids.push(w.add(format!("ORIENTED_EDGE('',*,*,#{ec_id},{ori})")));
+            }
+            let el_id = w.add(format!("EDGE_LOOP('',({}))", fmt_ref_list(&oe_ids)));
+            let kw = if is_outer {
+                "FACE_OUTER_BOUND"
+            } else {
+                "FACE_BOUND"
+            };
+            w.add(format!("{kw}('',#{el_id},.T.)"))
+        };
+
+        let mut bound_ids = vec![emit_bound(&mut w, f.outer_loop, true)];
+        for &il in &f.inner_loops {
+            bound_ids.push(emit_bound(&mut w, il, false));
+        }
+
+        let sense_str = if effective_sense { ".T." } else { ".F." };
+        let af_id = w.add(format!(
+            "ADVANCED_FACE('{}',({}),#{surf_id},{sense_str})",
+            f.feature.role,
+            fmt_ref_list(&bound_ids)
+        ));
+        step_faces.push(af_id);
+    }
+
+    let cs_id = w.add(format!("CLOSED_SHELL('',({}))", fmt_ref_list(&step_faces)));
+    let msb_id = w.add(format!("MANIFOLD_SOLID_BREP('{part_name}',#{cs_id})"));
+    let abrep = w.add(format!(
+        "ADVANCED_BREP_SHAPE_REPRESENTATION('{part_name}',(#{world_ax},#{msb_id}),#{geom_ctx})"
+    ));
+    let _sdr = w.add(format!("SHAPE_DEFINITION_REPRESENTATION(#{pds},#{abrep})"));
+
+    let mut out = String::with_capacity(w.lines.len() * 64 + 512);
+    out.push_str("ISO-10303-21;\n");
+    out.push_str("HEADER;\n");
+    out.push_str(&format!(
+        "FILE_DESCRIPTION(('Kyrn Pure-Rust Analytic B-Rep Solid ({})'),'2;1');\n",
+        schema.schema_id()
+    ));
+    out.push_str(&format!(
+        "FILE_NAME('{part_name}.step','2026-12-26T00:00:00',('Kyrn'),('Kyrn CAD Kernel'),'Kyrn STEP Writer 1.0','Kyrn','');\n"
+    ));
+    out.push_str(&format!("FILE_SCHEMA(('{}'));\n", schema.schema_id()));
+    out.push_str("ENDSEC;\n");
+    out.push_str("DATA;\n");
+    for line in &w.lines {
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.push_str("ENDSEC;\n");
+    out.push_str("END-ISO-10303-21;\n");
+    out
+}
+
+/// Round-trip STEP Part 21 conformance & analytic-entity audit report.
+#[derive(Debug, Clone)]
+pub struct StepAudit {
+    pub valid_iso_10303_21: bool,
+    pub schema: String,
+    pub total_entities: usize,
+    pub dangling_refs: usize,
+    pub manifold_solid_breps: usize,
+    pub faceted_breps: usize,
+    pub advanced_faces: usize,
+    pub edge_curves: usize,
+    pub vertex_points: usize,
+    pub surface_counts: HashMap<String, usize>,
+    pub curve_counts: HashMap<String, usize>,
+    pub manifold_edge_pairs_ok: bool,
+    pub issues: Vec<String>,
+}
+
+/// Parse a STEP ISO-10303-21 text file back and validate all `#id` references,
+/// analytic surface/curve integrity (asserting `FACETED_BREP == 0`), and manifold edge pairing!
+pub fn validate_step(content: &str) -> StepAudit {
+    let mut issues = Vec::new();
+    let has_start = content.contains("ISO-10303-21;");
+    let has_end = content.contains("END-ISO-10303-21;");
+    if !has_start || !has_end {
+        issues.push("Missing ISO-10303-21 header/footer delimiters".to_string());
+    }
+
+    let mut schema = String::new();
+    let mut entities: HashMap<usize, String> = HashMap::new();
+    let mut surface_counts: HashMap<String, usize> = HashMap::new();
+    let mut curve_counts: HashMap<String, usize> = HashMap::new();
+
+    let mut manifold_solid_breps = 0usize;
+    let mut faceted_breps = 0usize;
+    let mut advanced_faces = 0usize;
+    let mut edge_curves = 0usize;
+    let mut vertex_points = 0usize;
+
+    let mut in_data = false;
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.starts_with("FILE_SCHEMA(") {
+            if let Some(s) = line.split('\'').nth(1) {
+                schema = s.to_string();
+            }
+        }
+        if line == "DATA;" {
+            in_data = true;
+            continue;
+        }
+        if line == "ENDSEC;" {
+            in_data = false;
+            continue;
+        }
+        if !in_data || !line.starts_with('#') {
+            continue;
+        }
+        if let Some((lhs, rhs)) = line.split_once('=') {
+            if let Ok(id) = lhs.trim().trim_start_matches('#').parse::<usize>() {
+                let body = rhs.trim().trim_end_matches(';').to_string();
+                let upper = body.to_ascii_uppercase();
+
+                if upper.starts_with("MANIFOLD_SOLID_BREP") {
+                    manifold_solid_breps += 1;
+                } else if upper.starts_with("FACETED_BREP") {
+                    faceted_breps += 1;
+                } else if upper.starts_with("ADVANCED_FACE") {
+                    advanced_faces += 1;
+                } else if upper.starts_with("EDGE_CURVE") {
+                    edge_curves += 1;
+                } else if upper.starts_with("VERTEX_POINT") {
+                    vertex_points += 1;
+                }
+
+                // Count analytic & NURBS surfaces
+                for sk in [
+                    "PLANE(",
+                    "CYLINDRICAL_SURFACE(",
+                    "CONICAL_SURFACE(",
+                    "SPHERICAL_SURFACE(",
+                    "TOROIDAL_SURFACE(",
+                    "SURFACE_OF_LINEAR_EXTRUSION(",
+                    "SURFACE_OF_REVOLUTION(",
+                    "B_SPLINE_SURFACE_WITH_KNOTS(",
+                ] {
+                    if upper.contains(sk) {
+                        let key = sk.trim_end_matches('(').to_string();
+                        *surface_counts.entry(key).or_insert(0) += 1;
+                    }
+                }
+                // Count analytic & NURBS curves
+                for ck in [
+                    "LINE(",
+                    "CIRCLE(",
+                    "ELLIPSE(",
+                    "B_SPLINE_CURVE_WITH_KNOTS(",
+                ] {
+                    if upper.contains(ck) {
+                        let key = ck.trim_end_matches('(').to_string();
+                        *curve_counts.entry(key).or_insert(0) += 1;
+                    }
+                }
+
+                entities.insert(id, body);
+            }
+        }
+    }
+
+    // Verify all `#id` references resolve & verify oriented-edge pairing on every EDGE_CURVE
+    let defined: HashSet<usize> = entities.keys().copied().collect();
+    let mut dangling_refs = 0usize;
+    let mut ec_uses: HashMap<usize, (usize, usize)> = HashMap::new(); // ec_id -> (true_count, false_count)
+
+    for (&id, body) in &entities {
+        // Scan all `#digits` references
+        let bytes = body.as_bytes();
+        let mut i = 0;
+        let mut refs = Vec::new();
+        while i < bytes.len() {
+            if bytes[i] == b'#' {
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len() && bytes[end].is_ascii_digit() {
+                    end += 1;
+                }
+                if end > start {
+                    if let Ok(r) = body[start..end].parse::<usize>() {
+                        refs.push(r);
+                        if !defined.contains(&r) {
+                            dangling_refs += 1;
+                            issues.push(format!("Entity #{id} references undefined #{r}"));
+                        }
+                    }
+                }
+                i = end;
+            } else {
+                i += 1;
+            }
+        }
+        if body.starts_with("ORIENTED_EDGE(") {
+            if let Some(&ec_ref) = refs.first() {
+                let entry = ec_uses.entry(ec_ref).or_insert((0, 0));
+                if body.ends_with(".T.)") {
+                    entry.0 += 1;
+                } else if body.ends_with(".F.)") {
+                    entry.1 += 1;
+                }
+            }
+        }
+    }
+
+    let mut manifold_edge_pairs_ok = !ec_uses.is_empty();
+    for (&ec_id, &(t_cnt, f_cnt)) in &ec_uses {
+        if t_cnt != 1 || f_cnt != 1 {
+            manifold_edge_pairs_ok = false;
+            issues.push(format!(
+                "STEP EDGE_CURVE #{ec_id} non-manifold orientation pairing: .T.={t_cnt}, .F.={f_cnt}"
+            ));
+        }
+    }
+    if faceted_breps > 0 {
+        issues.push(format!("Found {faceted_breps} FACETED_BREP entities (must be 0!)"));
+    }
+
+    let valid_iso_10303_21 = has_start
+        && has_end
+        && dangling_refs == 0
+        && manifold_solid_breps > 0
+        && faceted_breps == 0
+        && advanced_faces > 0
+        && manifold_edge_pairs_ok;
+
+    StepAudit {
+        valid_iso_10303_21,
+        schema,
+        total_entities: entities.len(),
+        dangling_refs,
+        manifold_solid_breps,
+        faceted_breps,
+        advanced_faces,
+        edge_curves,
+        vertex_points,
+        surface_counts,
+        curve_counts,
+        manifold_edge_pairs_ok,
+        issues,
+    }
+}

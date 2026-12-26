@@ -57,3 +57,10 @@ Tracking every autonomous local milestone (`v0.1.0` → `v1.0.0` → `v2.0.0` �
   - `features.rs`: Analytic offset `shell_solid` (uniform wall thickness on planar + curved rounded housings), `HoleSpec` / `add_hole` (through/blind/counterbore/countersink/118° drill-tip), `pattern_linear_{union,subtract}`, `pattern_circular_{union,subtract}`, `mirror_solid`.
   - Robustness fixes discovered via stress tests: exact thin-wall inward-ray interior sampling (`interior_point_of_uv_poly` + triangulation-based `face_interior_sample`), trimmed-domain curve-pair intersection clamping (preventing infinite-line ghost splits on curved arcs), and topology-preserving original-edge retention immune to inscribed chord sagitta.
 - **Checks:** `RUSTFLAGS="-D warnings" cargo test` across `kyrn-math`, `kyrn-geom`, `kyrn-brep`, `kyrn-sketch`, `kyrn-ops` — 27/27 passed, zero warnings, all volumes accurate `< 1e-4` to `< 1e-6`, Euler-Poincaré valid & watertight.
+
+## v0.9.0 — True Analytic ISO-10303-21 STEP AP214/AP242 + STL / 3MF / GLB (`kyrn-io`)
+- **Deliverables:**
+  - `step.rs`: True analytic STEP AP214 & AP242 exporter (`MANIFOLD_SOLID_BREP`, `CLOSED_SHELL`, `ADVANCED_FACE`, `PLANE`, `CYLINDRICAL_SURFACE`, `CONICAL_SURFACE`, `SPHERICAL_SURFACE`, `TOROIDAL_SURFACE`, `B_SPLINE_SURFACE_WITH_KNOTS`, `RATIONAL_B_SPLINE_SURFACE`, `LINE`, `CIRCLE`, `ELLIPSE`, `B_SPLINE_CURVE_WITH_KNOTS`, zero `FACETED_BREP`) + full round-trip parser & conformance auditor (`validate_step`).
+  - `deflate_zip.rs`: Pure-Rust zero-dependency IEEE CRC32, Adler32, LZ77 + Fixed Huffman RFC-1951 DEFLATE / RFC-1950 zlib compressor, and OPC ZIP builder.
+  - `mesh_io.rs`: Binary & ASCII STL, valid OPC 3MF (mm units), and binary glTF 2.0 (`.glb`) with smooth analytic B-Rep normals and PBR material.
+- **Checks:** `RUSTFLAGS="-D warnings" cargo test -p kyrn-io` — STEP AP214/AP242 roundtrip, STL, 3MF, and GLB tests all passed.
