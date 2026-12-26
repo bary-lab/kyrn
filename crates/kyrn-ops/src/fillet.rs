@@ -76,28 +76,29 @@ enum EdgeBlendGeom {
         cyl_center_origin: Vec3,
         radius: f64,
     },
-    /// Plane-Cylinder circular edge blend (`Torus` for fillet, `Cone` for chamfer).
-    PlaneCylinder {
-        f_plane: FaceId,
-        f_cyl: FaceId,
-        plane_n: Vec3, // outward normal of plane
-        cyl_frame: Frame3,
-        cyl_r: f64,
-        cyl_same_sense: bool,
+    /// Axisymmetric circular edge blend (`Plane-Cylinder`, `Plane-Cone`, `Cylinder-Cone`, `Cone-Cone`)
+    /// generating exact `TOROIDAL_SURFACE` (Fillet) or `CONICAL_SURFACE` (Chamfer)!
+    Axisymmetric {
+        f0: FaceId,
+        f1: FaceId,
+        axis_frame: Frame3,
         convex: bool,
-        /// Arc midpoint angle and signed sweep in `cyl_frame` (orientation-independent!).
+        /// Arc midpoint angle and signed sweep in `axis_frame` (orientation-independent!).
         arc_mid_angle: f64,
         arc_sweep: f64,
-        /// Contact circle on plane (radius `r_plane`, at `z = z_plane`)
-        r_plane: f64,
-        z_plane: f64,
-        /// Contact circle on cylinder (radius `cyl_r`, at `z = z_cyl`)
-        z_cyl: f64,
-        /// Torus frame (origin at `(cx, cy, z_cyl)`, z = plane_n aligned) & major/minor radii
+        /// Exact contact circle on `f0`: `(r0, z0)` in `axis_frame`
+        r0: f64,
+        z0: f64,
+        /// Exact contact circle on `f1`: `(r1, z1)` in `axis_frame`
+        r1: f64,
+        z1: f64,
+        /// Outward desired normal hint at `u = 0` meridian
+        desired_out_0: Vec3,
+        /// Torus frame (origin at `z_center`), major & minor radii (exact rolling-ball torus!)
         torus_frame: Frame3,
         torus_major: f64,
         torus_minor: f64,
-        /// Outward normal sign for torus/cone surface
+        /// Outward normal sign for torus surface
         blend_same_sense: bool,
     },
 }
@@ -105,14 +106,13 @@ enum EdgeBlendGeom {
 impl EdgeBlendGeom {
     fn face_pair(&self) -> (FaceId, FaceId) {
         match self {
-            Self::PlanePlane { f0, f1, .. } => (*f0, *f1),
-            Self::PlaneCylinder { f_plane, f_cyl, .. } => (*f_plane, *f_cyl),
+            Self::PlanePlane { f0, f1, .. } | Self::Axisymmetric { f0, f1, .. } => (*f0, *f1),
         }
     }
 
     fn is_convex(&self) -> bool {
         match self {
-            Self::PlanePlane { convex, .. } | Self::PlaneCylinder { convex, .. } => *convex,
+            Self::PlanePlane { convex, .. } | Self::Axisymmetric { convex, .. } => *convex,
         }
     }
 
@@ -138,27 +138,27 @@ impl EdgeBlendGeom {
                 let t1 = (p_end - orig).dot(*dir);
                 (Curve3D::Line { origin: orig, dir: *dir }, t0, t1)
             }
-            Self::PlaneCylinder {
-                f_plane,
-                f_cyl,
-                cyl_frame,
-                cyl_r,
-                r_plane,
-                z_plane,
-                z_cyl,
+            Self::Axisymmetric {
+                f0,
+                f1,
+                axis_frame,
+                r0,
+                z0,
+                r1,
+                z1,
                 arc_mid_angle,
                 arc_sweep,
                 ..
             } => {
-                let (r, z) = if fid == *f_plane {
-                    (*r_plane, *z_plane)
+                let (r, z) = if fid == *f0 {
+                    (*r0, *z0)
                 } else {
-                    debug_assert_eq!(fid, *f_cyl);
-                    (*cyl_r, *z_cyl)
+                    debug_assert_eq!(fid, *f1);
+                    (*r1, *z1)
                 };
                 let cf = Frame3 {
-                    origin: cyl_frame.origin + cyl_frame.z * z,
-                    ..*cyl_frame
+                    origin: axis_frame.origin + axis_frame.z * z,
+                    ..*axis_frame
                 };
                 let c = Curve3D::Circle {
                     frame: cf,
@@ -168,10 +168,8 @@ impl EdgeBlendGeom {
                 let a0 = loc0.y.atan2(loc0.x);
                 let loc1 = cf.world_to_local(p_end);
                 let raw_a1 = loc1.y.atan2(loc1.x);
-                // Match exact signed sweep direction (`arc_sweep` > 0 CCW, < 0 CW in `cyl_frame`)
                 let mut delta = angle_diff(a0, raw_a1);
                 if (arc_sweep.abs() - std::f64::consts::PI).abs() < 1e-3 {
-                    // Semicircle: pick sign matching `arc_mid_angle`!
                     let d_mid = angle_diff(a0, *arc_mid_angle);
                     delta = if d_mid >= 0.0 {
                         std::f64::consts::PI
@@ -199,24 +197,20 @@ impl EdgeBlendGeom {
                 let orig = if fid == *f0 { *c0_orig } else { *c1_orig };
                 orig + *dir * (v_pt - orig).dot(*dir)
             }
-            Self::PlaneCylinder {
-                f_plane,
-                cyl_frame,
-                cyl_r,
-                r_plane,
-                z_plane,
-                z_cyl,
+            Self::Axisymmetric {
+                f0,
+                axis_frame,
+                r0,
+                z0,
+                r1,
+                z1,
                 ..
             } => {
-                let loc = cyl_frame.world_to_local(v_pt);
+                let loc = axis_frame.world_to_local(v_pt);
                 let ang = loc.y.atan2(loc.x);
                 let (s, c) = ang.sin_cos();
-                let (r, z) = if fid == *f_plane {
-                    (*r_plane, *z_plane)
-                } else {
-                    (*cyl_r, *z_cyl)
-                };
-                cyl_frame.origin + (cyl_frame.x * c + cyl_frame.y * s) * r + cyl_frame.z * z
+                let (r, z) = if fid == *f0 { (*r0, *z0) } else { (*r1, *z1) };
+                axis_frame.origin + (axis_frame.x * c + axis_frame.y * s) * r + axis_frame.z * z
             }
         }
     }
@@ -234,7 +228,6 @@ impl EdgeBlendGeom {
                 radius,
                 ..
             } => {
-                // Center of circular fillet arc lies on rolling-ball cylinder axis nearest p_f0
                 let t = (p_f0 - *cyl_center_origin).dot(*dir);
                 let center = *cyl_center_origin + *dir * t;
                 let x_ax = (p_f0 - center).normalize();
@@ -257,13 +250,12 @@ impl EdgeBlendGeom {
                     sweep,
                 )
             }
-            Self::PlaneCylinder {
+            Self::Axisymmetric {
                 torus_frame,
                 torus_major,
                 torus_minor,
                 ..
             } => {
-                // Meridional circle of the torus passing through p_f0 and p_f1!
                 let loc = torus_frame.world_to_local(p_f0);
                 let u = loc.y.atan2(loc.x);
                 let (su, cu) = u.sin_cos();
@@ -329,18 +321,17 @@ impl EdgeBlendGeom {
                     (Surface::Plane { frame: pf }, true)
                 }
             },
-            Self::PlaneCylinder {
-                cyl_frame,
-                plane_n,
-                cyl_r,
-                r_plane,
-                z_plane,
-                z_cyl,
+            Self::Axisymmetric {
+                axis_frame,
+                r0,
+                z0,
+                r1,
+                z1,
+                desired_out_0,
                 torus_frame,
                 torus_major,
                 torus_minor,
                 blend_same_sense,
-                cyl_same_sense,
                 ..
             } => match kind {
                 BlendKind::Fillet => (
@@ -352,40 +343,41 @@ impl EdgeBlendGeom {
                     *blend_same_sense,
                 ),
                 BlendKind::Chamfer => {
-                    // Exact conical frustum connecting `(r_plane, z_plane)` and `(cyl_r, z_cyl)`!
-                    let (z_lo, r_lo, z_hi, r_hi) = if *z_cyl <= *z_plane {
-                        (*z_cyl, *cyl_r, *z_plane, *r_plane)
+                    let (z_lo, r_lo, z_hi, r_hi) = if *z0 <= *z1 {
+                        (*z0, *r0, *z1, *r1)
                     } else {
-                        (*z_plane, *r_plane, *z_cyl, *cyl_r)
+                        (*z1, *r1, *z0, *r0)
                     };
-                    let dz = (z_hi - z_lo).max(1e-9);
-                    let semi_angle = (r_hi - r_lo).atan2(dz);
-                    let cf = Frame3 {
-                        origin: cyl_frame.origin + cyl_frame.z * z_lo,
-                        ..*cyl_frame
-                    };
-                    // Outward normal of Surface::Cone points radially outward (+cos(a)*r - sin(a)*z).
-                    // Check alignment with average of plane_n and cylinder outward radial normal!
-                    let mid_n = Surface::Cone {
-                        frame: cf,
-                        radius: r_lo,
-                        semi_angle,
-                    }
-                    .normal(0.0, 0.5 * dz / semi_angle.cos().max(1e-6));
-                    let cyl_out = if *cyl_same_sense {
-                        cyl_frame.x
+                    let dz = z_hi - z_lo;
+                    let dr = r_hi - r_lo;
+                    if dz.abs() < 1e-6 {
+                        let pf = Frame3 {
+                            origin: axis_frame.origin + axis_frame.z * z_lo,
+                            ..*axis_frame
+                        };
+                        let ss = pf.z.dot(*desired_out_0) > 0.0;
+                        (Surface::Plane { frame: pf }, ss)
+                    } else if dr.abs() < 1e-6 {
+                        let cf = Frame3 {
+                            origin: axis_frame.origin + axis_frame.z * z_lo,
+                            ..*axis_frame
+                        };
+                        let ss = cf.x.dot(*desired_out_0) > 0.0;
+                        (Surface::Cylinder { frame: cf, radius: r_lo }, ss)
                     } else {
-                        -cyl_frame.x
-                    };
-                    let want = (*plane_n + cyl_out).normalize();
-                    (
-                        Surface::Cone {
+                        let semi_angle = dr.atan2(dz);
+                        let cf = Frame3 {
+                            origin: axis_frame.origin + axis_frame.z * z_lo,
+                            ..*axis_frame
+                        };
+                        let cone = Surface::Cone {
                             frame: cf,
                             radius: r_lo,
                             semi_angle,
-                        },
-                        mid_n.dot(want) > 0.0,
-                    )
+                        };
+                        let mid_n = cone.normal(0.0, 0.5 * dz / semi_angle.cos().max(1e-6));
+                        (cone, mid_n.dot(*desired_out_0) > 0.0)
+                    }
                 }
             },
         }
@@ -995,21 +987,15 @@ fn analyze_edge_blend(
             })
         }
 
-        (
-            Surface::Plane { frame: pf },
-            Surface::Cylinder {
-                frame: cf,
-                radius: cyl_r,
-            },
-        ) => build_plane_cyl_blend(brep, eid, f0, *pf, n0, f1, *cf, *cyl_r, convex, size1, size2),
-
-        (
-            Surface::Cylinder {
-                frame: cf,
-                radius: cyl_r,
-            },
-            Surface::Plane { frame: pf },
-        ) => build_plane_cyl_blend(brep, eid, f1, *pf, n1, f0, *cf, *cyl_r, convex, size1, size2),
+        (Surface::Plane { .. }, Surface::Cylinder { frame: af, .. })
+        | (Surface::Cylinder { frame: af, .. }, Surface::Plane { .. })
+        | (Surface::Plane { .. }, Surface::Cone { frame: af, .. })
+        | (Surface::Cone { frame: af, .. }, Surface::Plane { .. })
+        | (Surface::Cylinder { frame: af, .. }, Surface::Cone { .. })
+        | (Surface::Cone { frame: af, .. }, Surface::Cylinder { .. })
+        | (Surface::Cone { frame: af, .. }, Surface::Cone { .. }) => {
+            build_axisymmetric_blend(brep, eid, f0, f1, fwd0, *af, n0, n1, convex, size1, size2, kind)
+        }
 
         (s0, s1) => Err(format!(
             "Analytic blend between {:?} and {:?} on edge {} not yet supported directly",
@@ -1020,94 +1006,146 @@ fn analyze_edge_blend(
     }
 }
 
+/// Exact 2D meridian solver for ANY coaxial circular edge blend:
+/// `Plane-Cylinder`, `Plane-Cone`, `Cylinder-Cone`, and `Cone-Cone` (convex OR concave)!
 #[allow(clippy::too_many_arguments)]
-fn build_plane_cyl_blend(
+fn build_axisymmetric_blend(
     brep: &BRep,
     eid: EdgeId,
-    f_plane: FaceId,
-    plane_frame: Frame3,
-    plane_n: Vec3,
-    f_cyl: FaceId,
-    cyl_frame: Frame3,
-    cyl_r: f64,
+    f0: FaceId,
+    f1: FaceId,
+    fwd0: bool,
+    axis_frame: Frame3,
+    n0: Vec3,
+    n1: Vec3,
     convex: bool,
-    size_plane: f64,
-    size_cyl: f64,
+    size1: f64,
+    size2: f64,
+    kind: BlendKind,
 ) -> Result<EdgeBlendGeom, String> {
-    if plane_n.cross(cyl_frame.z).norm() > 1e-4 {
-        return Err(format!("Oblique plane-cylinder fillet on edge {} unsupported", eid.0));
-    }
-    let e = &brep.edges[eid.0];
-    let cyl_same_sense = brep.faces[f_cyl.0].same_sense;
-    let p_edge = e.midpoint();
-    let z_plane = cyl_frame.world_to_local(p_edge).z;
-
-    let pz_sign = if plane_n.dot(cyl_frame.z) >= 0.0 { 1.0 } else { -1.0 };
-
-    let r_plane = match (cyl_same_sense, convex) {
-        (true, true) => cyl_r - size_plane,
-        (false, true) => cyl_r + size_plane,
-        (true, false) => cyl_r + size_plane,
-        (false, false) => cyl_r - size_plane,
+    // Verify coaxiality of both faces around `axis_frame`!
+    let check_axis = |surf: &Surface| -> bool {
+        match surf {
+            Surface::Plane { frame } => frame.z.cross(axis_frame.z).norm() < 1e-4,
+            Surface::Cylinder { frame, .. } | Surface::Cone { frame, .. } => {
+                frame.z.cross(axis_frame.z).norm() < 1e-4
+                    && axis_frame.world_to_local(frame.origin).x.hypot(axis_frame.world_to_local(frame.origin).y) < 1e-3
+            }
+            _ => false,
+        }
     };
-    if r_plane <= 1e-4 {
+    if !check_axis(&brep.faces[f0.0].surface) || !check_axis(&brep.faces[f1.0].surface) {
+        return Err(format!("Non-coaxial axisymmetric blend on edge {} unsupported", eid.0));
+    }
+
+    let e = &brep.edges[eid.0];
+    let p_edge = e.midpoint();
+    let loc_e = axis_frame.world_to_local(p_edge);
+    let r_e = loc_e.x.hypot(loc_e.y);
+    let z_e = loc_e.z;
+    let u_e = loc_e.y.atan2(loc_e.x);
+    let (su, cu) = u_e.sin_cos();
+    let rad_e = axis_frame.x * cu + axis_frame.y * su;
+    let ax_z = axis_frame.z;
+
+    // Project outward normals & inward meridian tangents of f0 and f1 at `p_edge` onto `(rad_e, ax_z)`!
+    let t_e = if fwd0 { e.mid_tangent() } else { -e.mid_tangent() };
+    let in0_3d = n0.cross(t_e).normalize();
+    let in1_3d = t_e.cross(n1).normalize();
+
+    let n0_2 = kyrn_math::Vec2::new(n0.dot(rad_e), n0.dot(ax_z)).normalize();
+    let n1_2 = kyrn_math::Vec2::new(n1.dot(rad_e), n1.dot(ax_z)).normalize();
+    let t0_2 = kyrn_math::Vec2::new(in0_3d.dot(rad_e), in0_3d.dot(ax_z)).normalize();
+    let t1_2 = kyrn_math::Vec2::new(in1_3d.dot(rad_e), in1_3d.dot(ax_z)).normalize();
+    let pe_2 = kyrn_math::Vec2::new(r_e, z_e);
+
+    // For Chamfer: assign `size1` to the more-planar/horizontal face (preferring `Plane`!), `size2` to the other!
+    let (d0, d1) = match (&brep.faces[f0.0].surface, &brep.faces[f1.0].surface) {
+        (Surface::Plane { .. }, _) => (size1, size2),
+        (_, Surface::Plane { .. }) => (size2, size1),
+        _ => {
+            if n0.z.abs() >= n1.z.abs() - 1e-4 {
+                (size1, size2)
+            } else {
+                (size2, size1)
+            }
+        }
+    };
+
+    let (p0_2, p1_2, center_2, r_ball) = match kind {
+        BlendKind::Chamfer => {
+            let p0 = pe_2 + t0_2 * d0;
+            let p1 = pe_2 + t1_2 * d1;
+            (p0, p1, p0.lerp(p1, 0.5), 0.5 * (d0 + d1))
+        }
+        BlendKind::Fillet => {
+            let r_b = size1;
+            let sign = if convex { -1.0 } else { 1.0 };
+            // Offset meridian line 0: passes through `pe_2 + n0_2 * (sign * r_b)` along `t0_2`
+            // Offset meridian line 1: passes through `pe_2 + n1_2 * (sign * r_b)` along `t1_2`
+            let o0 = pe_2 + n0_2 * (sign * r_b);
+            let o1 = pe_2 + n1_2 * (sign * r_b);
+            let det = t0_2.x * (-t1_2.y) - t0_2.y * (-t1_2.x);
+            if det.abs() < 1e-8 {
+                return Err(format!("Parallel meridian tangents on edge {}", eid.0));
+            }
+            let rhs = o1 - o0;
+            let s0 = (rhs.x * (-t1_2.y) - rhs.y * (-t1_2.x)) / det;
+            let center = o0 + t0_2 * s0;
+            // Exact orthogonal projections of rolling-ball center onto each meridian line!
+            let p0 = center - n0_2 * (sign * r_b);
+            let p1 = center - n1_2 * (sign * r_b);
+            (p0, p1, center, r_b)
+        }
+    };
+
+    if p0_2.x <= 1e-4 || p1_2.x <= 1e-4 || (kind == BlendKind::Fillet && center_2.x <= 1e-4) {
         return Err(format!(
-            "Fillet/chamfer size {:.2} mm exceeds cylinder radius {:.2} mm on edge {}",
-            size_plane, cyl_r, eid.0
+            "Fillet/chamfer size {:.2} mm exceeds local radius {:.2} mm on edge {}",
+            size1, r_e, eid.0
         ));
     }
-    let z_cyl = if convex {
-        z_plane - pz_sign * size_cyl
-    } else {
-        z_plane + pz_sign * size_cyl
-    };
 
     let torus_frame = Frame3 {
-        origin: cyl_frame.origin + cyl_frame.z * z_cyl,
-        ..cyl_frame
+        origin: axis_frame.origin + ax_z * center_2.y,
+        ..axis_frame
     };
-    let torus_major = r_plane;
-    let torus_minor = size_plane;
+    let torus_major = center_2.x;
+    let torus_minor = r_ball;
 
-    let mid_loc = torus_frame.world_to_local(p_edge);
-    let u_mid = mid_loc.y.atan2(mid_loc.x);
-    let (su, cu) = u_mid.sin_cos();
-    let rad_dir = torus_frame.x * cu + torus_frame.y * su;
-    let cyl_out = if cyl_same_sense { rad_dir } else { -rad_dir };
-    let desired_out = (plane_n + cyl_out).normalize();
+    // Evaluate exact outward normal sense of `Surface::Torus` at the meridian midpoint!
+    let desired_out_e = (n0 + n1).normalize();
+    let desired_out_0 =
+        (axis_frame.x * desired_out_e.dot(rad_e) + ax_z * desired_out_e.dot(ax_z)).normalize();
     let torus_surf = Surface::Torus {
         frame: torus_frame,
         major_radius: torus_major,
         minor_radius: torus_minor,
     };
     let sign_center = if convex { 1.0 } else { -1.0 };
-    let arc_mid = torus_frame.origin + rad_dir * torus_major + desired_out * (sign_center * size_plane);
+    let arc_mid = torus_frame.origin + rad_e * torus_major + desired_out_e * (sign_center * r_ball);
     let (tu, tv, _) = torus_surf.project(arc_mid);
     let tor_n = torus_surf.normal(tu, tv);
-    let blend_same_sense = tor_n.dot(desired_out) > 0.0;
+    let blend_same_sense = tor_n.dot(desired_out_e) > 0.0;
 
-    let p0_loc = cyl_frame.world_to_local(brep.vertices[e.start.0].point);
-    let p1_loc = cyl_frame.world_to_local(brep.vertices[e.end.0].point);
-    let pm_loc = cyl_frame.world_to_local(p_edge);
+    let p0_loc = axis_frame.world_to_local(brep.vertices[e.start.0].point);
+    let p1_loc = axis_frame.world_to_local(brep.vertices[e.end.0].point);
     let a0 = p0_loc.y.atan2(p0_loc.x);
-    let am = pm_loc.y.atan2(pm_loc.x);
     let a1 = p1_loc.y.atan2(p1_loc.x);
-    let arc_sweep = angle_diff(a0, am) + angle_diff(am, a1);
+    let arc_sweep = angle_diff(a0, u_e) + angle_diff(u_e, a1);
 
-    let _ = plane_frame;
-    Ok(EdgeBlendGeom::PlaneCylinder {
-        f_plane,
-        f_cyl,
-        plane_n,
-        cyl_frame,
-        cyl_r,
-        cyl_same_sense,
+    Ok(EdgeBlendGeom::Axisymmetric {
+        f0,
+        f1,
+        axis_frame,
         convex,
-        arc_mid_angle: am,
+        arc_mid_angle: u_e,
         arc_sweep,
-        r_plane,
-        z_plane,
-        z_cyl,
+        r0: p0_2.x,
+        z0: p0_2.y,
+        r1: p1_2.x,
+        z1: p1_2.y,
+        desired_out_0,
         torus_frame,
         torus_major,
         torus_minor,
@@ -1529,5 +1567,73 @@ mod tests {
 
         let res = fillet_edges(&rounded, &chained, 2.0, "chained_fillet").unwrap();
         assert!(res.validate(Some(SolidId(0))).valid);
+    }
+
+    #[test]
+    fn test_plane_cone_and_cylinder_cone_torus_fillets_and_chamfers() {
+        use crate::primitives::make_cone;
+
+        // 1. Conical frustum (r1=24 -> r2=14, h=28): fillet top rim (`Plane-Cone` TOROIDAL_SURFACE)
+        //    and chamfer bottom rim (`Plane-Cone` CONICAL_SURFACE)!
+        let frust = make_cone(Frame3::WORLD, 24.0, 14.0, 28.0);
+        let top_e = EdgeSelector::select(
+            &frust,
+            Some(SolidId(0)),
+            &EdgeQuery {
+                on_face: Some("top".to_string()),
+                sharp_only: true,
+                ..Default::default()
+            },
+        );
+        let f_top = fillet_edges(&frust, &top_e, 2.5, "frustum_top_fillet").unwrap();
+        let r1 = f_top.validate(Some(SolidId(0)));
+        assert!(r1.valid, "Plane-Cone torus fillet invalid: {:?}", r1.issues);
+        assert!(f_top.faces.iter().any(|f| f.surface.kind() == SurfaceKind::Torus));
+
+        let bot_e = EdgeSelector::select(
+            &f_top,
+            Some(SolidId(0)),
+            &EdgeQuery {
+                on_face: Some("bottom".to_string()),
+                sharp_only: true,
+                ..Default::default()
+            },
+        );
+        let f_both = chamfer_edges(&f_top, &bot_e, 2.0, "frustum_bot_chamfer").unwrap();
+        let r2 = f_both.validate(Some(SolidId(0)));
+        assert!(r2.valid, "Plane-Cone chamfer invalid: {:?}", r2.issues);
+
+        // 2. Coaxial Cylinder (R=24, z=0..15) + Cone Frustum (24 -> 14, z=15..35):
+        //    Fillet the convex Cylinder-Cone transition ridge at z=15 with R=4mm exact TOROIDAL_SURFACE!
+        let cyl_base = make_cylinder(Frame3::WORLD, 24.0, 15.0, false);
+        let cone_top = make_cone(
+            Frame3::from_origin_normal(Vec3::new(0.0, 0.0, 15.0), Vec3::Z),
+            24.0,
+            14.0,
+            20.0,
+        );
+        let reducer = union(&cyl_base, &cone_top, "pipe_reducer");
+        let ridge = EdgeSelector::select(
+            &reducer,
+            Some(SolidId(0)),
+            &EdgeQuery {
+                kind: Some("circle".to_string()),
+                z_eq: Some(15.0),
+                sharp_only: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(ridge.len(), 2);
+        let smooth_reducer = fillet_edges(&reducer, &ridge, 4.0, "smooth_reducer").unwrap();
+        let r3 = smooth_reducer.validate(Some(SolidId(0)));
+        assert!(r3.valid, "Cylinder-Cone transition torus fillet invalid: {:?}", r3.issues);
+        assert_eq!(
+            smooth_reducer
+                .faces
+                .iter()
+                .filter(|f| f.surface.kind() == SurfaceKind::Torus)
+                .count(),
+            2
+        );
     }
 }

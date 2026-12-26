@@ -231,3 +231,10 @@ Tracking every autonomous local milestone (`v0.1.0` → `v1.0.0` → `v2.0.0` �
     - Seam-split `Plane ∩ Sphere` circles.
   - Verified exact Napkin Ring ($\frac{4}{3}\pi(R^2-r^2)^{3/2}$), Double-Sphere Union, Coaxial Cone-Cylinder Frustum Ring, and Coaxial Torus-Cylinder Booleans (`VALID & WATERTIGHT`, `< 5e-4` volume error).
 - **Checks:** `RUSTFLAGS="-D warnings" cargo test -p kyrn-ops --lib --release` — 21/21 passed in `0.13s`, zero warnings.
+
+
+## v2.5.0 — Unified Axisymmetric Meridian Blend Solver: `Plane-Cone`, `Cylinder-Cone` & `Cone-Cone` Fillets/Chamfers (`kyrn-ops`)
+- **Deliverables:**
+  - `kyrn-ops/src/fillet.rs`: Unified `PlaneCylinder` into an exact 2D meridian solver (`EdgeBlendGeom::Axisymmetric`) supporting `Plane-Cylinder`, `Plane-Cone`, `Cylinder-Cone`, and `Cone-Cone` circular edges (both convex and concave) with exact rolling-ball `TOROIDAL_SURFACE` fillets and exact `CONICAL_SURFACE` / `CYLINDRICAL_SURFACE` / `PLANE` chamfers.
+  - Verified frustum top torus fillet + bottom conical chamfer and coaxial `Cylinder-Cone` pipe-reducer transition ridge torus fillet (`VALID & WATERTIGHT`, zero warnings).
+- **Checks:** `RUSTFLAGS="-D warnings" cargo test --workspace --release` — 51/51 suites passed, zero warnings.
