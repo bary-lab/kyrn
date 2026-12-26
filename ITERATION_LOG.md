@@ -325,3 +325,18 @@ Tracking every autonomous local milestone (`v0.1.0` → `v1.0.0` → `v2.0.0` �
     - Added subtle CNC lathe azimuthal roughness modulation on metallic curved surfaces in `shade_pbr_ggx`.
   - **Visual QA (`read_file`):** Re-rendered and personally inspected all 6 1600×1200 studio quad PNGs (`01..04`, `06`, `07`) — verified accurate silhouette shadows tracing Part 3's overhanging 3D Torus pipe loop, Part 4's internal PCB standoffs & fins, Part 1's rounded flange & through-bore, and cutaway half-shells with zero defects.
 - **Checks:** `RUSTFLAGS="-D warnings" cargo test -p kyrn-render --release` — passed, zero warnings.
+
+
+## v3.4.0 — 60-Case v3 Stress Suite (`110+` Total Chaos Cases) & Deep Sphere-Pole / Helix-Orientation Fixes (`kyrn-brep`, `kyrn-ops`)
+- **Deliverables:**
+  - `crates/kyrn-ops/tests/stress_v3.rs`: Added 60 deterministic randomized stress cases (joining `chaos_fuzz.rs` for **110+ total fuzz/stress/degeneracy cases**):
+    - 15× Quadric & Torus SSI Booleans (randomized Napkin Rings, arbitrary-offset Double-Sphere Unions & Lenses, Bored Frusta, Torus-Cylinder Unions).
+    - 12× `Plane-Cone` & `Cylinder-Cone` axisymmetric `TOROIDAL_SURFACE` fillets and conical chamfers.
+    - 10× Analytic drafted castings (`CONICAL_SURFACE`) and multi-turn circular/square NURBS helical springs (LH & RH, fractional turns `1.5..4.5`).
+    - 12× ISO 21771 involute gear trains (`z=8..22`, 6× zero-clash meshed pairs + 6× deliberate hard-clash verification).
+    - 11× B-Rep topological healer recovery (perturbed duplicate vertices, unshared edges, inverted shells) & parallel `std::thread::scope` bit-for-bit tessellation determinism checks.
+  - **Real Kernel Bugs Caught & Permanently Fixed by `stress_v3`:**
+    1. `kyrn-ops/src/sweep_loft.rs`: Switched `loft_dir` from `sections[last] - sections[0]` to `sections[1] - sections[0]` (preventing inside-out face inversion on fractional multi-turn helices such as `turns=2.94`).
+    2. `kyrn-ops/src/ssi.rs`: Generalized `split_circle_at_seam_planes` and split `Sphere ∩ Sphere` circles at ALL 4 meridian + equator seam planes for arbitrary 3D sphere offsets.
+    3. `kyrn-ops/src/boolean.rs` & `kyrn-brep/src/topology.rs`: Fixed Sphere pole-singularity DCEL node merging, tangent-plane azimuthal CCW edge sorting at poles, and circular-mean UV unwrapping (`atan2(Σ sin u, Σ cos u)`) eliminating the 180° `±π` pole branch cut.
+- **Checks:** `RUSTFLAGS="-D warnings" cargo test --workspace --release` — all 64 workspace tests (110+ stress cases) passed in `~2.4s`, zero warnings.

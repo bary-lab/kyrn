@@ -127,10 +127,11 @@ pub fn loft_profiles(sections: &[(Frame3, Loop2D)], name: &str) -> BRep {
     let e_r0 = b.add_edge(v_s0, v_e0, Curve3D::Nurbs(Box::new(c_rail0)), vr0, vr1);
     let e_r1 = b.add_edge(v_s1, v_e1, Curve3D::Nurbs(Box::new(c_rail1)), vr0, vr1);
 
-    // Check whether loft direction agrees with start frame +Z (to orient caps & skin outward!)
+    // Check whether initial loft step agrees with start frame +Z (to orient caps & skin outward!)
+    // Use `sections[1]` (not `sections[n-1]`) so multi-turn helices and U-bends never invert!
     let start_frame = sections[0].0;
     let end_frame = sections[n_sec - 1].0;
-    let loft_dir = (end_frame.origin - start_frame.origin)
+    let loft_dir = (sections[1].0.origin - start_frame.origin)
         .try_normalize()
         .unwrap_or(start_frame.z);
     let forward_z = loft_dir.dot(start_frame.z) >= 0.0;

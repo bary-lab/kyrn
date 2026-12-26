@@ -422,11 +422,36 @@ impl BRep {
         let first_non_pole = (0..n).find(|&i| !is_pole(pts_3d[i])).unwrap_or(0);
         let (u_anchor, v_anchor, _) = surf.project(pts_3d[first_non_pole]);
 
-        // Pre-unwrap non-pole points starting from `first_non_pole`
+        // Pre-unwrap non-pole points cleanly.
+        // If a periodic loop visits a pole singularity (e.g. a Sphere hemisphere spanning u in [PI, 2*PI]),
+        // sequential `angle_diff` across the pole hits a 180-deg +/-PI branch cut! Using the circular
+        // mean longitude of all non-pole vertices keeps every point strictly within +/-PI/2 of the sheet center!
+        let has_pole = pts_3d.iter().any(|&p| is_pole(p));
+        let pole_u_center = if has_pole && u_per.is_some() {
+            let mut cs = 0.0_f64;
+            let mut sn = 0.0_f64;
+            for &p in pts_3d {
+                if !is_pole(p) {
+                    let (u0, _, _) = surf.project(p);
+                    cs += u0.cos();
+                    sn += u0.sin();
+                }
+            }
+            if cs.hypot(sn) > 1e-4 {
+                Some(sn.atan2(cs))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let mut raw_u = vec![0.0; n];
         let mut raw_v = vec![0.0; n];
         let mut pole_flags = vec![false; n];
-        let mut cur_u = u_anchor;
+        let mut cur_u = pole_u_center
+            .map(|uc| uc + angle_diff(uc, u_anchor))
+            .unwrap_or(u_anchor);
         let mut cur_v = v_anchor;
 
         for step in 0..n {
@@ -454,7 +479,11 @@ impl BRep {
                 cur_v = v;
             } else {
                 if u_per.is_some() {
-                    u = cur_u + angle_diff(cur_u, u);
+                    u = if let Some(uc) = pole_u_center {
+                        uc + angle_diff(uc, u)
+                    } else {
+                        cur_u + angle_diff(cur_u, u)
+                    };
                 }
                 if v_per.is_some() {
                     v = cur_v + angle_diff(cur_v, v);

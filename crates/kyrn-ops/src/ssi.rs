@@ -541,7 +541,62 @@ fn split_circle_at_seams(c_frame: Frame3, radius: f64, seam_normals: &[Vec3]) ->
     out
 }
 
-/// Exact closed-form Sphere-Sphere intersection -> Circle split at BOTH spheres' seam planes!
+/// Split a full 3D circle `(c_frame, radius)` into consecutive arcs broken cleanly at EVERY 3D
+/// seam plane `(plane_origin, plane_normal)` that intersects the circle (plus canonical 0 & PI).
+fn split_circle_at_seam_planes(
+    c_frame: Frame3,
+    radius: f64,
+    seam_planes: &[(Vec3, Vec3)],
+) -> Vec<SsiCurve> {
+    let mut angles: Vec<f64> = vec![0.0, PI];
+    for &(po, pn) in seam_planes {
+        let a = radius * c_frame.x.dot(pn);
+        let b = radius * c_frame.y.dot(pn);
+        let amp = a.hypot(b);
+        if amp > 1e-7 {
+            let rhs = (po - c_frame.origin).dot(pn);
+            let ratio = rhs / amp;
+            if ratio.abs() <= 1.0 + 1e-7 {
+                let phi = b.atan2(a);
+                let delta = ratio.clamp(-1.0, 1.0).acos();
+                angles.push(phi + delta);
+                angles.push(phi - delta);
+            }
+        }
+    }
+    for a in &mut angles {
+        *a = a.rem_euclid(TAU);
+    }
+    angles.sort_by(|x, y| x.total_cmp(y));
+    let mut uniq: Vec<f64> = Vec::new();
+    for a in angles {
+        if uniq.last().map_or(true, |&last| (a - last).abs() > 1e-5) {
+            uniq.push(a);
+        }
+    }
+    if uniq.len() >= 2 && (TAU - (uniq.last().unwrap() - uniq[0])).abs() < 1e-5 {
+        uniq.pop();
+    }
+    let c = Curve3D::Circle {
+        frame: c_frame,
+        radius,
+    };
+    let mut out = Vec::with_capacity(uniq.len());
+    for i in 0..uniq.len() {
+        let t0 = uniq[i];
+        let t1 = if i + 1 < uniq.len() {
+            uniq[i + 1]
+        } else {
+            uniq[0] + TAU
+        };
+        if (t1 - t0).abs() > 1e-5 {
+            out.push(SsiCurve::new(c.clone(), t0, t1));
+        }
+    }
+    out
+}
+
+/// Exact closed-form Sphere-Sphere intersection -> Circle split at BOTH spheres' meridian & equator seams!
 fn intersect_sphere_sphere(f1: Frame3, r1: f64, f2: Frame3, r2: f64) -> SsiResult {
     let dv = f2.origin - f1.origin;
     let d = dv.norm();
@@ -564,8 +619,18 @@ fn intersect_sphere_sphere(f1: Frame3, r1: f64, f2: Frame3, r2: f64) -> SsiResul
     }
     let h = h_sq.sqrt();
     let center = f1.origin + u * a;
-    let c_frame = Frame3::from_origin_z_x(center, u, f1.x);
-    SsiResult::Curves(split_circle_at_seams(c_frame, h, &[f1.y, f2.y]))
+    let x_hint = if u.dot(f1.x).abs() < 0.9 { f1.x } else { f1.y };
+    let c_frame = Frame3::from_origin_z_x(center, u, x_hint);
+    SsiResult::Curves(split_circle_at_seam_planes(
+        c_frame,
+        h,
+        &[
+            (f1.origin, f1.y),
+            (f1.origin, f1.z),
+            (f2.origin, f2.y),
+            (f2.origin, f2.z),
+        ],
+    ))
 }
 
 /// Exact Cylinder-Sphere intersection:

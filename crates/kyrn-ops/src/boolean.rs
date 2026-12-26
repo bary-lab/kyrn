@@ -445,7 +445,6 @@ fn split_face_into_subfaces(brep: &BRep, f_acc: &FaceAccel, cuts: &[SsiCurve]) -
 
     // Reuse pre-unwrapped UV polygons from `f_acc` (zero redundant edge projection!)
     let outer_uv_ref = &f_acc.outer_uv;
-    let inners_uv_ref = &f_acc.inners_uv;
     let uv_ref_center = if outer_uv_ref.is_empty() {
         Vec2::ZERO
     } else {
@@ -580,12 +579,23 @@ fn split_face_into_subfaces(brep: &BRep, f_acc: &FaceAccel, cuts: &[SsiCurve]) -
         return Vec::new();
     }
 
+    let is_sphere_pole = |p: Vec3| -> Option<f64> {
+        if let Surface::Sphere { frame, radius } = surf {
+            let loc = frame.world_to_local(p);
+            if loc.x.hypot(loc.y) < 1e-4 * radius.max(1.0) {
+                return Some(if loc.z >= 0.0 { 1.0 } else { -1.0 });
+            }
+        }
+        None
+    };
+
     // 4. Build UV DCEL planar graph from `segs`
     let mut nodes_3d: Vec<Vec3> = Vec::new();
     let mut nodes_uv: Vec<Vec2> = Vec::new();
     let mut get_node = |p3: Vec3, uv: Vec2| -> usize {
+        let pole = is_sphere_pole(p3).is_some();
         for (i, &np) in nodes_3d.iter().enumerate() {
-            if np.distance(p3) < 5e-4 && nodes_uv[i].distance(uv) < 0.05 {
+            if np.distance(p3) < 5e-4 && (pole || nodes_uv[i].distance(uv) < 0.05) {
                 return i;
             }
         }
@@ -613,9 +623,22 @@ fn split_face_into_subfaces(brep: &BRep, f_acc: &FaceAccel, cuts: &[SsiCurve]) -
         if u_node == v_node {
             continue;
         }
-        // Compute exact outgoing UV tangent at start (u -> v) and end (v -> u)
-        let ang_fwd = uv_tangent_angle(surf, seg, true, &project_on_sheet);
-        let ang_rev = uv_tangent_angle(surf, seg, false, &project_on_sheet);
+        // Compute exact outgoing UV tangent at start (u -> v) and end (v -> u),
+        // with exact tangent-plane azimuthal angle at Sphere North/South poles!
+        let ang_fwd = if let Some(pole_sign) = is_sphere_pole(seg.p0) {
+            let p_near = seg.curve.point(seg.t0 + 0.05 * (seg.t1 - seg.t0));
+            let uv_near = project_on_sheet(p_near, None);
+            if pole_sign > 0.0 { uv_near.x } else { -uv_near.x }
+        } else {
+            uv_tangent_angle(surf, seg, true, &project_on_sheet)
+        };
+        let ang_rev = if let Some(pole_sign) = is_sphere_pole(seg.p1) {
+            let p_near = seg.curve.point(seg.t1 - 0.05 * (seg.t1 - seg.t0));
+            let uv_near = project_on_sheet(p_near, None);
+            if pole_sign > 0.0 { uv_near.x } else { -uv_near.x }
+        } else {
+            uv_tangent_angle(surf, seg, false, &project_on_sheet)
+        };
 
         let he0 = half_edges.len();
         let he1 = he0 + 1;
@@ -684,9 +707,9 @@ fn split_face_into_subfaces(brep: &BRep, f_acc: &FaceAccel, cuts: &[SsiCurve]) -
             continue;
         }
 
-        // Convert cycle to oriented `CurveSeg`s and sampled UV polygon
+        // Convert cycle to oriented `CurveSeg`s and sampled UV polygon (using exact pole unfolding for Spheres!)
         let mut cyc_segs: Vec<CurveSeg> = Vec::with_capacity(cycle_hes.len());
-        let mut cyc_uv_poly: Vec<Vec2> = Vec::new();
+        let mut cyc_pts_3d: Vec<Vec3> = Vec::new();
         for &hi in &cycle_hes {
             let he = &half_edges[hi];
             let base = &segs[he.seg_idx];
@@ -704,14 +727,48 @@ fn split_face_into_subfaces(brep: &BRep, f_acc: &FaceAccel, cuts: &[SsiCurve]) -
                 }
             };
             let pts = oriented.curve.sample_adaptive(oriented.t0, oriented.t1, 0.03, 0.2);
-            let mut prev_uv = oriented.uv0;
             for (_, p3) in &pts[..pts.len().saturating_sub(1)] {
-                let uv = project_on_sheet(*p3, Some(prev_uv));
-                cyc_uv_poly.push(uv);
-                prev_uv = uv;
+                cyc_pts_3d.push(*p3);
             }
             cyc_segs.push(oriented);
         }
+        let cyc_uv_poly: Vec<Vec2> = if matches!(surf, Surface::Sphere { .. }) {
+            // Anchor every non-pole point directly to `uv_ref_center.x` (<= PI/2 away!) so a 180-deg
+            // jump across a pole NEVER hits the +/-PI branch ambiguity of sequential `angle_diff`!
+            let n_pts = cyc_pts_3d.len();
+            let mut raw: Vec<(Vec2, bool)> = Vec::with_capacity(n_pts);
+            for &p3 in &cyc_pts_3d {
+                if let Some(psign) = is_sphere_pole(p3) {
+                    raw.push((Vec2::new(uv_ref_center.x, psign * std::f64::consts::FRAC_PI_2), true));
+                } else {
+                    let (u0, v0, _) = surf.project(p3);
+                    let u = uv_ref_center.x + angle_diff(uv_ref_center.x, u0);
+                    raw.push((Vec2::new(u, v0), false));
+                }
+            }
+            let mut uvs = Vec::with_capacity(n_pts + 2);
+            for i in 0..n_pts {
+                if raw[i].1 {
+                    let u_in = raw[(i + n_pts - 1) % n_pts].0.x;
+                    let u_out = raw[(i + 1) % n_pts].0.x;
+                    let pv = raw[i].0.y;
+                    uvs.push(Vec2::new(u_in, pv));
+                    uvs.push(Vec2::new(u_out, pv));
+                } else {
+                    uvs.push(raw[i].0);
+                }
+            }
+            uvs
+        } else {
+            let mut poly = Vec::with_capacity(cyc_pts_3d.len());
+            let mut prev_uv = cyc_segs.first().map(|s| s.uv0).unwrap_or(uv_ref_center);
+            for &p3 in &cyc_pts_3d {
+                let uv = project_on_sheet(p3, Some(prev_uv));
+                poly.push(uv);
+                prev_uv = uv;
+            }
+            poly
+        };
 
         let area = polygon_area_2d(&cyc_uv_poly);
         if area.abs() < 1e-7 {
@@ -753,12 +810,7 @@ fn split_face_into_subfaces(brep: &BRep, f_acc: &FaceAccel, cuts: &[SsiCurve]) -
         let mut h_list: Vec<Vec<CurveSeg>> = h_pairs.into_iter().map(|(_, hs)| hs).collect();
         let probe_uv = interior_point_of_uv_poly(&o_poly, &hole_polys);
 
-        if !outer_uv_ref.is_empty()
-            && (point_in_polygon_2d(probe_uv, &outer_uv_ref, 1e-4) < 0
-                || inners_uv_ref
-                    .iter()
-                    .any(|h| point_in_polygon_2d(probe_uv, h, 1e-4) > 0))
-        {
+        if !outer_uv_ref.is_empty() && f_acc.uv_in_face(probe_uv.x, probe_uv.y, 1e-4) < 0 {
             continue;
         }
 
