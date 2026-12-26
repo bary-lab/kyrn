@@ -105,3 +105,12 @@ Tracking every autonomous local milestone (`v0.1.0` → `v1.0.0` → `v2.0.0` �
     4. `04_heatsink_fin_enclosure.kyrn`: `V=128 E=192 F=78 G=2`, `vert-edge=1.19e-10 mm`, STEP AP242 `VALID` (`CYL:12 PLANE:66`, `FACETED_BREP=0`), `min_wall=3.00 mm`, CNC Grade A.
 - **Visual QA:** Inspected all 4 1600×1200 quad PNGs and rasterized 4-view SVGs via `read_file`; confirmed clean fillets, chamfers, NURBS diffusers, 3D torus pipe elbows, and cross-drilled ports.
 - **Checks:** `RUSTFLAGS="-D warnings" cargo test --workspace` — 36/36 passed, zero warnings.
+
+
+## v1.1.0 — Analytic Torus/Sphere/NURBS Silhouettes & Non-Overlapping ISO Engineering Drawings (`kyrn-io`)
+- **Deliverables:**
+  - `kyrn-io/src/drawing.rs`:
+    - Added exact analytic silhouette curve generators for `Surface::Torus` (axis-perpendicular meridian & equator arcs, axis-parallel extrema, and general closed-form $v(u) = \operatorname{atan2}(-A(u), v_z)$), `Surface::Sphere` (orthogonal great circle), and `Surface::Nurbs` / `Extruded` / `Revolved` (24×16 UV marching-squares zero-contour extraction of $\mathbf{N}(u,v)\cdot \mathbf{v} = 0$).
+    - Upgraded 4-view ISO SVG engineering drawing layout: anchored `RIGHT VIEW (+X)` inside its quadrant, upgraded Top-Right Isometric shading to `TessellationConfig::default()`, and implemented smart collision-avoidance `Ø` callout placement cleanly clearing both part silhouettes and overall dimension bars.
+- **Visual QA:** Re-rasterized and visually inspected all 4 engineering drawings (`01`..`04_svg.png`) via `read_file` — continuous 3D torus pipe elbows, NURBS diffuser outlines, zero label overlaps.
+- **Checks:** `RUSTFLAGS="-D warnings" cargo test -p kyrn-io` — passed, zero warnings.

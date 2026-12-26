@@ -229,22 +229,44 @@ pub fn project_brep_hlr_indexed(
         }
     }
 
-    // 2. Analytic Silhouette Generators for Cylinders, Cones, Spheres, and Tori!
+    // 2. Analytic Silhouette Generators for Cylinders, Cones, Tori, Spheres, and Freeform NURBS!
     for &fid in &face_ids {
         let f = &brep.faces[fid.0];
+        let (outer_uv, _) = brep.face_uv_polygons(fid, 0.04, 0.16);
+        if outer_uv.is_empty() {
+            continue;
+        }
+        let mut umin = f64::INFINITY;
+        let mut umax = f64::NEG_INFINITY;
+        let mut vmin = f64::INFINITY;
+        let mut vmax = f64::NEG_INFINITY;
+        for p in &outer_uv {
+            umin = umin.min(p.x);
+            umax = umax.max(p.x);
+            vmin = vmin.min(p.y);
+            vmax = vmax.max(p.y);
+        }
+        let mut emit_sil_seg = |pa: Vec3, pb: Vec3| {
+            let qa = view.project(pa);
+            let qb = view.project(pb);
+            bbox.expand_point(qa);
+            bbox.expand_point(qb);
+            if qa.distance(qb) > 1e-4 {
+                let visible = is_point_visible(pa.lerp(pb, 0.5), &[fid]);
+                segments.push(ProjectedSeg {
+                    a: qa,
+                    b: qb,
+                    visible,
+                });
+            }
+        };
+
         match &f.surface {
-            Surface::Cylinder { frame, radius } => {
+            Surface::Cylinder { frame, .. } => {
                 // Silhouette occurs where radial normal `cos u * x + sin u * y` is perpendicular to `view_dir`!
                 let v_loc = frame.vector_to_local(view.view_dir);
                 if (v_loc.x * v_loc.x + v_loc.y * v_loc.y).sqrt() > 1e-4 {
                     let base_u = v_loc.y.atan2(v_loc.x);
-                    let (outer_uv, _) = brep.face_uv_polygons(fid, 0.05, 0.2);
-                    let mut vmin = f64::INFINITY;
-                    let mut vmax = f64::NEG_INFINITY;
-                    for p in &outer_uv {
-                        vmin = vmin.min(p.y);
-                        vmax = vmax.max(p.y);
-                    }
                     for offset in [-FRAC_PI_2, FRAC_PI_2] {
                         let u_sil = kyrn_math::normalize_angle(base_u + offset);
                         let n_steps = 12usize;
@@ -253,54 +275,152 @@ pub fn project_brep_hlr_indexed(
                             let vb = vmin + (vmax - vmin) * ((k + 1) as f64) / (n_steps as f64);
                             let vm = 0.5 * (va + vb);
                             if brep.uv_in_face(fid, u_sil, vm, 1e-3) >= 0 {
-                                let pa = f.surface.point(u_sil, va);
-                                let pb = f.surface.point(u_sil, vb);
-                                let qa = view.project(pa);
-                                let qb = view.project(pb);
-                                bbox.expand_point(qa);
-                                bbox.expand_point(qb);
-                                if qa.distance(qb) > 1e-4 {
-                                    let visible = is_point_visible(pa.lerp(pb, 0.5), &[fid]);
-                                    segments.push(ProjectedSeg {
-                                        a: qa,
-                                        b: qb,
-                                        visible,
-                                    });
-                                }
+                                emit_sil_seg(f.surface.point(u_sil, va), f.surface.point(u_sil, vb));
                             }
                         }
                     }
-                    let _ = radius;
                 }
             }
             Surface::Cone { frame, .. } => {
                 let v_loc = frame.vector_to_local(view.view_dir);
                 if (v_loc.x * v_loc.x + v_loc.y * v_loc.y).sqrt() > 1e-4 {
                     let base_u = v_loc.y.atan2(v_loc.x);
-                    let (outer_uv, _) = brep.face_uv_polygons(fid, 0.05, 0.2);
-                    let mut vmin = f64::INFINITY;
-                    let mut vmax = f64::NEG_INFINITY;
-                    for p in &outer_uv {
-                        vmin = vmin.min(p.y);
-                        vmax = vmax.max(p.y);
-                    }
                     for offset in [-FRAC_PI_2, FRAC_PI_2] {
                         let u_sil = kyrn_math::normalize_angle(base_u + offset);
                         let vm = 0.5 * (vmin + vmax);
                         if brep.uv_in_face(fid, u_sil, vm, 1e-3) >= 0 {
-                            let pa = f.surface.point(u_sil, vmin);
-                            let pb = f.surface.point(u_sil, vmax);
-                            let qa = view.project(pa);
-                            let qb = view.project(pb);
-                            bbox.expand_point(qa);
-                            bbox.expand_point(qb);
-                            if qa.distance(qb) > 1e-4 {
-                                let visible = is_point_visible(pa.lerp(pb, 0.5), &[fid]);
-                                segments.push(ProjectedSeg {
-                                    a: qa,
-                                    b: qb,
-                                    visible,
-                                });
+                            emit_sil_seg(f.surface.point(u_sil, vmin), f.surface.point(u_sil, vmax));
+                        }
+                    }
+                }
+            }
+            Surface::Torus { frame, .. } => {
+                // Exact torus silhouette: (vx*cos u + vy*sin u)*cos v + vz*sin v = 0
+                let v_loc = frame.vector_to_local(view.view_dir);
+                let xy_norm = (v_loc.x * v_loc.x + v_loc.y * v_loc.y).sqrt();
+                if v_loc.z.abs() < 1e-4 && xy_norm > 1e-4 {
+                    // Case A: View perpendicular to torus axis -> meridian arcs A(u)=0 AND equator/pole arcs cos(v)=0!
+                    let base_u = (-v_loc.x).atan2(v_loc.y);
+                    for offset in [0.0, std::f64::consts::PI] {
+                        let u_sil = kyrn_math::normalize_angle(base_u + offset);
+                        let n_v = 16usize;
+                        for k in 0..n_v {
+                            let va = vmin + (vmax - vmin) * (k as f64) / (n_v as f64);
+                            let vb = vmin + (vmax - vmin) * ((k + 1) as f64) / (n_v as f64);
+                            let vm = 0.5 * (va + vb);
+                            if brep.uv_in_face(fid, u_sil, vm, 2e-3) >= 0 {
+                                emit_sil_seg(f.surface.point(u_sil, va), f.surface.point(u_sil, vb));
+                            }
+                        }
+                    }
+                    for v_sil in [FRAC_PI_2, -FRAC_PI_2, 3.0 * FRAC_PI_2] {
+                        let n_u = 24usize;
+                        for k in 0..n_u {
+                            let ua = umin + (umax - umin) * (k as f64) / (n_u as f64);
+                            let ub = umin + (umax - umin) * ((k + 1) as f64) / (n_u as f64);
+                            let um = 0.5 * (ua + ub);
+                            if brep.uv_in_face(fid, um, v_sil, 2e-3) >= 0 {
+                                emit_sil_seg(f.surface.point(ua, v_sil), f.surface.point(ub, v_sil));
+                            }
+                        }
+                    }
+                } else if xy_norm < 1e-4 {
+                    // Case B: View parallel to torus axis (e.g. top view on Z-axis torus OR side view on elbow!)
+                    // Silhouette is sin(v) = 0 -> v = 0 (outermost) and v = PI (innermost)!
+                    for v_sil in [0.0, std::f64::consts::PI] {
+                        let n_u = 28usize;
+                        for k in 0..n_u {
+                            let ua = umin + (umax - umin) * (k as f64) / (n_u as f64);
+                            let ub = umin + (umax - umin) * ((k + 1) as f64) / (n_u as f64);
+                            let um = 0.5 * (ua + ub);
+                            if brep.uv_in_face(fid, um, v_sil, 2e-3) >= 0 {
+                                emit_sil_seg(f.surface.point(ua, v_sil), f.surface.point(ub, v_sil));
+                            }
+                        }
+                    }
+                } else {
+                    // Case C: General oblique view -> exact closed-form v(u) = atan2(-A(u), vz) (+ PI)
+                    let n_u = 36usize;
+                    for branch in [0.0, std::f64::consts::PI] {
+                        let mut prev_pt: Option<Vec3> = None;
+                        for k in 0..=n_u {
+                            let u = umin + (umax - umin) * (k as f64) / (n_u as f64);
+                            let a_u = v_loc.x * u.cos() + v_loc.y * u.sin();
+                            let v = kyrn_math::normalize_angle((-a_u).atan2(v_loc.z) + branch);
+                            if brep.uv_in_face(fid, u, v, 3e-3) >= 0 {
+                                let p = f.surface.point(u, v);
+                                if let Some(pp) = prev_pt {
+                                    if pp.distance(p) < 15.0 {
+                                        emit_sil_seg(pp, p);
+                                    }
+                                }
+                                prev_pt = Some(p);
+                            } else {
+                                prev_pt = None;
+                            }
+                        }
+                    }
+                }
+            }
+            Surface::Sphere { frame, radius } => {
+                // Great circle orthogonal to `view.view_dir`
+                let n_th = 48usize;
+                let mut prev_pt: Option<Vec3> = None;
+                for k in 0..=n_th {
+                    let th = std::f64::consts::TAU * (k as f64) / (n_th as f64);
+                    let p = frame.origin
+                        + (view.right * th.cos() + view.up * th.sin()) * *radius;
+                    let (u, v, _) = f.surface.project(p);
+                    if brep.uv_in_face(fid, u, v, 3e-3) >= 0 {
+                        if let Some(pp) = prev_pt {
+                            emit_sil_seg(pp, p);
+                        }
+                        prev_pt = Some(p);
+                    } else {
+                        prev_pt = None;
+                    }
+                }
+            }
+            Surface::Nurbs(_) | Surface::Revolved { .. } | Surface::Extruded { .. } => {
+                // Exact marching-squares zero-contour extraction of N(u,v) · view_dir = 0!
+                let nu = 24usize;
+                let nv = 16usize;
+                let mut vals = vec![vec![0.0_f64; nv + 1]; nu + 1];
+                for iu in 0..=nu {
+                    let u = umin + (umax - umin) * (iu as f64) / (nu as f64);
+                    for iv in 0..=nv {
+                        let v = vmin + (vmax - vmin) * (iv as f64) / (nv as f64);
+                        vals[iu][iv] = f.surface.normal(u, v).dot(view.view_dir);
+                    }
+                }
+                for iu in 0..nu {
+                    let u0 = umin + (umax - umin) * (iu as f64) / (nu as f64);
+                    let u1 = umin + (umax - umin) * ((iu + 1) as f64) / (nu as f64);
+                    for iv in 0..nv {
+                        let v0 = vmin + (vmax - vmin) * (iv as f64) / (nv as f64);
+                        let v1 = vmin + (vmax - vmin) * ((iv + 1) as f64) / (nv as f64);
+                        let c = [
+                            (u0, v0, vals[iu][iv]),
+                            (u1, v0, vals[iu + 1][iv]),
+                            (u1, v1, vals[iu + 1][iv + 1]),
+                            (u0, v1, vals[iu][iv + 1]),
+                        ];
+                        let mut hits = Vec::with_capacity(4);
+                        for e_idx in 0..4 {
+                            let (ua, va, fa) = c[e_idx];
+                            let (ub, vb, fb) = c[(e_idx + 1) % 4];
+                            if (fa <= 0.0 && fb > 0.0) || (fa >= 0.0 && fb < 0.0) {
+                                let t = (fa / (fa - fb)).clamp(0.0, 1.0);
+                                hits.push((ua + (ub - ua) * t, va + (vb - va) * t));
+                            }
+                        }
+                        if hits.len() >= 2 {
+                            let (ua, va) = hits[0];
+                            let (ub, vb) = hits[1];
+                            let um = 0.5 * (ua + ub);
+                            let vm = 0.5 * (va + vb);
+                            if brep.uv_in_face(fid, um, vm, 3e-3) >= 0 {
+                                emit_sil_seg(f.surface.point(ua, va), f.surface.point(ub, vb));
                             }
                         }
                     }
@@ -528,7 +648,7 @@ pub fn export_svg_4view(brep: &BRep, solid_id: Option<SolidId>, part_name: &str)
              .hid { fill: none; stroke: #64748b; stroke-width: 0.95; stroke-dasharray: 6,3.5; }\n\
              .cen { fill: none; stroke: #dc2626; stroke-width: 0.8; stroke-dasharray: 12,3,2,3; }\n\
              .dim { fill: none; stroke: #1d4ed8; stroke-width: 0.95; }\n\
-             .dim-txt { font-family: 'Helvetica Neue', Arial, sans-serif; font-size: 12px; fill: #1e3a8a; font-weight: 600; }\n\
+             .dim-txt { font-family: 'Helvetica Neue', Arial, sans-serif; font-size: 11px; fill: #1e3a8a; font-weight: 600; }\n\
              .view-lbl { font-family: 'Helvetica Neue', Arial, sans-serif; font-size: 13px; fill: #0f172a; font-weight: 700; letter-spacing: 0.8px; }\n\
              .tb-hdr { font-family: 'Helvetica Neue', Arial, sans-serif; font-size: 10px; fill: #475569; font-weight: 600; }\n\
              .tb-val { font-family: 'Menlo', 'Consolas', monospace; font-size: 12px; fill: #0f172a; font-weight: 700; }\n\
@@ -546,10 +666,17 @@ pub fn export_svg_4view(brep: &BRep, solid_id: Option<SolidId>, part_name: &str)
     svg.push_str("<line class=\"grid-line\" x1=\"700\" y1=\"30\" x2=\"700\" y2=\"960\"/>\n");
     svg.push_str("<line class=\"grid-line\" x1=\"30\" y1=\"495\" x2=\"1370\" y2=\"495\"/>\n");
 
-    // Helper to render one orthographic view centered at `(cx, cy)`
-    let render_ortho = |svg: &mut String, pv: &ProjectedView, cx: f64, cy: f64, scale: f64| {
+    // Helper to render one orthographic view centered at `(cx, cy)` inside quadrant `[q_ymin, q_ymax]`
+    let render_ortho = |svg: &mut String,
+                        pv: &ProjectedView,
+                        cx: f64,
+                        cy: f64,
+                        scale: f64,
+                        title_pos: (f64, f64),
+                        q_bounds: (f64, f64, f64, f64)| {
         let mid = pv.bbox.center();
         let map = |p: Vec2| -> (f64, f64) { (cx + (p.x - mid.x) * scale, cy - (p.y - mid.y) * scale) };
+        let (qx0, qy0, qx1, qy1) = q_bounds;
 
         // Hidden lines first, then visible lines on top
         svg.push_str("<g>\n");
@@ -568,9 +695,8 @@ pub fn export_svg_4view(brep: &BRep, solid_id: Option<SolidId>, part_name: &str)
             ));
         }
 
-        // Centerlines & circular Ø / R callouts (deduplicated by radius+proximity to stay crisp & legible!)
-        let mut labeled_radii: Vec<(f64, bool)> = Vec::new();
-        for (idx, c) in pv.circles.iter().enumerate() {
+        // Centerlines for all full circular features
+        for c in &pv.circles {
             let (ccx, ccy) = map(c.center);
             let r_px = c.radius * scale;
             if c.is_full && r_px >= 4.0 {
@@ -583,50 +709,125 @@ pub fn export_svg_4view(brep: &BRep, solid_id: Option<SolidId>, part_name: &str)
                     "<line class=\"cen\" x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\"/>\n",
                     ccx, ccy - ext, ccx, ccy + ext
                 ));
-
-                // Count identical-radius holes for clean `4x Ø6.60` style callouts!
-                let already = labeled_radii
-                    .iter()
-                    .any(|&(lr, lh)| (lr - c.radius).abs() < 0.05 && lh == c.is_hole);
-                if c.visible && !already && labeled_radii.len() < 4 {
-                    labeled_radii.push((c.radius, c.is_hole));
-                    let count = pv
-                        .circles
-                        .iter()
-                        .filter(|o| {
-                            o.is_full
-                                && o.is_hole == c.is_hole
-                                && (o.radius - c.radius).abs() < 0.05
-                        })
-                        .count();
-                    let ang = -0.65 - 0.35 * (idx as f64 % 3.0);
-                    let px = ccx + r_px * ang.cos();
-                    let py = ccy + r_px * ang.sin();
-                    let lx = px + 26.0 * ang.cos();
-                    let ly = py + 26.0 * ang.sin();
-                    let hx = if lx >= ccx { lx + 56.0 } else { lx - 56.0 };
-                    svg.push_str(&format!(
-                        "<polyline class=\"dim\" points=\"{px:.1},{py:.1} {lx:.1},{ly:.1} {hx:.1},{ly:.1}\" marker-start=\"url(#arrow)\"/>\n"
-                    ));
-                    let prefix = if count > 1 {
-                        format!("{count}× ")
-                    } else {
-                        String::new()
-                    };
-                    let tol = if c.is_hole { " ±0.05" } else { "" };
-                    let tx = if lx >= ccx { lx + 4.0 } else { hx + 2.0 };
-                    svg.push_str(&format!(
-                        "<text class=\"dim-txt\" x=\"{tx:.1}\" y=\"{:.1}\">{prefix}Ø{:.2}{tol}</text>\n",
-                        ly - 4.0,
-                        c.radius * 2.0
-                    ));
-                }
             }
         }
 
+        // Deduplicated smart non-overlapping Ø callouts!
+        let mut unique_callouts: Vec<(&ProjectedCircle, usize)> = Vec::new();
+        for c in &pv.circles {
+            let r_px = c.radius * scale;
+            if !c.is_full || !c.visible || r_px < 4.0 {
+                continue;
+            }
+            if unique_callouts
+                .iter()
+                .any(|(existing, _)| (existing.radius - c.radius).abs() < 0.05 && existing.is_hole == c.is_hole)
+            {
+                continue;
+            }
+            // Pick the instance of this radius group farthest from `(cx, cy)` (or first if centered)
+            let group: Vec<&ProjectedCircle> = pv
+                .circles
+                .iter()
+                .filter(|o| o.is_full && o.is_hole == c.is_hole && (o.radius - c.radius).abs() < 0.05)
+                .collect();
+            let count = group.len();
+            let rep = group
+                .into_iter()
+                .max_by(|a, b| {
+                    let (ax, ay) = map(a.center);
+                    let (bx, by) = map(b.center);
+                    let da = (ax - cx).hypot(ay - cy);
+                    let db = (bx - cx).hypot(by - cy);
+                    da.total_cmp(&db)
+                })
+                .unwrap_or(c);
+            unique_callouts.push((rep, count));
+        }
+        // Sort holes first (most critical for manufacturing), then outer diameters, capped at 5
+        unique_callouts.sort_by(|a, b| {
+            b.0.is_hole
+                .cmp(&a.0.is_hole)
+                .then_with(|| a.0.radius.total_cmp(&b.0.radius))
+        });
+        unique_callouts.truncate(5);
+
+        let fallback_angles = [-0.52_f64, -2.62, 0.52, 2.62, -1.05];
+        let mut placed_labels: Vec<(f64, f64)> = Vec::new();
+        let (bx0, by_bot) = map(pv.bbox.min);
+        let (bx1, by_top) = map(pv.bbox.max);
+
+        for (ci, (c, count)) in unique_callouts.into_iter().enumerate() {
+            let (ccx, ccy) = map(c.center);
+            let r_px = c.radius * scale;
+            let dx = ccx - cx;
+            let dy = ccy - cy;
+            let ang = if dx.hypot(dy) > 15.0 {
+                dy.atan2(dx)
+            } else {
+                fallback_angles[ci % fallback_angles.len()]
+            };
+            let px = ccx + r_px * ang.cos();
+            let py = ccy + r_px * ang.sin();
+            let go_right = ang.cos() >= 0.0;
+
+            let prefix = if count > 1 {
+                format!("{count}× ")
+            } else {
+                String::new()
+            };
+            let tol = if c.is_hole { " ±0.05" } else { "" };
+            let label = format!("{prefix}Ø{:.2}{tol}", c.radius * 2.0);
+            let shelf = (label.len() as f64 * 6.2 + 8.0).clamp(54.0, 108.0);
+
+            // Push elbow cleanly outside BOTH the part geometry AND the right-side height dimension (`bx1 + 32`)!
+            let target_x = if go_right {
+                (px + 22.0).max(bx1 + 48.0).min(qx1 - shelf - 6.0)
+            } else {
+                (px - 22.0).min(bx0 - 16.0).max(qx0 + shelf + 6.0)
+            };
+            let mut ly = (py + 22.0 * ang.sin()).clamp(qy0 + 40.0, qy1 - 48.0);
+
+            // Vertical collision avoidance against previously placed callouts on the same side
+            for _ in 0..10 {
+                let clash = placed_labels
+                    .iter()
+                    .any(|&(lx_prev, ly_prev)| (lx_prev - target_x).abs() < 150.0 && (ly_prev - ly).abs() < 20.0);
+                if !clash {
+                    break;
+                }
+                if ly + 22.0 <= qy1 - 48.0 {
+                    ly += 22.0;
+                } else {
+                    ly = (ly - 22.0).max(qy0 + 40.0);
+                }
+            }
+            placed_labels.push((target_x, ly));
+
+            let hx = if go_right {
+                (target_x + shelf).min(qx1 - 6.0)
+            } else {
+                (target_x - shelf).max(qx0 + 6.0)
+            };
+            svg.push_str(&format!(
+                "<polyline class=\"dim\" points=\"{px:.1},{py:.1} {target_x:.1},{ly:.1} {hx:.1},{ly:.1}\" marker-start=\"url(#arrow)\"/>\n"
+            ));
+            let (tx, anchor) = if go_right {
+                (target_x + 4.0, "start")
+            } else {
+                (target_x - 4.0, "end")
+            };
+            svg.push_str(&format!(
+                "<text class=\"dim-txt\" x=\"{tx:.1}\" y=\"{:.1}\" text-anchor=\"{anchor}\">{label}</text>\n",
+                ly - 4.0
+            ));
+        }
+
         // Overall width & height dimension lines
-        let (x0, y_bot) = map(pv.bbox.min);
-        let (x1, y_top) = map(pv.bbox.max);
+        let x0 = bx0;
+        let x1 = bx1;
+        let y_bot = by_bot;
+        let y_top = by_top;
         let dim_y = y_bot + 30.0;
         svg.push_str(&format!(
             "<line class=\"dim\" x1=\"{x0:.1}\" y1=\"{:.1}\" x2=\"{x0:.1}\" y2=\"{:.1}\"/>\n\
@@ -659,11 +860,11 @@ pub fn export_svg_4view(brep: &BRep, solid_id: Option<SolidId>, part_name: &str)
             pv.bbox.size().y
         ));
 
-        // View title label
+        // View title label safely anchored inside its quadrant!
         svg.push_str(&format!(
             "<text class=\"view-lbl\" x=\"{:.1}\" y=\"{:.1}\">{}</text>\n</g>\n",
-            cx - 310.0,
-            cy - 200.0,
+            title_pos.0,
+            title_pos.1,
             pv.view.name
         ));
     };
@@ -673,17 +874,17 @@ pub fn export_svg_4view(brep: &BRep, solid_id: Option<SolidId>, part_name: &str)
     // Bottom-Left: FRONT VIEW (-Y)
     // Bottom-Right: RIGHT VIEW (+X) (leaving room at bottom-right for ISO Title Block)
     // Top-Right: SHADED ISOMETRIC VIEW
-    render_ortho(&mut svg, &top, 360.0, 260.0, ortho_scale);
-    render_ortho(&mut svg, &front, 360.0, 725.0, ortho_scale);
-    render_ortho(&mut svg, &right, 1020.0, 675.0, ortho_scale * 0.85);
+    render_ortho(&mut svg, &top, 340.0, 260.0, ortho_scale * 0.78, (48.0, 56.0), (35.0, 40.0, 692.0, 488.0));
+    render_ortho(&mut svg, &front, 340.0, 725.0, ortho_scale * 0.78, (48.0, 522.0), (35.0, 502.0, 692.0, 954.0));
+    render_ortho(&mut svg, &right, 1005.0, 665.0, ortho_scale * 0.72, (722.0, 522.0), (706.0, 502.0, 1365.0, 818.0));
 
-    // Top-Right: Shaded Isometric View using painter-sorted B-Rep mesh + crisp visible edges!
+    // Top-Right: Shaded Isometric View using painter-sorted high-res B-Rep mesh + crisp visible edges!
     {
         let cx = 1035.0;
         let cy = 265.0;
         let mid = iso.bbox.center();
         let map = |p: Vec2| -> (f64, f64) { (cx + (p.x - mid.x) * iso_scale, cy - (p.y - mid.y) * iso_scale) };
-        let mesh = brep.tessellate(solid_id, TessellationConfig::coarse());
+        let mesh = brep.tessellate(solid_id, TessellationConfig::default());
         let light = Vec3::new(0.45, -0.55, 0.70).normalize();
         let mut tris: Vec<(f64, [Vec2; 3], u8)> = Vec::with_capacity(mesh.indices.len());
         for &[i0, i1, i2] in &mesh.indices {
