@@ -1,0 +1,766 @@
+use kyrn_geom::{Curve3D, Surface};
+use kyrn_math::predicates::{point_in_polygon_2d, polygon_area_2d};
+use kyrn_math::{angle_diff, BBox3, Transform, Vec2, Vec3, DIST_TOL};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct VertexId(pub usize);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct EdgeId(pub usize);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct WireId(pub usize);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct LoopId(pub usize);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct FaceId(pub usize);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ShellId(pub usize);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SolidId(pub usize);
+
+/// Persistent semantic feature provenance (eliminates topological naming fragility).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FeatureTag {
+    pub feature: String,
+    pub role: String,
+}
+
+impl FeatureTag {
+    pub fn new(feature: impl Into<String>, role: impl Into<String>) -> Self {
+        Self {
+            feature: feature.into(),
+            role: role.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Vertex {
+    pub point: Vec3,
+    pub tolerance: f64,
+    pub tag: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Edge {
+    pub start: VertexId,
+    pub end: VertexId,
+    pub curve: Curve3D,
+    pub t_start: f64,
+    pub t_end: f64,
+    pub tolerance: f64,
+    pub tag: Option<String>,
+}
+
+impl Edge {
+    pub fn length(&self) -> f64 {
+        self.curve.arc_length(self.t_start, self.t_end)
+    }
+
+    pub fn point_at_frac(&self, f: f64) -> Vec3 {
+        let t = self.t_start + (self.t_end - self.t_start) * f;
+        self.curve.point(t)
+    }
+
+    pub fn midpoint(&self) -> Vec3 {
+        self.point_at_frac(0.5)
+    }
+
+    pub fn start_tangent(&self) -> Vec3 {
+        let sign = if self.t_end >= self.t_start { 1.0 } else { -1.0 };
+        self.curve.tangent(self.t_start) * sign
+    }
+
+    pub fn end_tangent(&self) -> Vec3 {
+        let sign = if self.t_end >= self.t_start { 1.0 } else { -1.0 };
+        self.curve.tangent(self.t_end) * sign
+    }
+
+    pub fn mid_tangent(&self) -> Vec3 {
+        let sign = if self.t_end >= self.t_start { 1.0 } else { -1.0 };
+        self.curve.tangent(0.5 * (self.t_start + self.t_end)) * sign
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct OrientedEdge {
+    pub edge: EdgeId,
+    pub forward: bool,
+}
+
+impl OrientedEdge {
+    #[inline]
+    pub const fn new(edge: EdgeId, forward: bool) -> Self {
+        Self { edge, forward }
+    }
+
+    #[inline]
+    pub const fn reversed(self) -> Self {
+        Self {
+            edge: self.edge,
+            forward: !self.forward,
+        }
+    }
+}
+
+/// Open or closed connected chain of oriented edges.
+#[derive(Debug, Clone)]
+pub struct Wire {
+    pub edges: Vec<OrientedEdge>,
+    pub closed: bool,
+}
+
+/// Closed boundary loop on a face (`is_outer = true` for outer boundary, `false` for hole).
+#[derive(Debug, Clone)]
+pub struct Loop {
+    pub edges: Vec<OrientedEdge>,
+    pub is_outer: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Face {
+    pub surface: Surface,
+    pub outer_loop: LoopId,
+    pub inner_loops: Vec<LoopId>,
+    /// `true` => outward face normal = `+surface.normal(u, v)`, `false` => `-surface.normal(u, v)`.
+    pub same_sense: bool,
+    pub tag: Option<String>,
+    pub feature: FeatureTag,
+}
+
+#[derive(Debug, Clone)]
+pub struct Shell {
+    pub faces: Vec<FaceId>,
+    pub closed: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Solid {
+    pub outer_shell: ShellId,
+    pub inner_shells: Vec<ShellId>,
+    pub name: String,
+}
+
+/// Arena-backed canonical B-Rep model containing exact analytic & NURBS geometry + topology.
+#[derive(Debug, Clone, Default)]
+pub struct BRep {
+    pub vertices: Vec<Vertex>,
+    pub edges: Vec<Edge>,
+    pub wires: Vec<Wire>,
+    pub loops: Vec<Loop>,
+    pub faces: Vec<Face>,
+    pub shells: Vec<Shell>,
+    pub solids: Vec<Solid>,
+}
+
+impl BRep {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add_vertex(&mut self, point: Vec3) -> VertexId {
+        let id = VertexId(self.vertices.len());
+        self.vertices.push(Vertex {
+            point,
+            tolerance: DIST_TOL,
+            tag: None,
+        });
+        id
+    }
+
+    /// Add or reuse an existing vertex within `tol`.
+    pub fn add_vertex_dedup(&mut self, point: Vec3, tol: f64) -> VertexId {
+        for (i, v) in self.vertices.iter().enumerate() {
+            if v.point.distance(point) <= tol {
+                return VertexId(i);
+            }
+        }
+        self.add_vertex(point)
+    }
+
+    pub fn add_edge(
+        &mut self,
+        start: VertexId,
+        end: VertexId,
+        curve: Curve3D,
+        t_start: f64,
+        t_end: f64,
+    ) -> EdgeId {
+        let id = EdgeId(self.edges.len());
+        self.edges.push(Edge {
+            start,
+            end,
+            curve,
+            t_start,
+            t_end,
+            tolerance: DIST_TOL,
+            tag: None,
+        });
+        id
+    }
+
+    /// Add an edge, or reuse an existing geometrically matching edge (returning the appropriate `OrientedEdge`).
+    pub fn add_oriented_edge_dedup(
+        &mut self,
+        start: VertexId,
+        end: VertexId,
+        curve: Curve3D,
+        t_start: f64,
+        t_end: f64,
+        tol: f64,
+    ) -> OrientedEdge {
+        let mid = curve.point(0.5 * (t_start + t_end));
+        let q1 = curve.point(t_start + 0.25 * (t_end - t_start));
+        let q3 = curve.point(t_start + 0.75 * (t_end - t_start));
+        for (i, e) in self.edges.iter().enumerate() {
+            let emid = e.midpoint();
+            if e.start == start && e.end == end && emid.distance(mid) <= tol * 5.0 {
+                let eq1 = e.point_at_frac(0.25);
+                let eq3 = e.point_at_frac(0.75);
+                if eq1.distance(q1) <= tol * 5.0 && eq3.distance(q3) <= tol * 5.0 {
+                    return OrientedEdge::new(EdgeId(i), true);
+                }
+            }
+            if e.start == end && e.end == start && emid.distance(mid) <= tol * 5.0 {
+                let eq1 = e.point_at_frac(0.75);
+                let eq3 = e.point_at_frac(0.25);
+                if eq1.distance(q1) <= tol * 5.0 && eq3.distance(q3) <= tol * 5.0 {
+                    return OrientedEdge::new(EdgeId(i), false);
+                }
+            }
+        }
+        let id = self.add_edge(start, end, curve, t_start, t_end);
+        OrientedEdge::new(id, true)
+    }
+
+    /// Helper: add a line edge between two vertices (deduplicated).
+    pub fn add_line_edge(&mut self, start: VertexId, end: VertexId, tol: f64) -> OrientedEdge {
+        let p0 = self.vertices[start.0].point;
+        let p1 = self.vertices[end.0].point;
+        let (curve, t0, t1) = Curve3D::line_through(p0, p1);
+        self.add_oriented_edge_dedup(start, end, curve, t0, t1, tol)
+    }
+
+    pub fn add_wire(&mut self, edges: Vec<OrientedEdge>, closed: bool) -> WireId {
+        let id = WireId(self.wires.len());
+        self.wires.push(Wire { edges, closed });
+        id
+    }
+
+    pub fn add_loop(&mut self, edges: Vec<OrientedEdge>, is_outer: bool) -> LoopId {
+        let id = LoopId(self.loops.len());
+        self.loops.push(Loop { edges, is_outer });
+        id
+    }
+
+    pub fn add_face(
+        &mut self,
+        surface: Surface,
+        outer_loop: LoopId,
+        inner_loops: Vec<LoopId>,
+        same_sense: bool,
+        feature: FeatureTag,
+    ) -> FaceId {
+        let id = FaceId(self.faces.len());
+        self.faces.push(Face {
+            surface,
+            outer_loop,
+            inner_loops,
+            same_sense,
+            tag: None,
+            feature,
+        });
+        id
+    }
+
+    pub fn add_shell(&mut self, faces: Vec<FaceId>, closed: bool) -> ShellId {
+        let id = ShellId(self.shells.len());
+        self.shells.push(Shell { faces, closed });
+        id
+    }
+
+    pub fn add_solid(&mut self, outer_shell: ShellId, name: impl Into<String>) -> SolidId {
+        let id = SolidId(self.solids.len());
+        self.solids.push(Solid {
+            outer_shell,
+            inner_shells: Vec::new(),
+            name: name.into(),
+        });
+        id
+    }
+
+    #[inline]
+    pub fn oriented_edge_start(&self, oe: OrientedEdge) -> VertexId {
+        let e = &self.edges[oe.edge.0];
+        if oe.forward { e.start } else { e.end }
+    }
+
+    #[inline]
+    pub fn oriented_edge_end(&self, oe: OrientedEdge) -> VertexId {
+        let e = &self.edges[oe.edge.0];
+        if oe.forward { e.end } else { e.start }
+    }
+
+    /// Sample an oriented edge in traversal order (`start -> end`).
+    pub fn sample_oriented_edge(
+        &self,
+        oe: OrientedEdge,
+        chord_tol: f64,
+        max_angle: f64,
+    ) -> Vec<Vec3> {
+        let e = &self.edges[oe.edge.0];
+        let mut pts: Vec<Vec3> = e
+            .curve
+            .sample_adaptive(e.t_start, e.t_end, chord_tol, max_angle)
+            .into_iter()
+            .map(|(_, p)| p)
+            .collect();
+        // Snap endpoints strictly to canonical vertex positions for watertightness
+        if let Some(first) = pts.first_mut() {
+            *first = self.vertices[e.start.0].point;
+        }
+        if let Some(last) = pts.last_mut() {
+            *last = self.vertices[e.end.0].point;
+        }
+        if !oe.forward {
+            pts.reverse();
+        }
+        pts
+    }
+
+    /// Outward normal of `face_id` at `(u, v)`.
+    pub fn face_normal(&self, face_id: FaceId, u: f64, v: f64) -> Vec3 {
+        let f = &self.faces[face_id.0];
+        let n = f.surface.normal(u, v);
+        if f.same_sense { n } else { -n }
+    }
+
+    /// Return all face IDs belonging to the first (or specified) solid.
+    pub fn solid_faces(&self, solid_id: SolidId) -> Vec<FaceId> {
+        let s = &self.solids[solid_id.0];
+        let mut out = self.shells[s.outer_shell.0].faces.clone();
+        for &ish in &s.inner_shells {
+            out.extend_from_slice(&self.shells[ish.0].faces);
+        }
+        out
+    }
+
+    /// Return all edges incident to a face (outer + inner loops).
+    pub fn face_oriented_edges(&self, face_id: FaceId) -> Vec<OrientedEdge> {
+        let f = &self.faces[face_id.0];
+        let mut out = self.loops[f.outer_loop.0].edges.clone();
+        for &il in &f.inner_loops {
+            out.extend_from_slice(&self.loops[il.0].edges);
+        }
+        out
+    }
+
+    /// Find all faces adjacent to `edge_id` along with their orientation (`forward`).
+    pub fn edge_incident_faces(&self, edge_id: EdgeId) -> Vec<(FaceId, bool)> {
+        let mut out = Vec::new();
+        for (fi, f) in self.faces.iter().enumerate() {
+            let mut check_loop = |lid: LoopId| {
+                for &oe in &self.loops[lid.0].edges {
+                    if oe.edge == edge_id {
+                        out.push((FaceId(fi), oe.forward));
+                    }
+                }
+            };
+            check_loop(f.outer_loop);
+            for &il in &f.inner_loops {
+                check_loop(il);
+            }
+        }
+        out
+    }
+
+    /// Sample a loop into a continuous 3D closed polyline (without duplicating the closing point).
+    pub fn sample_loop_3d(&self, loop_id: LoopId, chord_tol: f64, max_angle: f64) -> Vec<Vec3> {
+        let lp = &self.loops[loop_id.0];
+        let mut pts = Vec::new();
+        for &oe in &lp.edges {
+            let seg = self.sample_oriented_edge(oe, chord_tol, max_angle);
+            if seg.len() >= 2 {
+                pts.extend_from_slice(&seg[..seg.len() - 1]);
+            }
+        }
+        pts
+    }
+
+    /// Project a 3D closed loop polyline onto `face`'s `(u, v)` parameter space with
+    /// continuous unwrapping across periodic seams (`2*PI`).
+    pub fn unwrap_loop_uv(&self, face_id: FaceId, pts_3d: &[Vec3]) -> Vec<Vec2> {
+        if pts_3d.is_empty() {
+            return Vec::new();
+        }
+        let surf = &self.faces[face_id.0].surface;
+        let u_per = surf.is_u_periodic();
+        let v_per = surf.is_v_periodic();
+
+        let mut uvs = Vec::with_capacity(pts_3d.len());
+        let (u0, v0, _) = surf.project(pts_3d[0]);
+        let mut prev_u = u0;
+        let mut prev_v = v0;
+        uvs.push(Vec2::new(prev_u, prev_v));
+
+        for &p in &pts_3d[1..] {
+            let (mut u, mut v, _) = surf.project(p);
+            if u_per.is_some() {
+                u = prev_u + angle_diff(prev_u, u);
+            }
+            if v_per.is_some() {
+                v = prev_v + angle_diff(prev_v, v);
+            }
+            uvs.push(Vec2::new(u, v));
+            prev_u = u;
+            prev_v = v;
+        }
+
+        // Shift periodic average into [0, TAU) for canonical consistency
+        if let Some(period) = u_per {
+            let mean_u = uvs.iter().map(|p| p.x).sum::<f64>() / (uvs.len() as f64);
+            let shift = (mean_u / period).floor() * period;
+            if shift.abs() > 1e-12 {
+                for uv in &mut uvs {
+                    uv.x -= shift;
+                }
+            }
+        }
+        if let Some(period) = v_per {
+            let mean_v = uvs.iter().map(|p| p.y).sum::<f64>() / (uvs.len() as f64);
+            let shift = (mean_v / period).floor() * period;
+            if shift.abs() > 1e-12 {
+                for uv in &mut uvs {
+                    uv.y -= shift;
+                }
+            }
+        }
+        uvs
+    }
+
+    /// Compute unwrapped `(outer_uv, inner_uvs)` polygons for `face_id`.
+    /// Inner loops are unwrapped into the same periodic sheet as `outer_uv`.
+    pub fn face_uv_polygons(
+        &self,
+        face_id: FaceId,
+        chord_tol: f64,
+        max_angle: f64,
+    ) -> (Vec<Vec2>, Vec<Vec<Vec2>>) {
+        let f = &self.faces[face_id.0];
+        let outer_3d = self.sample_loop_3d(f.outer_loop, chord_tol, max_angle);
+        let outer_uv = self.unwrap_loop_uv(face_id, &outer_3d);
+
+        let outer_center = if outer_uv.is_empty() {
+            Vec2::ZERO
+        } else {
+            outer_uv.iter().copied().fold(Vec2::ZERO, |a, b| a + b) / (outer_uv.len() as f64)
+        };
+        let u_per = f.surface.is_u_periodic();
+        let v_per = f.surface.is_v_periodic();
+
+        let mut inners = Vec::with_capacity(f.inner_loops.len());
+        for &il in &f.inner_loops {
+            let pts = self.sample_loop_3d(il, chord_tol, max_angle);
+            let mut uv = self.unwrap_loop_uv(face_id, &pts);
+            if !uv.is_empty() {
+                let c = uv.iter().copied().fold(Vec2::ZERO, |a, b| a + b) / (uv.len() as f64);
+                if let Some(per) = u_per {
+                    let k = ((outer_center.x - c.x) / per).round();
+                    for p in &mut uv {
+                        p.x += k * per;
+                    }
+                }
+                if let Some(per) = v_per {
+                    let k = ((outer_center.y - c.y) / per).round();
+                    for p in &mut uv {
+                        p.y += k * per;
+                    }
+                }
+            }
+            inners.push(uv);
+        }
+        (outer_uv, inners)
+    }
+
+    /// Test whether `(u, v)` lies inside `face_id`'s trimmed domain (`1` = strictly inside,
+    /// `0` = on boundary, `-1` = outside). Handles periodic UV sheets automatically.
+    pub fn uv_in_face(&self, face_id: FaceId, u: f64, v: f64, tol: f64) -> i8 {
+        let f = &self.faces[face_id.0];
+        let (outer, inners) = self.face_uv_polygons(face_id, 0.05, 0.15);
+        if outer.len() < 3 {
+            return -1;
+        }
+        let u_shifts: &[f64] = if let Some(per) = f.surface.is_u_periodic() {
+            &[-per, 0.0, per]
+        } else {
+            &[0.0]
+        };
+        let v_shifts: &[f64] = if let Some(per) = f.surface.is_v_periodic() {
+            &[-per, 0.0, per]
+        } else {
+            &[0.0]
+        };
+
+        let mut best: i8 = -1;
+        for &du in u_shifts {
+            for &dv in v_shifts {
+                let q = Vec2::new(u + du, v + dv);
+                let out_res = point_in_polygon_2d(q, &outer, tol);
+                if out_res < 0 {
+                    continue;
+                }
+                let mut inside_hole = false;
+                let mut on_hole_boundary = false;
+                for hole in &inners {
+                    let hres = point_in_polygon_2d(q, hole, tol);
+                    if hres > 0 {
+                        inside_hole = true;
+                        break;
+                    } else if hres == 0 {
+                        on_hole_boundary = true;
+                    }
+                }
+                if inside_hole {
+                    continue;
+                }
+                let cur = if out_res == 0 || on_hole_boundary {
+                    0
+                } else {
+                    1
+                };
+                if cur > best {
+                    best = cur;
+                }
+            }
+        }
+        best
+    }
+
+    /// Find a guaranteed strictly-interior `(u, v, point_3d)` sample on `face_id`.
+    pub fn face_interior_sample(&self, face_id: FaceId) -> (f64, f64, Vec3) {
+        let f = &self.faces[face_id.0];
+        let (outer, inners) = self.face_uv_polygons(face_id, 0.05, 0.2);
+        if outer.is_empty() {
+            return (0.0, 0.0, f.surface.point(0.0, 0.0));
+        }
+        let mut min_u = f64::INFINITY;
+        let mut max_u = f64::NEG_INFINITY;
+        let mut min_v = f64::INFINITY;
+        let mut max_v = f64::NEG_INFINITY;
+        for &p in &outer {
+            min_u = min_u.min(p.x);
+            max_u = max_u.max(p.x);
+            min_v = min_v.min(p.y);
+            max_v = max_v.max(p.y);
+        }
+
+        // First try centroid
+        let c = outer.iter().copied().fold(Vec2::ZERO, |a, b| a + b) / (outer.len() as f64);
+        let is_inside = |q: Vec2| -> bool {
+            if point_in_polygon_2d(q, &outer, 1e-6) <= 0 {
+                return false;
+            }
+            for hole in &inners {
+                if point_in_polygon_2d(q, hole, 1e-6) >= 0 {
+                    return false;
+                }
+            }
+            true
+        };
+        if is_inside(c) {
+            return (c.x, c.y, f.surface.point(c.x, c.y));
+        }
+
+        // Grid search inside UV bbox for point farthest from boundaries
+        let mut best_q = c;
+        let mut best_margin = -1.0;
+        let n = 15;
+        for i in 1..n {
+            let u = min_u + (max_u - min_u) * (i as f64) / (n as f64);
+            for j in 1..n {
+                let v = min_v + (max_v - min_v) * (j as f64) / (n as f64);
+                let q = Vec2::new(u, v);
+                if is_inside(q) {
+                    let mut min_d = f64::INFINITY;
+                    for k in 0..outer.len() {
+                        let d = kyrn_math::predicates::point_segment_distance_2d(
+                            q,
+                            outer[k],
+                            outer[(k + 1) % outer.len()],
+                        );
+                        min_d = min_d.min(d);
+                    }
+                    for hole in &inners {
+                        for k in 0..hole.len() {
+                            let d = kyrn_math::predicates::point_segment_distance_2d(
+                                q,
+                                hole[k],
+                                hole[(k + 1) % hole.len()],
+                            );
+                            min_d = min_d.min(d);
+                        }
+                    }
+                    if min_d > best_margin {
+                        best_margin = min_d;
+                        best_q = q;
+                    }
+                }
+            }
+        }
+        (best_q.x, best_q.y, f.surface.point(best_q.x, best_q.y))
+    }
+
+    pub fn edge_bbox(&self, edge_id: EdgeId) -> BBox3 {
+        let e = &self.edges[edge_id.0];
+        let mut bb = BBox3::EMPTY;
+        for (_, p) in e.curve.sample_adaptive(e.t_start, e.t_end, 0.05, 0.25) {
+            bb.expand_point(p);
+        }
+        bb.expand_point(self.vertices[e.start.0].point);
+        bb.expand_point(self.vertices[e.end.0].point);
+        bb
+    }
+
+    pub fn face_bbox(&self, face_id: FaceId) -> BBox3 {
+        let f = &self.faces[face_id.0];
+        let (outer_uv, _) = self.face_uv_polygons(face_id, 0.05, 0.25);
+        let mut bb = BBox3::EMPTY;
+        for oe in self.face_oriented_edges(face_id) {
+            bb.expand_bbox(&self.edge_bbox(oe.edge));
+        }
+        // Sample interior UV grid to capture spherical/cylindrical/toroidal bulges
+        if !outer_uv.is_empty() && !matches!(f.surface, Surface::Plane { .. }) {
+            let mut min_u = f64::INFINITY;
+            let mut max_u = f64::NEG_INFINITY;
+            let mut min_v = f64::INFINITY;
+            let mut max_v = f64::NEG_INFINITY;
+            for &p in &outer_uv {
+                min_u = min_u.min(p.x);
+                max_u = max_u.max(p.x);
+                min_v = min_v.min(p.y);
+                max_v = max_v.max(p.y);
+            }
+            for i in 1..4 {
+                let u = min_u + (max_u - min_u) * (i as f64) / 4.0;
+                for j in 1..4 {
+                    let v = min_v + (max_v - min_v) * (j as f64) / 4.0;
+                    if point_in_polygon_2d(Vec2::new(u, v), &outer_uv, 1e-6) >= 0 {
+                        bb.expand_point(f.surface.point(u, v));
+                    }
+                }
+            }
+        }
+        bb
+    }
+
+    pub fn bbox(&self) -> BBox3 {
+        let mut bb = BBox3::EMPTY;
+        for fi in 0..self.faces.len() {
+            bb.expand_bbox(&self.face_bbox(FaceId(fi)));
+        }
+        bb
+    }
+
+    /// Return a new transformed copy of this B-Rep (preserving topology and reversing
+    /// face/loop orientation if the transform has negative determinant, e.g. mirror).
+    pub fn transformed(&self, t: &Transform) -> Self {
+        let mut out = self.clone();
+        let rev = t.reverses_orientation();
+        for v in &mut out.vertices {
+            v.point = t.apply_point(v.point);
+        }
+        for e in &mut out.edges {
+            let p_start = t.apply_point(e.curve.point(e.t_start));
+            let p_end = t.apply_point(e.curve.point(e.t_end));
+            e.curve = e.curve.transformed(t);
+            match &e.curve {
+                Curve3D::Line { origin, dir } => {
+                    e.t_start = (p_start - *origin).dot(*dir);
+                    e.t_end = (p_end - *origin).dot(*dir);
+                }
+                Curve3D::Circle { .. } | Curve3D::Ellipse { .. } => {
+                    // Preserve angular sweep magnitude & direction
+                    let sweep = e.t_end - e.t_start;
+                    let (ts, _, _) = e.curve.project_in_range(p_start, 0.0, std::f64::consts::TAU);
+                    // Check midpoint to determine sign of sweep after transform
+                    let p_mid_expected = t.apply_point(
+                        self.edges[0].curve.point(0.0), // placeholder overwritten below
+                    );
+                    let _ = p_mid_expected;
+                    e.t_start = ts;
+                    e.t_end = ts + sweep;
+                }
+                Curve3D::Nurbs(_) => {}
+            }
+        }
+        // Correct circular/elliptical sweep direction if mirror reversed local circle normal
+        for (i, e) in out.edges.iter_mut().enumerate() {
+            if matches!(e.curve, Curve3D::Circle { .. } | Curve3D::Ellipse { .. }) {
+                let orig = &self.edges[i];
+                let p_mid = t.apply_point(orig.midpoint());
+                let mid_fwd = e.curve.point(0.5 * (e.t_start + e.t_end));
+                let sweep = orig.t_end - orig.t_start;
+                let mid_rev = e.curve.point(e.t_start - 0.5 * sweep);
+                if mid_rev.distance(p_mid) < mid_fwd.distance(p_mid) {
+                    e.t_end = e.t_start - sweep;
+                }
+            }
+        }
+        for f in &mut out.faces {
+            f.surface = f.surface.transformed(t);
+            if rev {
+                f.same_sense = !f.same_sense;
+            }
+        }
+        if rev {
+            for lp in &mut out.loops {
+                lp.edges.reverse();
+                for oe in &mut lp.edges {
+                    oe.forward = !oe.forward;
+                }
+            }
+        }
+        out
+    }
+
+    /// Ensure face's `outer_loop` winds CCW and `inner_loops` wind CW with respect to the
+    /// face's outward normal (useful after constructing faces).
+    pub fn normalize_face_loop_windings(&mut self, face_id: FaceId) {
+        let same_sense = self.faces[face_id.0].same_sense;
+        let outer_id = self.faces[face_id.0].outer_loop;
+        let inner_ids = self.faces[face_id.0].inner_loops.clone();
+
+        // In (u, v) space, `du x dv` points along `surface.normal`.
+        // If `same_sense` is true, outward normal = `du x dv`, so outer loop should have area > 0.
+        // If `same_sense` is false, outward normal = `-du x dv`, so outer loop should have area < 0.
+        let want_outer_pos = same_sense;
+        let outer_pts = self.sample_loop_3d(outer_id, 0.05, 0.2);
+        let outer_uv = self.unwrap_loop_uv(face_id, &outer_pts);
+        let outer_area = polygon_area_2d(&outer_uv);
+        if (want_outer_pos && outer_area < 0.0) || (!want_outer_pos && outer_area > 0.0) {
+            let lp = &mut self.loops[outer_id.0];
+            lp.edges.reverse();
+            for oe in &mut lp.edges {
+                oe.forward = !oe.forward;
+            }
+        }
+        for il in inner_ids {
+            let pts = self.sample_loop_3d(il, 0.05, 0.2);
+            let uv = self.unwrap_loop_uv(face_id, &pts);
+            let area = polygon_area_2d(&uv);
+            let want_inner_pos = !same_sense;
+            if (want_inner_pos && area < 0.0) || (!want_inner_pos && area > 0.0) {
+                let lp = &mut self.loops[il.0];
+                lp.edges.reverse();
+                for oe in &mut lp.edges {
+                    oe.forward = !oe.forward;
+                }
+            }
+        }
+    }
+}

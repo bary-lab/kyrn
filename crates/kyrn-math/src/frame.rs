@@ -41,11 +41,11 @@ impl Frame3 {
     };
 
     /// Construct a right-handed orthonormal frame from origin and Z normal.
+    /// Aligns X with world +X whenever `normal` is not nearly parallel to X (so normal=+Z yields standard XY).
     pub fn from_origin_normal(origin: Vec3, normal: Vec3) -> Self {
         let z = normal.normalize();
-        let x = z.any_orthogonal();
-        let y = z.cross(x).normalize();
-        Self { origin, x, y, z }
+        let x_hint = if z.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+        Self::from_origin_z_x(origin, z, x_hint)
     }
 
     /// Construct a right-handed orthonormal frame from origin, Z axis, and preferred X hint.
