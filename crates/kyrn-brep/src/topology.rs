@@ -432,7 +432,18 @@ impl BRep {
         for step in 0..n {
             let idx = (first_non_pole + step) % n;
             let p = pts_3d[idx];
-            let (mut u, mut v, _) = surf.project(p);
+            let (mut u, mut v, _) = if step == 0 {
+                (u_anchor, v_anchor, 0.0)
+            } else if let Surface::Nurbs(ref ns) = surf {
+                let (un, vn, dn) = ns.project_near(p, cur_u, cur_v);
+                if dn < 1e-2 {
+                    (un, vn, dn)
+                } else {
+                    ns.project(p)
+                }
+            } else {
+                surf.project(p)
+            };
             if is_pole(p) {
                 pole_flags[idx] = true;
                 raw_u[idx] = cur_u;

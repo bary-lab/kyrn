@@ -2,7 +2,7 @@
 //! - True AutoCAD DXF (`LINE`, `CIRCLE`, `ARC`, centerlines, real Ø/R/tolerance callouts)
 //! - 4-View ISO Engineering Drawing SVG (Top, Front, Right, Isometric + Title Block + Dimensions)
 
-use kyrn_brep::{BRep, EdgeId, FaceId, SolidId, TessellationConfig};
+use kyrn_brep::{BRep, EdgeId, FaceId, RayIndex, SolidId, TessellationConfig};
 use kyrn_geom::{Curve3D, Surface};
 use kyrn_math::{BBox2, Vec2, Vec3};
 use std::collections::HashSet;
@@ -88,20 +88,29 @@ pub struct ProjectedView {
 /// Project a B-Rep solid onto `view` using exact analytic B-Rep edges, analytic cylinder/cone/sphere
 /// silhouettes, and exact analytic B-Rep visibility ray-casting!
 pub fn project_brep_hlr(brep: &BRep, solid_id: Option<SolidId>, view: OrthoView) -> ProjectedView {
+    let idx = brep.build_ray_index(solid_id);
+    project_brep_hlr_indexed(brep, solid_id, &idx, view)
+}
+
+pub fn project_brep_hlr_indexed(
+    brep: &BRep,
+    solid_id: Option<SolidId>,
+    ray_idx: &RayIndex,
+    view: OrthoView,
+) -> ProjectedView {
     let face_ids = match solid_id {
         Some(sid) if sid.0 < brep.solids.len() => brep.solid_faces(sid),
         _ => (0..brep.faces.len()).map(FaceId).collect(),
     };
-    let solid_bb = brep.bbox();
+    let solid_bb = ray_idx.solid_bbox;
     let ray_back = solid_bb.diagonal() * 2.0 + 50.0;
 
     let is_point_visible = |p: Vec3, owner_faces: &[FaceId]| -> bool {
         let origin = p + view.view_dir * ray_back;
         let dir = -view.view_dir;
         let target_t = ray_back;
-        for hit in brep.raycast(solid_id, origin, dir) {
+        for hit in brep.raycast_indexed(ray_idx, origin, dir) {
             if hit.t < target_t - 0.15 {
-                // Ignore grazing hits on the faces directly adjacent to the edge itself
                 if owner_faces.contains(&hit.face) && (target_t - hit.t) < 0.8 {
                     continue;
                 }
@@ -346,9 +355,10 @@ fn merge_projected_circles(raw: Vec<ProjectedCircle>) -> Vec<ProjectedCircle> {
 /// Export a true 2D AutoCAD DXF (Top + Front + Right views side-by-side) with genuine
 /// `LINE`, `CIRCLE`, `ARC`, `CENTER` crosshairs, and real `Ø` / `R` + tolerance `TEXT` dimensions!
 pub fn export_dxf(brep: &BRep, solid_id: Option<SolidId>, part_name: &str) -> String {
-    let top = project_brep_hlr(brep, solid_id, OrthoView::TOP);
-    let front = project_brep_hlr(brep, solid_id, OrthoView::FRONT);
-    let right = project_brep_hlr(brep, solid_id, OrthoView::RIGHT);
+    let idx = brep.build_ray_index(solid_id);
+    let top = project_brep_hlr_indexed(brep, solid_id, &idx, OrthoView::TOP);
+    let front = project_brep_hlr_indexed(brep, solid_id, &idx, OrthoView::FRONT);
+    let right = project_brep_hlr_indexed(brep, solid_id, &idx, OrthoView::RIGHT);
 
     let gap = top.bbox.size().x.max(top.bbox.size().y).max(20.0) * 0.45;
     let front_off = Vec2::new(0.0, -(top.bbox.size().y + gap));
@@ -487,10 +497,11 @@ pub fn export_dxf(brep: &BRep, solid_id: Option<SolidId>, part_name: &str) -> St
 /// with Top, Front, Right, and Shaded Isometric views, hidden dashed lines, centerlines,
 /// automatic overall & circular Ø/R/tolerance dimensions, and full ISO engineering title block!
 pub fn export_svg_4view(brep: &BRep, solid_id: Option<SolidId>, part_name: &str) -> String {
-    let top = project_brep_hlr(brep, solid_id, OrthoView::TOP);
-    let front = project_brep_hlr(brep, solid_id, OrthoView::FRONT);
-    let right = project_brep_hlr(brep, solid_id, OrthoView::RIGHT);
-    let iso = project_brep_hlr(brep, solid_id, OrthoView::isometric());
+    let idx = brep.build_ray_index(solid_id);
+    let top = project_brep_hlr_indexed(brep, solid_id, &idx, OrthoView::TOP);
+    let front = project_brep_hlr_indexed(brep, solid_id, &idx, OrthoView::FRONT);
+    let right = project_brep_hlr_indexed(brep, solid_id, &idx, OrthoView::RIGHT);
+    let iso = project_brep_hlr_indexed(brep, solid_id, &idx, OrthoView::isometric());
     let mp = brep.mass_properties(solid_id);
     let topo = brep.validate(solid_id);
     let bb = brep.bbox();

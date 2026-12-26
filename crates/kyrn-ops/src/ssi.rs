@@ -117,6 +117,41 @@ pub fn intersect_surfaces(s1: &Surface, s2: &Surface, overlap_bb: &BBox3) -> Ssi
         ) => intersect_cylinder_cylinder(*f1, *r1, *f2, *r2, &pad_bb),
 
         _ => {
+            // Fast convex-hull Plane-vs-NURBS separation test: if all NURBS control points lie
+            // strictly on one side (or only touch the plane at boundary z), no interior transverse SSI!
+            if let (Surface::Plane { frame: pf }, Surface::Nurbs(ns))
+            | (Surface::Nurbs(ns), Surface::Plane { frame: pf }) = (s1, s2)
+            {
+                let mut dmin = f64::INFINITY;
+                let mut dmax = f64::NEG_INFINITY;
+                for row in &ns.ctrl_pts {
+                    for &cp in row {
+                        let d = pf.signed_distance(cp);
+                        dmin = dmin.min(d);
+                        dmax = dmax.max(d);
+                    }
+                }
+                if dmin >= -COPLANAR_TOL || dmax <= COPLANAR_TOL {
+                    return SsiResult::Disjoint;
+                }
+            }
+            // Fast convex-hull Cylinder-vs-NURBS separation test: if all NURBS control points lie
+            // strictly outside the cylinder radius, no intersection!
+            if let (Surface::Cylinder { frame: cf, radius }, Surface::Nurbs(ns))
+            | (Surface::Nurbs(ns), Surface::Cylinder { frame: cf, radius }) = (s1, s2)
+            {
+                let mut min_r = f64::INFINITY;
+                for row in &ns.ctrl_pts {
+                    for &cp in row {
+                        let l = cf.world_to_local(cp);
+                        let r = (l.x * l.x + l.y * l.y).sqrt();
+                        min_r = min_r.min(r);
+                    }
+                }
+                if min_r > *radius + 0.5 {
+                    return SsiResult::Disjoint;
+                }
+            }
             // General analytic/NURBS marching intersection
             let curves = march_general_ssi(s1, s2, &pad_bb);
             if curves.is_empty() {
@@ -482,14 +517,93 @@ fn intersect_cylinder_cylinder(
         }
     }
 
+    let snap_to_fb_seam = |guess: Vec3| -> Vec3 {
+        let gl = fb.world_to_local(guess);
+        let x_sign = if gl.x >= 0.0 { 1.0 } else { -1.0 };
+        let line_orig = fb.origin + fb.x * (rb * x_sign);
+        let line_dir = fb.z;
+        // Exact line-cylinder intersection of `fb`'s seam generator line with cylinder `fa`!
+        let oa = fa.world_to_local(line_orig);
+        let da = fa.vector_to_local(line_dir);
+        let aa = da.x * da.x + da.y * da.y;
+        if aa > 1e-12 {
+            let bb_c = 2.0 * (oa.x * da.x + oa.y * da.y);
+            let cc_c = oa.x * oa.x + oa.y * oa.y - ra * ra;
+            let disc = bb_c * bb_c - 4.0 * aa * cc_c;
+            if disc >= -1e-9 * ra * ra {
+                let sd = disc.max(0.0).sqrt();
+                let t1 = (-bb_c - sd) / (2.0 * aa);
+                let t2 = (-bb_c + sd) / (2.0 * aa);
+                let p1 = line_orig + line_dir * t1;
+                let p2 = line_orig + line_dir * t2;
+                let best = if p1.distance(guess) <= p2.distance(guess) {
+                    p1
+                } else {
+                    p2
+                };
+                if best.distance(guess) < 0.5 * ra.max(1.0) {
+                    return best;
+                }
+            }
+        }
+        let s1_tmp = Surface::Cylinder { frame: fa, radius: ra };
+        let s2_tmp = Surface::Cylinder { frame: fb, radius: rb };
+        relax_onto_both(&s1_tmp, &s2_tmp, guess).unwrap_or(guess)
+    };
+
     let mut curves = Vec::new();
     for pts in branch_neg.into_iter().chain(branch_pos.into_iter()) {
-        // Subsample cleanly to <= 25 interpolation points for smooth cubic NURBS
-        let thinned = thin_polyline(&pts, 25);
-        if thinned.len() >= 2 {
-            let nc = NurbsCurve::interpolate(&thinned, 3);
-            let (u0, u1) = nc.domain();
-            curves.push(SsiCurve::new(Curve3D::Nurbs(Box::new(nc)), u0, u1));
+        // Also split any branch cleanly whenever it crosses OR touches the larger cylinder `fb`'s
+        // seam plane (`y_local == 0`), inserting the exact analytic seam-generator intersection
+        // so both half-cylinders share bit-identical seam vertices!
+        let mut sub_branches: Vec<Vec<Vec3>> = Vec::new();
+        let mut cur_sub: Vec<Vec3> = Vec::new();
+        for i in 0..pts.len() {
+            let p = pts[i];
+            let y_cur = fb.world_to_local(p).y;
+            if let Some(&prev) = cur_sub.last() {
+                let y_prev = fb.world_to_local(prev).y;
+                if y_cur.abs() <= 1e-6 {
+                    // Exact hit on the seam plane `y_local == 0`!
+                    let p_seam = snap_to_fb_seam(p);
+                    cur_sub.push(p_seam);
+                    if i + 1 < pts.len() && fb.world_to_local(pts[i + 1]).y.abs() > 1e-6 {
+                        if cur_sub.len() >= 2 {
+                            sub_branches.push(cur_sub);
+                        }
+                        cur_sub = vec![p_seam];
+                    }
+                    continue;
+                }
+                if (y_prev > 1e-6 && y_cur < -1e-6) || (y_prev < -1e-6 && y_cur > 1e-6) {
+                    let frac = y_prev.abs() / (y_prev.abs() + y_cur.abs());
+                    let p_seam_guess = prev.lerp(p, frac);
+                    let p_seam = snap_to_fb_seam(p_seam_guess);
+                    cur_sub.push(p_seam);
+                    if cur_sub.len() >= 2 {
+                        sub_branches.push(cur_sub);
+                    }
+                    cur_sub = vec![p_seam, p];
+                    continue;
+                }
+            }
+            cur_sub.push(if y_cur.abs() <= 1e-6 {
+                snap_to_fb_seam(p)
+            } else {
+                p
+            });
+        }
+        if cur_sub.len() >= 2 {
+            sub_branches.push(cur_sub);
+        }
+
+        for sub in sub_branches {
+            let thinned = thin_polyline(&sub, 25);
+            if thinned.len() >= 2 {
+                let nc = NurbsCurve::interpolate(&thinned, 3);
+                let (u0, u1) = nc.domain();
+                curves.push(SsiCurve::new(Curve3D::Nurbs(Box::new(nc)), u0, u1));
+            }
         }
     }
 
@@ -502,9 +616,8 @@ fn intersect_cylinder_cylinder(
 
 /// General surface-surface predictor-corrector marching intersection inside `bb`.
 fn march_general_ssi(s1: &Surface, s2: &Surface, bb: &BBox3) -> Vec<SsiCurve> {
-    // Seed points on a 3D lattice inside `bb`, relaxing onto S1 ∩ S2 via alternating tangent-plane Newton!
     let mut seeds: Vec<Vec3> = Vec::new();
-    let grid = 5usize;
+    let grid = 3usize;
     let sz = bb.size();
     for ix in 0..grid {
         for iy in 0..grid {
@@ -550,9 +663,9 @@ fn march_general_ssi(s1: &Surface, s2: &Surface, bb: &BBox3) -> Vec<SsiCurve> {
 }
 
 fn relax_onto_both(s1: &Surface, s2: &Surface, mut p: Vec3) -> Option<Vec3> {
-    for _ in 0..20 {
-        let (u1, v1, d1) = s1.project(p);
-        let (u2, v2, d2) = s2.project(p);
+    let (mut u1, mut v1, mut d1) = s1.project(p);
+    let (mut u2, mut v2, mut d2) = s2.project(p);
+    for _ in 0..14 {
         if d1 < 1e-6 && d2 < 1e-6 {
             return Some(p);
         }
@@ -564,19 +677,32 @@ fn relax_onto_both(s1: &Surface, s2: &Surface, mut p: Vec3) -> Option<Vec3> {
         if t.norm() < 1e-6 {
             return None;
         }
-        // Intersect tangent planes (q1, n1) and (q2, n2) and project `p` onto that line
         if let Some((orig, dir)) = plane_plane_intersect_3d(q1, n1, q2, n2) {
             let p_next = orig + dir * (p - orig).dot(dir);
             if p_next.distance(p) > 1e4 {
                 return None;
             }
             p = p_next;
+            let proj1 = if let Surface::Nurbs(ns) = s1 {
+                ns.project_near(p, u1, v1)
+            } else {
+                s1.project(p)
+            };
+            let proj2 = if let Surface::Nurbs(ns) = s2 {
+                ns.project_near(p, u2, v2)
+            } else {
+                s2.project(p)
+            };
+            u1 = proj1.0;
+            v1 = proj1.1;
+            d1 = proj1.2;
+            u2 = proj2.0;
+            v2 = proj2.1;
+            d2 = proj2.2;
         } else {
             return None;
         }
     }
-    let (_, _, d1) = s1.project(p);
-    let (_, _, d2) = s2.project(p);
     if d1 < 1e-4 && d2 < 1e-4 {
         Some(p)
     } else {

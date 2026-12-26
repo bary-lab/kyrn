@@ -9,7 +9,7 @@
 //! 5. Global vertex & oriented-edge deduplication stitching into a watertight manifold `BRep`.
 
 use crate::ssi::{intersect_surfaces, SsiCurve, SsiResult};
-use kyrn_brep::{BRep, FaceId, FeatureTag, OrientedEdge as OE, PointClass, SolidId, VertexId};
+use kyrn_brep::{BRep, FaceId, FeatureTag, OrientedEdge as OE, PointClass, RayIndex, SolidId, VertexId};
 use kyrn_geom::{Curve3D, Surface};
 use kyrn_math::predicates::{
     circle_circle_2d, line_circle_2d, point_in_polygon_2d, polygon_area_2d, segments_intersect_2d,
@@ -85,6 +85,9 @@ pub fn boolean_op(a: &BRep, b: &BRep, op: BoolOp, name: &str) -> BRep {
         }
     }
 
+    let idx_a = a.build_ray_index(Some(SolidId(0)));
+    let idx_b = b.build_ray_index(Some(SolidId(0)));
+
     // Split each face of A and B into exact trimmed sub-faces
     let mut out = BRep::new();
     let mut kept_faces: Vec<FaceId> = Vec::new();
@@ -93,7 +96,7 @@ pub fn boolean_op(a: &BRep, b: &BRep, op: BoolOp, name: &str) -> BRep {
     for (ia, &fa) in faces_a.iter().enumerate() {
         let subfaces = split_face_into_subfaces(a, fa, &cuts_a[ia]);
         for sf in subfaces {
-            let class = classify_subface(&sf, b);
+            let class = classify_subface(&sf, b, &idx_b);
             let keep = match (op, class) {
                 (BoolOp::Union, FaceRel::Outside) => true,
                 (BoolOp::Union, FaceRel::CoincidentSame) => true,
@@ -114,7 +117,7 @@ pub fn boolean_op(a: &BRep, b: &BRep, op: BoolOp, name: &str) -> BRep {
     for (ib, &fb) in faces_b.iter().enumerate() {
         let subfaces = split_face_into_subfaces(b, fb, &cuts_b[ib]);
         for sf in subfaces {
-            let class = classify_subface(&sf, a);
+            let class = classify_subface(&sf, a, &idx_a);
             let (keep, flip) = match (op, class) {
                 (BoolOp::Union, FaceRel::Outside) => (true, false),
                 (BoolOp::Subtract, FaceRel::Inside) => (true, true),
@@ -326,7 +329,13 @@ fn collect_curve_loop_intersections(
                     }
                 }
             }
-            _ => {}
+            _ => {
+                let sc_a = SsiCurve::new(curve.clone(), t0, t1);
+                let sc_b = SsiCurve::new(e.curve.clone(), e.t_start, e.t_end);
+                for (tc, _) in intersect_curve_pair_3d(&sc_a, &sc_b, surf, 2e-3) {
+                    out_ts.push(tc);
+                }
+            }
         }
     }
 
@@ -335,21 +344,21 @@ fn collect_curve_loop_intersections(
     let mut prev_t = t0;
     let mut prev_in = {
         let (u, v, d) = surf.project(curve.point(prev_t));
-        d < 2e-3 && brep.uv_in_face(fid, u, v, 1e-5) >= 0
+        d < 2e-3 && brep.uv_in_face(fid, u, v, 1e-10) >= 0
     };
     for i in 1..=n_samp {
         let cur_t = t0 + (t1 - t0) * (i as f64) / (n_samp as f64);
         let (u, v, d) = surf.project(curve.point(cur_t));
-        let cur_in = d < 2e-3 && brep.uv_in_face(fid, u, v, 1e-5) >= 0;
+        let cur_in = d < 2e-3 && brep.uv_in_face(fid, u, v, 1e-10) >= 0;
         if cur_in != prev_in {
-            // Bisect boundary crossing to 1e-8!
+            // Bisect boundary crossing to 1e-10!
             let mut a_t = prev_t;
             let mut b_t = cur_t;
             let a_in = prev_in;
-            for _ in 0..28 {
+            for _ in 0..32 {
                 let m = 0.5 * (a_t + b_t);
                 let (um, vm, dm) = surf.project(curve.point(m));
-                let m_in = dm < 2e-3 && brep.uv_in_face(fid, um, vm, 1e-5) >= 0;
+                let m_in = dm < 2e-3 && brep.uv_in_face(fid, um, vm, 1e-10) >= 0;
                 if m_in == a_in {
                     a_t = m;
                 } else {
@@ -1116,12 +1125,39 @@ fn intersect_curve_pair_3d(
                     if let Some((fa, fb, _)) =
                         segments_intersect_2d(wa[0].1, wa[1].1, wb[0].1, wb[1].1, 1e-4)
                     {
-                        let ta = wa[0].0 + (wa[1].0 - wa[0].0) * fa;
-                        let tb = wb[0].0 + (wb[1].0 - wb[0].0) * fb;
-                        let p_mid = a.curve.point(ta).lerp(b.curve.point(tb), 0.5);
-                        let (ta_ref, _, da) = a.curve.project_in_range(p_mid, a.t0, a.t1);
-                        let (tb_ref, _, db) = b.curve.project_in_range(p_mid, b.t0, b.t1);
-                        if da < tol * 2.0 && db < tol * 2.0 {
+                        let mut ta_ref = wa[0].0 + (wa[1].0 - wa[0].0) * fa;
+                        let mut tb_ref = wb[0].0 + (wb[1].0 - wb[0].0) * fb;
+                        // 2x2 Gauss-Newton refinement minimizing ||a(ta) - b(tb)||^2 to < 1e-12
+                        for _ in 0..8 {
+                            let pa_cur = a.curve.point(ta_ref);
+                            let pb_cur = b.curve.point(tb_ref);
+                            let r = pa_cur - pb_cur;
+                            if r.norm() < 1e-12 {
+                                break;
+                            }
+                            let da = a.curve.tangent(ta_ref);
+                            let db = b.curve.tangent(tb_ref);
+                            let g11 = da.dot(da);
+                            let g12 = -da.dot(db);
+                            let g22 = db.dot(db);
+                            let det = g11 * g22 - g12 * g12;
+                            if det.abs() < 1e-14 {
+                                let p_mid = pa_cur.lerp(pb_cur, 0.5);
+                                ta_ref = a.curve.project_in_range(p_mid, a.t0, a.t1).0;
+                                tb_ref = b.curve.project_in_range(p_mid, b.t0, b.t1).0;
+                                break;
+                            }
+                            let rhs1 = -da.dot(r);
+                            let rhs2 = db.dot(r);
+                            let dta = (g22 * rhs1 - g12 * rhs2) / det;
+                            let dtb = (-g12 * rhs1 + g11 * rhs2) / det;
+                            ta_ref = (ta_ref + dta).clamp(lo_a, hi_a);
+                            tb_ref = (tb_ref + dtb).clamp(lo_b, hi_b);
+                            if dta.abs() < 1e-12 && dtb.abs() < 1e-12 {
+                                break;
+                            }
+                        }
+                        if a.curve.point(ta_ref).distance(b.curve.point(tb_ref)) < tol * 2.0 {
                             push_checked(ta_ref, tb_ref);
                         }
                     }
@@ -1144,25 +1180,22 @@ enum FaceRel {
     CoincidentOpp,
 }
 
-fn classify_subface(sf: &SubFace, other: &BRep) -> FaceRel {
-    let cls = other.classify_point(Some(SolidId(0)), sf.interior_pt, 1e-3);
+fn classify_subface(sf: &SubFace, other: &BRep, other_idx: &RayIndex) -> FaceRel {
+    let cls = other.classify_point_indexed(other_idx, sf.interior_pt, 1e-3);
     match cls {
         PointClass::Inside => FaceRel::Inside,
         PointClass::Outside => FaceRel::Outside,
         PointClass::OnBoundary => {
-            // Find the face of `other` containing `sf.interior_pt` and compare normals!
-            let fids = if !other.solids.is_empty() {
-                other.solid_faces(SolidId(0))
-            } else {
-                (0..other.faces.len()).map(FaceId).collect()
-            };
             let mut best_dot = 0.0;
             let mut best_dist = f64::INFINITY;
-            for fid in fids {
-                let (u, v, dist) = other.faces[fid.0].surface.project(sf.interior_pt);
-                if dist < best_dist && dist < 5e-3 && other.uv_in_face(fid, u, v, 5e-3) >= 0 {
+            for fa in &other_idx.faces {
+                if !fa.bbox.contains_tol(sf.interior_pt, 5e-3) {
+                    continue;
+                }
+                let (u, v, dist) = other.faces[fa.fid.0].surface.project(sf.interior_pt);
+                if dist < best_dist && dist < 5e-3 && fa.uv_in_face(u, v, 5e-3) >= 0 {
                     best_dist = dist;
-                    let n_other = other.face_normal(fid, u, v);
+                    let n_other = other.face_normal(fa.fid, u, v);
                     best_dot = sf.interior_normal.dot(n_other);
                 }
             }

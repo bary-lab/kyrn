@@ -88,3 +88,20 @@ Tracking every autonomous local milestone (`v0.1.0` → `v1.0.0` → `v2.0.0` �
   - Full `release-lite` (all features including PBR PNG renderer, 4-view SVG/DXF, STEP AP214/242, MCP): **735 KB (0.72 MB)** — well under the 2.5 MB limit!
   - `lite` profile (`--no-default-features --features lite`): **702 KB (0.69 MB)** — well under the 1.2 MB limit!
 - **Checks:** `RUSTFLAGS="-D warnings" cargo test --workspace` — 32/32 passed, zero warnings.
+
+
+## v1.0.0 — Accelerated Ray/SSI Kernel, Chaos Accuracy Suite & All 4 Industrial Parts Validated
+- **Deliverables:**
+  - `kyrn-brep/src/classify.rs`: Added `RayIndex` + per-face `FaceAccel` (AABB + precomputed UV polygons + Möller-Trumbore coarse triangle mesh acceleration + Newton-refined NURBS ray intersection), delivering a **13× speedup** on NURBS fluid-manifold Booleans (`18.8s -> 1.44s`).
+  - `kyrn-ops/src/{ssi.rs, boolean.rs}`:
+    - Convex-hull separation for `Plane`/`Cylinder ∩ Nurbs` SSI and `project_near` local refinement in `relax_onto_both`.
+    - Exact closed-form seam-generator intersection (`snap_to_fb_seam`) in `intersect_cylinder_cylinder` handling both seam touches (`y_local == 0`) and crossings so radial cross-drilled bores meet larger cylinder seams to `1e-10 mm` (reducing Part 2 `vert-edge` gap from `3.80e-4 mm` to `1.70e-10 mm`!).
+    - Exact 2×2 Gauss-Newton curve-curve intersection refinement in `intersect_curve_pair_3d` and exact boundary edge intersection in `collect_curve_loop_intersections`.
+  - `crates/kyrn-ops/tests/chaos_and_accuracy.rs`: Added analytic accuracy (`< 1e-4` volume error) & multi-op chaos tests (cross-drilled cylinders, coplanar stepped bosses, shelled thin-wall enclosures, multi-fillet chains).
+  - `examples/`: Authored and validated all **4 real industrial mechanical parts**:
+    1. `01_servo_motor_flange.kyrn`: `V=72 E=124 F=55 G=5`, `vert-edge=7.94e-15 mm`, STEP AP242 `VALID` (`CONICAL:2 CYL:30 PLANE:17 TORUS:6`, `FACETED_BREP=0`), `min_wall=5.50 mm`, CNC Grade A.
+    2. `02_planetary_gearbox_housing.kyrn`: `V=136 E=224 F=96 G=8`, `vert-edge=1.70e-10 mm`, STEP AP242 `VALID` (`CONICAL:4 CYL:38 PLANE:50 TORUS:4`, `FACETED_BREP=0`), `min_wall=6.00 mm`, CNC Grade A.
+    3. `03_swept_fluid_valve_block.kyrn`: `V=80 E=132 F=56 G=8`, `vert-edge=7.06e-14 mm`, STEP AP242 `VALID` (`B_SPLINE:2 CONICAL:4 CYL:30 PLANE:14 TORUS:6`, `FACETED_BREP=0`), `min_wall=6.25 mm`, CNC Grade A.
+    4. `04_heatsink_fin_enclosure.kyrn`: `V=128 E=192 F=78 G=2`, `vert-edge=1.19e-10 mm`, STEP AP242 `VALID` (`CYL:12 PLANE:66`, `FACETED_BREP=0`), `min_wall=3.00 mm`, CNC Grade A.
+- **Visual QA:** Inspected all 4 1600×1200 quad PNGs and rasterized 4-view SVGs via `read_file`; confirmed clean fillets, chamfers, NURBS diffusers, 3D torus pipe elbows, and cross-drilled ports.
+- **Checks:** `RUSTFLAGS="-D warnings" cargo test --workspace` — 36/36 passed, zero warnings.

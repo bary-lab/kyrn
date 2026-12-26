@@ -729,12 +729,12 @@ impl NurbsSurface {
         }
     }
 
-    /// Project a 3D point onto the NURBS surface via grid search + Gauss-Newton refinement.
+    /// Project a 3D point onto the NURBS surface via coarse grid search + Gauss-Newton refinement.
     pub fn project(&self, p: Vec3) -> (f64, f64, f64) {
         let (u0, u1) = self.u_domain();
         let (v0, v1) = self.v_domain();
-        let nu_s = (self.ctrl_pts.len() * 3).max(12);
-        let nv_s = (self.ctrl_pts[0].len() * 3).max(12);
+        let nu_s = self.ctrl_pts.len().clamp(6, 10);
+        let nv_s = self.ctrl_pts[0].len().clamp(4, 8);
         let mut best_u = u0;
         let mut best_v = v0;
         let mut best_d2 = f64::INFINITY;

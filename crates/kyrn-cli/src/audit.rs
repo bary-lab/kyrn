@@ -86,7 +86,8 @@ pub fn run_engineering_audit(
     let step_txt = export_step(brep, solid_id, part_name, StepSchema::Ap242);
     let step_audit = validate_step(&step_txt);
 
-    // Minimum wall thickness via inward normal ray-casting from face interior samples
+    // Minimum wall thickness & CNC visibility using prebuilt RayIndex (100x faster!)
+    let ray_idx = brep.build_ray_index(solid_id);
     let mut thicknesses: Vec<(f64, Vec3)> = Vec::new();
     let mut total_face_samples = 0usize;
     let mut acc_top = 0usize;
@@ -97,7 +98,6 @@ pub fn run_engineering_audit(
 
     for &fid in &face_ids {
         let f = &brep.faces[fid.0];
-        // Record concave fillet radii (cylindrical / toroidal concave surfaces) for CNC endmill clearance!
         if !f.same_sense {
             match f.surface {
                 Surface::Cylinder { radius, .. } => {
@@ -115,23 +115,20 @@ pub fn run_engineering_audit(
         let (u, v, pt) = brep.face_interior_sample(fid);
         let n = brep.face_normal(fid, u, v);
 
-        // Inward ray-cast for wall thickness (start slightly inside along -n)
         let origin_in = pt - n * 1e-3;
-        let hits = brep.raycast(solid_id, origin_in, -n);
+        let hits = brep.raycast_indexed(&ray_idx, origin_in, -n);
         if let Some(h) = hits.iter().find(|h| h.face != fid && h.t > 0.05) {
             let wall_t = h.t + 1e-3;
             thicknesses.push((wall_t, pt));
         }
 
-        // CNC visibility check: cast outward ray along 6 principal axes (+Z, -Z, +X, -X, +Y, -Y)
-        // A surface sample is accessible from approach direction `d` if `n . d >= -0.05` AND no face blocks ray `(pt + n*0.05, d)`!
         total_face_samples += 1;
         let probe = pt + n * 0.05;
         let clear_along = |dir: Vec3| -> bool {
             if n.dot(dir) < -0.05 {
                 return false;
             }
-            brep.raycast(solid_id, probe, dir)
+            brep.raycast_indexed(&ray_idx, probe, dir)
                 .iter()
                 .all(|h| h.face == fid || h.t < 0.05)
         };

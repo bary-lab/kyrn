@@ -9,7 +9,7 @@ pub mod tessellate;
 pub mod topology;
 pub mod validate;
 
-pub use classify::{PointClass, RayHit};
+pub use classify::{FaceAccel, PointClass, RayHit, RayIndex};
 pub use mass::MassProperties;
 pub use tessellate::{TessellationConfig, TriMesh};
 pub use topology::{
