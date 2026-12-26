@@ -136,6 +136,8 @@ pub struct EdgeQuery {
     pub convex: Option<bool>,
     /// Exclude smooth G1 tangent seam edges (dihedral angle < 5°). Default: `true` for fillet/chamfer!
     pub sharp_only: bool,
+    /// Propagate selection along G1-tangent-continuous sharp edge chains!
+    pub chain: bool,
     pub z_eq: Option<f64>,
     pub z_gt: Option<f64>,
     pub z_lt: Option<f64>,
@@ -321,8 +323,94 @@ impl EdgeSelector {
             }
         }
 
+        if q.chain && !selected.is_empty() {
+            selected = Self::expand_tangent_chains(brep, &selected, q.sharp_only);
+        }
+
         selected.sort_by_key(|e| e.0);
         selected
+    }
+
+    /// Expand a seed set of edges along G1-tangent-continuous sharp edge chains via vertex-to-vertex BFS!
+    pub fn expand_tangent_chains(brep: &BRep, seeds: &[EdgeId], sharp_only: bool) -> Vec<EdgeId> {
+        let mut visited: std::collections::HashSet<EdgeId> = seeds.iter().copied().collect();
+        let mut queue: std::collections::VecDeque<EdgeId> = seeds.iter().copied().collect();
+
+        // Build vertex -> incident active edges adjacency map
+        let mut vert_edges: std::collections::HashMap<kyrn_brep::VertexId, Vec<EdgeId>> =
+            std::collections::HashMap::new();
+        let mut active_edges: std::collections::HashSet<EdgeId> = std::collections::HashSet::new();
+        for f in &brep.faces {
+            for &oe in &brep.loops[f.outer_loop.0].edges {
+                active_edges.insert(oe.edge);
+            }
+            for &il in &f.inner_loops {
+                for &oe in &brep.loops[il.0].edges {
+                    active_edges.insert(oe.edge);
+                }
+            }
+        }
+        for &eid in &active_edges {
+            let e = &brep.edges[eid.0];
+            vert_edges.entry(e.start).or_default().push(eid);
+            vert_edges.entry(e.end).or_default().push(eid);
+        }
+
+        let is_sharp = |eid: EdgeId| -> bool {
+            if !sharp_only {
+                return true;
+            }
+            let inc = brep.edge_incident_faces(eid);
+            if inc.len() != 2 {
+                return true;
+            }
+            let mid = brep.edges[eid.0].midpoint();
+            let (u0, v0, _) = brep.faces[inc[0].0 .0].surface.project(mid);
+            let (u1, v1, _) = brep.faces[inc[1].0 .0].surface.project(mid);
+            let n0 = brep.face_normal(inc[0].0, u0, v0);
+            let n1 = brep.face_normal(inc[1].0, u1, v1);
+            n0.angle_to(n1) >= 5.0_f64.to_radians()
+        };
+
+        // Unit tangent leaving vertex `vid` along edge `eid`
+        let outgoing_tangent = |eid: EdgeId, vid: kyrn_brep::VertexId| -> Vec3 {
+            let e = &brep.edges[eid.0];
+            let dt = 1e-4 * (e.t_end - e.t_start);
+            if e.start == vid {
+                let p0 = e.curve.point(e.t_start);
+                let p1 = e.curve.point(e.t_start + dt);
+                (p1 - p0).normalize()
+            } else {
+                let p0 = e.curve.point(e.t_end);
+                let p1 = e.curve.point(e.t_end - dt);
+                (p1 - p0).normalize()
+            }
+        };
+
+        let cos_tol = (6.0_f64).to_radians().cos();
+        while let Some(cur) = queue.pop_front() {
+            let ce = &brep.edges[cur.0];
+            for vid in [ce.start, ce.end] {
+                let t_in = -outgoing_tangent(cur, vid); // direction arriving INTO `vid` along `cur`
+                if let Some(nbrs) = vert_edges.get(&vid) {
+                    for &nbr in nbrs {
+                        if nbr == cur || visited.contains(&nbr) || !is_sharp(nbr) {
+                            continue;
+                        }
+                        let t_out = outgoing_tangent(nbr, vid);
+                        // G1 tangent continuation: arriving tangent aligns with outgoing tangent!
+                        if t_in.dot(t_out) >= cos_tol {
+                            visited.insert(nbr);
+                            queue.push_back(nbr);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut out: Vec<EdgeId> = visited.into_iter().collect();
+        out.sort_by_key(|e| e.0);
+        out
     }
 }
 

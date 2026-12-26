@@ -121,3 +121,12 @@ Tracking every autonomous local milestone (`v0.1.0` → `v1.0.0` → `v2.0.0` �
   - `kyrn-render/src/renderer.rs`: Added exact Simulation-of-Simplicity mesh-plane intersection (`triangle_plane_segment`), 128-strip scanline even-odd parity solid-cap rasterizer with PBR-lit ISO 128 45° technical hatching, and crisp depth-tested section-perimeter contour lines for cutaway views.
 - **Visual QA:** Re-rendered and inspected all 4 1600×1200 studio quad PNGs (`01`..`04_quad.png` in Aluminum, Steel, Brass, Anodized Blue) via `read_file` — zero parity artifacts across multi-genus cavities, fluid channels, counterbores, and 11-fin shelled walls.
 - **Checks:** `RUSTFLAGS="-D warnings" cargo test -p kyrn-render` — passed, zero warnings.
+
+
+## v1.3.0 — Asymmetric/Angle Chamfers, Tangent Edge-Chain Propagation & Coplanar Face Merging (`kyrn-ops`, `kyrn-dsl`)
+- **Deliverables:**
+  - `kyrn-ops/src/fillet.rs`: Added `chamfer_edges_asymmetric(d1, d2)` and `chamfer_edges_angle(d, angle)` supporting both exact slanted planar chamfers and exact asymmetric `CONICAL_SURFACE` lead-in chamfers, plus verified concave Plane–Plane inner-corner fillets (L-bracket exact volume error `< 1e-5`).
+  - `kyrn-ops/src/select.rs`: Added `EdgeSelector::expand_tangent_chains` BFS G1-tangent edge propagation (`chain=true` in `EdgeQuery` & DSL).
+  - `kyrn-ops/src/boolean.rs`: Added `merge_coplanar_planar_faces` (with valence-2 collinear straight-edge collapse) + `compact_brep_faces` eliminating redundant Boolean seam faces and orphan arena entries (reducing Servo Flange `55 -> 50` faces, Gearbox `96 -> 88` faces with identical analytic volume to 9 digits!).
+  - `kyrn-dsl/src/eval.rs`: Wired `edges(..., chain=true)`, `chamfer(d1=..., d2=...)`, and `chamfer(d=..., angle=30deg)`.
+- **Checks:** `RUSTFLAGS="-D warnings" cargo test --workspace` — 39/39 passed, zero warnings; all 4 industrial parts `VALID & WATERTIGHT`.

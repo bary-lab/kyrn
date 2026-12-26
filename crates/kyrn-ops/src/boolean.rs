@@ -133,10 +133,12 @@ pub fn boolean_op(a: &BRep, b: &BRep, op: BoolOp, name: &str) -> BRep {
 
     // Post-stitch: split any T-junction edge where another face's vertex sits strictly in its interior!
     resolve_t_junctions(&mut out, 5e-4);
+    // Merge adjacent coplanar planar faces (eliminates redundant Boolean seam lines and enables
+    // clean concave Plane-Plane filleting on L-brackets, ribs, and stepped housings!).
+    merge_coplanar_planar_faces(&mut out, &mut kept_faces);
 
-    let sh = out.add_shell(kept_faces, true);
-    out.add_solid(sh, name);
-    out
+    // Compact into a clean minimal BRep containing ONLY active faces, loops, edges, and vertices!
+    compact_brep_faces(&out, &kept_faces, name)
 }
 
 pub fn union(a: &BRep, b: &BRep, name: &str) -> BRep {
@@ -1339,6 +1341,310 @@ fn resolve_t_junctions(brep: &mut BRep, tol: f64) {
         }
         lp.edges = new_edges;
     }
+}
+
+/// Merge adjacent coplanar same-sense planar faces sharing outer-loop seam edges,
+/// then collapse any resulting valence-2 collinear straight vertices.
+fn merge_coplanar_planar_faces(brep: &mut BRep, kept_faces: &mut Vec<FaceId>) {
+    use std::collections::HashSet;
+
+    loop {
+        let mut merged_any = false;
+        let active: HashSet<FaceId> = kept_faces.iter().copied().collect();
+
+        // Map each outer-loop edge to its incident active planar faces `(fid, forward)`
+        let mut edge_to_planar: HashMap<kyrn_brep::EdgeId, Vec<(FaceId, bool)>> = HashMap::new();
+        for &fid in kept_faces.iter() {
+            let f = &brep.faces[fid.0];
+            if matches!(f.surface, Surface::Plane { .. }) {
+                for &oe in &brep.loops[f.outer_loop.0].edges {
+                    edge_to_planar
+                        .entry(oe.edge)
+                        .or_default()
+                        .push((fid, oe.forward));
+                }
+            }
+        }
+
+        'search: for inc in edge_to_planar.values() {
+            if inc.len() != 2 {
+                continue;
+            }
+            let (fa, fwda) = inc[0];
+            let (fb, fwdb) = inc[1];
+            if fa == fb || fwda == fwdb || !active.contains(&fa) || !active.contains(&fb) {
+                continue;
+            }
+            let (frame_a, ss_a) = match brep.faces[fa.0].surface {
+                Surface::Plane { frame } => (frame, brep.faces[fa.0].same_sense),
+                _ => continue,
+            };
+            let (frame_b, ss_b) = match brep.faces[fb.0].surface {
+                Surface::Plane { frame } => (frame, brep.faces[fb.0].same_sense),
+                _ => continue,
+            };
+            let na = if ss_a { frame_a.z } else { -frame_a.z };
+            let nb = if ss_b { frame_b.z } else { -frame_b.z };
+            if na.dot(nb) < 1.0 - 1e-6 || (frame_b.origin - frame_a.origin).dot(na).abs() > 1e-4 {
+                continue;
+            }
+
+            // Combine outer-loop oriented edges of `fa` and `fb`, canceling shared opposite twins!
+            let mut combined: Vec<OE> = brep.loops[brep.faces[fa.0].outer_loop.0].edges.clone();
+            for &oe_b in &brep.loops[brep.faces[fb.0].outer_loop.0].edges {
+                if let Some(pos) = combined
+                    .iter()
+                    .position(|&x| x.edge == oe_b.edge && x.forward != oe_b.forward)
+                {
+                    combined.remove(pos);
+                } else {
+                    combined.push(oe_b);
+                }
+            }
+            if combined.len() < 3 {
+                continue;
+            }
+
+            // Verify every vertex has out-degree == 1 (strict manifoldness; skip pinch points!)
+            let mut out_map: HashMap<VertexId, Vec<usize>> = HashMap::new();
+            for (i, &oe) in combined.iter().enumerate() {
+                let vs = brep.oriented_edge_start(oe);
+                out_map.entry(vs).or_default().push(i);
+            }
+            if out_map.values().any(|v| v.len() != 1) {
+                continue;
+            }
+
+            // Trace disjoint closed cycles
+            let mut used = vec![false; combined.len()];
+            let mut cycles: Vec<(f64, Vec<OE>)> = Vec::new();
+            let mut ok = true;
+            for start in 0..combined.len() {
+                if used[start] {
+                    continue;
+                }
+                let mut cur = start;
+                let mut cyc = Vec::new();
+                let mut guard = combined.len() + 2;
+                while !used[cur] && guard > 0 {
+                    guard -= 1;
+                    used[cur] = true;
+                    let oe = combined[cur];
+                    cyc.push(oe);
+                    let ve = brep.oriented_edge_end(oe);
+                    if let Some(next_list) = out_map.get(&ve) {
+                        cur = next_list[0];
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok || cur != start || cyc.len() < 2 {
+                    ok = false;
+                    break;
+                }
+                // Compute signed 2D area in `frame_a` (accounting for `ss_a`!)
+                let mut poly = Vec::new();
+                for &oe in &cyc {
+                    let e = &brep.edges[oe.edge.0];
+                    let (t0, t1) = if oe.forward {
+                        (e.t_start, e.t_end)
+                    } else {
+                        (e.t_end, e.t_start)
+                    };
+                    let pts = e.curve.sample_adaptive(t0, t1, 0.05, 0.25);
+                    for (_, p) in &pts[..pts.len().saturating_sub(1)] {
+                        poly.push(frame_a.project_2d(*p));
+                    }
+                }
+                let raw_area = polygon_area_2d(&poly);
+                let signed_area = if ss_a { raw_area } else { -raw_area };
+                cycles.push((signed_area, cyc));
+            }
+            if !ok {
+                continue;
+            }
+
+            let outers: Vec<Vec<OE>> = cycles
+                .iter()
+                .filter(|(a, _)| *a > 1e-6)
+                .map(|(_, c)| c.clone())
+                .collect();
+            let new_holes: Vec<Vec<OE>> = cycles
+                .iter()
+                .filter(|(a, _)| *a < -1e-6)
+                .map(|(_, c)| c.clone())
+                .collect();
+            if outers.len() != 1 {
+                continue;
+            }
+
+            // Commit merge: update `fa` with merged outer loop + all inner loops, drop `fb`!
+            let merged_outer = brep.add_loop(outers[0].clone(), true);
+            let mut merged_inners = brep.faces[fa.0].inner_loops.clone();
+            merged_inners.extend(brep.faces[fb.0].inner_loops.iter().copied());
+            for nh in new_holes {
+                merged_inners.push(brep.add_loop(nh, false));
+            }
+            brep.faces[fa.0].outer_loop = merged_outer;
+            brep.faces[fa.0].inner_loops = merged_inners;
+            kept_faces.retain(|&f| f != fb);
+            merged_any = true;
+            break 'search;
+        }
+
+        if !merged_any {
+            break;
+        }
+    }
+
+    // Also collapse strictly collinear valence-2 straight vertices so merged edges become single clean lines!
+    loop {
+        let mut vert_edges: HashMap<VertexId, HashSet<kyrn_brep::EdgeId>> = HashMap::new();
+        for &fid in kept_faces.iter() {
+            for oe in brep.face_oriented_edges(fid) {
+                let e = &brep.edges[oe.edge.0];
+                vert_edges.entry(e.start).or_default().insert(oe.edge);
+                vert_edges.entry(e.end).or_default().insert(oe.edge);
+            }
+        }
+
+        let mut target: Option<(VertexId, kyrn_brep::EdgeId, kyrn_brep::EdgeId)> = None;
+        for (&vid, eset) in &vert_edges {
+            if eset.len() != 2 {
+                continue;
+            }
+            let mut it = eset.iter().copied();
+            let e0 = it.next().unwrap();
+            let e1 = it.next().unwrap();
+            if e0 == e1 {
+                continue;
+            }
+            let (d0, d1) = match (&brep.edges[e0.0].curve, &brep.edges[e1.0].curve) {
+                (Curve3D::Line { dir: a, .. }, Curve3D::Line { dir: b, .. }) => (*a, *b),
+                _ => continue,
+            };
+            if d0.dot(d1).abs() > 1.0 - 1e-6 {
+                target = Some((vid, e0, e1));
+                break;
+            }
+        }
+
+        let Some((vid, e0, e1)) = target else {
+            break;
+        };
+        let v_a = if brep.edges[e0.0].start == vid {
+            brep.edges[e0.0].end
+        } else {
+            brep.edges[e0.0].start
+        };
+        let v_b = if brep.edges[e1.0].start == vid {
+            brep.edges[e1.0].end
+        } else {
+            brep.edges[e1.0].start
+        };
+        if v_a == v_b {
+            break;
+        }
+        let pa = brep.vertices[v_a.0].point;
+        let pb = brep.vertices[v_b.0].point;
+        let (line_c, t0, t1) = Curve3D::line_through(pa, pb);
+        let merged_oe = brep.add_oriented_edge_dedup(v_a, v_b, line_c, t0, t1, 5e-4);
+
+        // Replace consecutive `(e0, e1)` or `(e1, e0)` pairs in every loop of active faces
+        let mut loop_ids = Vec::new();
+        for &fid in kept_faces.iter() {
+            loop_ids.push(brep.faces[fid.0].outer_loop);
+            loop_ids.extend(brep.faces[fid.0].inner_loops.iter().copied());
+        }
+        for lid in loop_ids {
+            let old = brep.loops[lid.0].edges.clone();
+            let m = old.len();
+            if m < 3 {
+                continue;
+            }
+            // Find adjacent pair (including wrap-around `m-1 -> 0`) meeting at `vid`
+            let mut replaced = false;
+            for i in 0..m {
+                let j = (i + 1) % m;
+                let a = old[i];
+                let b = old[j];
+                if ((a.edge == e0 && b.edge == e1) || (a.edge == e1 && b.edge == e0))
+                    && brep.oriented_edge_end(a) == vid
+                    && brep.oriented_edge_start(b) == vid
+                {
+                    let vs = brep.oriented_edge_start(a);
+                    let rep_oe = if vs == v_a {
+                        merged_oe
+                    } else {
+                        merged_oe.reversed()
+                    };
+                    let mut next = Vec::with_capacity(m - 1);
+                    if j == 0 {
+                        // Wrap-around: replace old[m-1] and old[0]
+                        next.push(rep_oe);
+                        next.extend_from_slice(&old[1..(m - 1)]);
+                    } else {
+                        next.extend_from_slice(&old[..i]);
+                        next.push(rep_oe);
+                        next.extend_from_slice(&old[(j + 1)..]);
+                    }
+                    brep.loops[lid.0].edges = next;
+                    replaced = true;
+                    break;
+                }
+            }
+            let _ = replaced;
+        }
+    }
+}
+
+/// Compact a B-Rep down to only the active `kept_faces` and their referenced loops, edges, and vertices,
+/// ensuring zero orphaned faces or dead split edges remain in arena arrays.
+fn compact_brep_faces(src: &BRep, kept_faces: &[FaceId], name: &str) -> BRep {
+    let mut dst = BRep::new();
+    let mut v_map: HashMap<VertexId, VertexId> = HashMap::new();
+    let mut e_map: HashMap<kyrn_brep::EdgeId, kyrn_brep::EdgeId> = HashMap::new();
+
+    let mut copy_loop = |dst: &mut BRep, lid: kyrn_brep::LoopId, is_outer: bool| -> kyrn_brep::LoopId {
+        let mut oes = Vec::with_capacity(src.loops[lid.0].edges.len());
+        for &oe in &src.loops[lid.0].edges {
+            let new_eid = *e_map.entry(oe.edge).or_insert_with(|| {
+                let e = &src.edges[oe.edge.0];
+                let ns = *v_map
+                    .entry(e.start)
+                    .or_insert_with(|| dst.add_vertex(src.vertices[e.start.0].point));
+                let ne = *v_map
+                    .entry(e.end)
+                    .or_insert_with(|| dst.add_vertex(src.vertices[e.end.0].point));
+                dst.add_edge(ns, ne, e.curve.clone(), e.t_start, e.t_end)
+            });
+            oes.push(OE::new(new_eid, oe.forward));
+        }
+        dst.add_loop(oes, is_outer)
+    };
+
+    let mut new_faces = Vec::with_capacity(kept_faces.len());
+    for &fid in kept_faces {
+        let f = &src.faces[fid.0];
+        let ol = copy_loop(&mut dst, f.outer_loop, true);
+        let ils: Vec<_> = f
+            .inner_loops
+            .iter()
+            .map(|&il| copy_loop(&mut dst, il, false))
+            .collect();
+        let nfid = dst.add_face(
+            f.surface.clone(),
+            ol,
+            ils,
+            f.same_sense,
+            f.feature.clone(),
+        );
+        new_faces.push(nfid);
+    }
+    let sh = dst.add_shell(new_faces, true);
+    dst.add_solid(sh, name);
+    dst
 }
 
 #[cfg(test)]

@@ -18,7 +18,7 @@ pub enum BlendKind {
 
 /// Apply true analytic rolling-ball fillet of radius `r` to `edges`.
 pub fn fillet_edges(brep: &BRep, edges: &[EdgeId], radius: f64, name: &str) -> Result<BRep, String> {
-    blend_edges(brep, edges, radius, BlendKind::Fillet, name)
+    blend_edges(brep, edges, radius, radius, BlendKind::Fillet, name)
 }
 
 /// Apply true analytic equal-distance chamfer of distance `d` to `edges`.
@@ -28,7 +28,33 @@ pub fn chamfer_edges(
     distance: f64,
     name: &str,
 ) -> Result<BRep, String> {
-    blend_edges(brep, edges, distance, BlendKind::Chamfer, name)
+    blend_edges(brep, edges, distance, distance, BlendKind::Chamfer, name)
+}
+
+/// Apply true analytic asymmetric two-distance chamfer (`d1` on horizontal/planar face, `d2` on adjacent/cylindrical wall).
+pub fn chamfer_edges_asymmetric(
+    brep: &BRep,
+    edges: &[EdgeId],
+    d1: f64,
+    d2: f64,
+    name: &str,
+) -> Result<BRep, String> {
+    blend_edges(brep, edges, d1, d2, BlendKind::Chamfer, name)
+}
+
+/// Apply true analytic distance-and-angle chamfer (`d1 = distance`, `d2 = distance * tan(angle_rad)`).
+pub fn chamfer_edges_angle(
+    brep: &BRep,
+    edges: &[EdgeId],
+    distance: f64,
+    angle_rad: f64,
+    name: &str,
+) -> Result<BRep, String> {
+    if angle_rad <= 1e-4 || angle_rad >= std::f64::consts::FRAC_PI_2 - 1e-4 {
+        return Err(format!("Chamfer angle must be in (0, 90) deg, got {:.2} deg", angle_rad.to_degrees()));
+    }
+    let d2 = distance * angle_rad.tan();
+    blend_edges(brep, edges, distance, d2, BlendKind::Chamfer, name)
 }
 
 #[derive(Debug, Clone)]
@@ -292,9 +318,14 @@ impl EdgeBlendGeom {
                     )
                 }
                 BlendKind::Chamfer => {
-                    let normal = (*n0 + *n1).normalize();
+                    let across = *c1_orig - *c0_orig;
+                    let mut normal = dir.cross(across).normalize();
+                    if normal.norm() < 1e-6 {
+                        normal = (*n0 + *n1).normalize();
+                    } else if normal.dot(*n0 + *n1) < 0.0 {
+                        normal = -normal;
+                    }
                     let pf = Frame3::from_origin_z_x(*c0_orig, normal, *dir);
-                    let _ = c1_orig;
                     (Surface::Plane { frame: pf }, true)
                 }
             },
@@ -365,20 +396,22 @@ impl EdgeBlendGeom {
 fn blend_edges(
     brep: &BRep,
     selected_edges: &[EdgeId],
-    size: f64,
+    size1: f64,
+    size2: f64,
     kind: BlendKind,
     name: &str,
 ) -> Result<BRep, String> {
-    if selected_edges.is_empty() || size <= 1e-6 {
+    if selected_edges.is_empty() || size1 <= 1e-6 || size2 <= 1e-6 {
         return Ok(brep.clone());
     }
+    let size = 0.5 * (size1 + size2);
 
     let sel_set: HashSet<EdgeId> = selected_edges.iter().copied().collect();
 
     // 1. Analyze every selected edge and construct its exact analytic rolling-ball / chamfer geometry
     let mut blends: HashMap<EdgeId, EdgeBlendGeom> = HashMap::new();
     for &eid in selected_edges {
-        let geom = analyze_edge_blend(brep, eid, size, kind)?;
+        let geom = analyze_edge_blend(brep, eid, size1, size2, kind)?;
         blends.insert(eid, geom);
     }
 
@@ -889,7 +922,8 @@ fn blend_edges(
 fn analyze_edge_blend(
     brep: &BRep,
     eid: EdgeId,
-    size: f64,
+    size1: f64,
+    size2: f64,
     kind: BlendKind,
 ) -> Result<EdgeBlendGeom, String> {
     let inc = brep.edge_incident_faces(eid);
@@ -920,23 +954,31 @@ fn analyze_edge_blend(
             let dir = (p_end - p_start).normalize();
 
             // Inward tangent along f0 perpendicular to edge, pointing into f0's interior!
-            // If f0 traverses edge `start->end` forward, interior of f0 is to the LEFT of `dir` when viewed from `n0`: `n0 x dir`!
             let in0 = if fwd0 { n0.cross(dir) } else { dir.cross(n0) }.normalize();
             let in1 = if fwd0 { dir.cross(n1) } else { n1.cross(dir) }.normalize();
 
             // For Fillet: offset along each plane = `r * tan(dihedral / 2)`.
-            // For Chamfer: offset along each plane = `size` directly!
-            let offset = match kind {
-                BlendKind::Fillet => size * (0.5 * dihedral).tan(),
-                BlendKind::Chamfer => size,
+            // For Chamfer: apply `size1` to the more-horizontal (higher |n.z|) face, `size2` to the side face!
+            let (off0, off1) = match kind {
+                BlendKind::Fillet => {
+                    let off = size1 * (0.5 * dihedral).tan();
+                    (off, off)
+                }
+                BlendKind::Chamfer => {
+                    if n0.z.abs() >= n1.z.abs() - 1e-4 {
+                        (size1, size2)
+                    } else {
+                        (size2, size1)
+                    }
+                }
             };
 
-            let c0_orig = p_start + in0 * offset;
-            let c1_orig = p_start + in1 * offset;
+            let c0_orig = p_start + in0 * off0;
+            let c1_orig = p_start + in1 * off1;
             let cyl_center_origin = if convex {
-                c0_orig - n0 * size
+                c0_orig - n0 * size1
             } else {
-                c0_orig + n0 * size
+                c0_orig + n0 * size1
             };
 
             Ok(EdgeBlendGeom::PlanePlane {
@@ -949,7 +991,7 @@ fn analyze_edge_blend(
                 c0_orig,
                 c1_orig,
                 cyl_center_origin,
-                radius: size,
+                radius: size1,
             })
         }
 
@@ -959,7 +1001,7 @@ fn analyze_edge_blend(
                 frame: cf,
                 radius: cyl_r,
             },
-        ) => build_plane_cyl_blend(brep, eid, f0, *pf, n0, f1, *cf, *cyl_r, convex, size),
+        ) => build_plane_cyl_blend(brep, eid, f0, *pf, n0, f1, *cf, *cyl_r, convex, size1, size2),
 
         (
             Surface::Cylinder {
@@ -967,7 +1009,7 @@ fn analyze_edge_blend(
                 radius: cyl_r,
             },
             Surface::Plane { frame: pf },
-        ) => build_plane_cyl_blend(brep, eid, f1, *pf, n1, f0, *cf, *cyl_r, convex, size),
+        ) => build_plane_cyl_blend(brep, eid, f1, *pf, n1, f0, *cf, *cyl_r, convex, size1, size2),
 
         (s0, s1) => Err(format!(
             "Analytic blend between {:?} and {:?} on edge {} not yet supported directly",
@@ -989,7 +1031,8 @@ fn build_plane_cyl_blend(
     cyl_frame: Frame3,
     cyl_r: f64,
     convex: bool,
-    size: f64,
+    size_plane: f64,
+    size_cyl: f64,
 ) -> Result<EdgeBlendGeom, String> {
     if plane_n.cross(cyl_frame.z).norm() > 1e-4 {
         return Err(format!("Oblique plane-cylinder fillet on edge {} unsupported", eid.0));
@@ -999,30 +1042,24 @@ fn build_plane_cyl_blend(
     let p_edge = e.midpoint();
     let z_plane = cyl_frame.world_to_local(p_edge).z;
 
-    // Plane normal direction along `cyl_frame.z` (`+1` if top face, `-1` if bottom face)
     let pz_sign = if plane_n.dot(cyl_frame.z) >= 0.0 { 1.0 } else { -1.0 };
 
-    // Determine radial direction of plane interior relative to cylinder wall:
-    // - Convex outer cylinder (`cyl_same_sense = true`, convex = true): plane is INSIDE cylinder (r_plane = R - size), cyl retreats along -plane_n (z_cyl = z_plane - pz_sign * size)!
-    // - Convex inner hole (`cyl_same_sense = false`, convex = true): plane is OUTSIDE hole (r_plane = R + size), cyl retreats along -plane_n!
-    // - Concave outer boss base (`cyl_same_sense = true`, convex = false): plane is OUTSIDE boss (r_plane = R + size), cyl retreats along +plane_n (z_cyl = z_plane + pz_sign * size)!
-    // - Concave inner pocket floor (`cyl_same_sense = false`, convex = false): plane is INSIDE hole (r_plane = R - size), cyl retreats along +plane_n!
     let r_plane = match (cyl_same_sense, convex) {
-        (true, true) => cyl_r - size,
-        (false, true) => cyl_r + size,
-        (true, false) => cyl_r + size,
-        (false, false) => cyl_r - size,
+        (true, true) => cyl_r - size_plane,
+        (false, true) => cyl_r + size_plane,
+        (true, false) => cyl_r + size_plane,
+        (false, false) => cyl_r - size_plane,
     };
     if r_plane <= 1e-4 {
         return Err(format!(
             "Fillet/chamfer size {:.2} mm exceeds cylinder radius {:.2} mm on edge {}",
-            size, cyl_r, eid.0
+            size_plane, cyl_r, eid.0
         ));
     }
     let z_cyl = if convex {
-        z_plane - pz_sign * size
+        z_plane - pz_sign * size_cyl
     } else {
-        z_plane + pz_sign * size
+        z_plane + pz_sign * size_cyl
     };
 
     let torus_frame = Frame3 {
@@ -1030,13 +1067,8 @@ fn build_plane_cyl_blend(
         ..cyl_frame
     };
     let torus_major = r_plane;
-    let torus_minor = size;
+    let torus_minor = size_plane;
 
-    // Verify exact outward normal sense of `Surface::Torus` at the midpoint of the fillet!
-    // Torus center circle has radius `r_plane` at `z_cyl`.
-    // For outer convex (`r_plane = R - r`), tube sits at v in [0, PI/2] (positive radial + positive z) -> Torus normal points OUTWARD (`same_sense = true`)!
-    // For inner hole convex (`r_plane = R + r`), tube sits at v in [PI/2, PI] (negative radial + positive z) -> Torus normal points INWARD toward hole (same_sense = true)!
-    // Wait: let's compute the exact midpoint of the blend arc and compare `torus.normal` against desired outward normal `plane_n + cyl_out`!
     let mid_loc = torus_frame.world_to_local(p_edge);
     let u_mid = mid_loc.y.atan2(mid_loc.x);
     let (su, cu) = u_mid.sin_cos();
@@ -1048,9 +1080,8 @@ fn build_plane_cyl_blend(
         major_radius: torus_major,
         minor_radius: torus_minor,
     };
-    // Blend midpoint lies at `center_circle + r * (desired_out or -desired_out)`!
     let sign_center = if convex { 1.0 } else { -1.0 };
-    let arc_mid = torus_frame.origin + rad_dir * torus_major + desired_out * (sign_center * size);
+    let arc_mid = torus_frame.origin + rad_dir * torus_major + desired_out * (sign_center * size_plane);
     let (tu, tv, _) = torus_surf.project(arc_mid);
     let tor_n = torus_surf.normal(tu, tv);
     let blend_same_sense = tor_n.dot(desired_out) > 0.0;
@@ -1368,5 +1399,135 @@ mod tests {
         let chamfered_bore = chamfer_edges(&bored, &top_hole_rim, 1.5, "bore_chamfer").unwrap();
         let rcb = chamfered_bore.validate(Some(SolidId(0)));
         assert!(rcb.valid, "Bore top chamfer invalid: {:?}", rcb.issues);
+    }
+
+    #[test]
+    fn test_asymmetric_and_angle_chamfer_exact_volume() {
+        // 1. Cylinder R=20, H=30 with asymmetric 30-deg lead-in chamfer (d1=4mm radial, d2=4*tan(30°))!
+        let cyl = make_cylinder(Frame3::WORLD, 20.0, 30.0, false);
+        let top_rim = EdgeSelector::select(
+            &cyl,
+            Some(SolidId(0)),
+            &EdgeQuery {
+                on_face: Some("top".to_string()),
+                sharp_only: true,
+                ..Default::default()
+            },
+        );
+        let d1 = 4.0_f64;
+        let ang = 30.0_f64.to_radians();
+        let d2 = d1 * ang.tan();
+        let ch_cyl = chamfer_edges_angle(&cyl, &top_rim, d1, ang, "lead_in_shaft").unwrap();
+        let r1 = ch_cyl.validate(Some(SolidId(0)));
+        assert!(r1.valid, "Asymmetric conical chamfer invalid: {:?}", r1.issues);
+
+        // Exact analytical volume = full cylinder(h - d2) + frustum(R=20 -> R=16, h=d2)
+        let r_top = 20.0 - d1;
+        let exp_vol = PI * 400.0 * (30.0 - d2) + (PI * d2 / 3.0) * (400.0 + 20.0 * r_top + r_top * r_top);
+        let mp1 = ch_cyl.mass_properties(Some(SolidId(0)));
+        assert!(
+            (mp1.volume - exp_vol).abs() / exp_vol < 1e-5,
+            "Asym conical chamfer vol mismatch: got {}, exp {}",
+            mp1.volume,
+            exp_vol
+        );
+
+        // 2. Box 60x40x20 with asymmetric top perimeter chamfer (d1=4 on top, d2=1.5 down walls)
+        let bx = make_box(Frame3::WORLD, 60.0, 40.0, 20.0, false);
+        let top_edges = EdgeSelector::select(
+            &bx,
+            Some(SolidId(0)),
+            &EdgeQuery {
+                on_face: Some("top".to_string()),
+                sharp_only: true,
+                ..Default::default()
+            },
+        );
+        let ch_bx = chamfer_edges_asymmetric(&bx, &top_edges, 4.0, 1.5, "asym_box").unwrap();
+        let r2 = ch_bx.validate(Some(SolidId(0)));
+        assert!(r2.valid, "Asymmetric box chamfer invalid: {:?}", r2.issues);
+        // Exact prismatoid volume (Simpson's rule): A(0)=2400, A(0.5)=56*36=2016, A(1)=52*32=1664
+        let a0: f64 = 60.0 * 40.0;
+        let a_mid: f64 = 56.0 * 36.0;
+        let a1: f64 = 52.0 * 32.0;
+        let exp_bx = a0 * 18.5 + (1.5 / 6.0) * (a0 + 4.0 * a_mid + a1);
+        let mp2 = ch_bx.mass_properties(Some(SolidId(0)));
+        assert!(
+            (mp2.volume - exp_bx).abs() / exp_bx < 1e-6,
+            "Asym box chamfer vol mismatch: got {}, exp {}",
+            mp2.volume,
+            exp_bx
+        );
+    }
+
+    #[test]
+    fn test_concave_plane_plane_l_bracket_fillet() {
+        // L-bracket: base 60x40x12 + upright wall 12x40x36 (inner concave 90-deg edge at x=12, z=12!)
+        let base = make_box(Frame3::WORLD, 60.0, 40.0, 12.0, false);
+        let wall = make_box(
+            Frame3::from_origin_normal(Vec3::new(0.0, 0.0, 12.0), Vec3::Z),
+            12.0,
+            40.0,
+            36.0,
+            false,
+        );
+        let bracket = union(&base, &wall, "l_bracket");
+        let inner_edge = EdgeSelector::select(
+            &bracket,
+            Some(SolidId(0)),
+            &EdgeQuery {
+                parallel: Some(Vec3::Y),
+                convex: Some(false),
+                sharp_only: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(inner_edge.len(), 1);
+        let filleted = fillet_edges(&bracket, &inner_edge, 4.0, "l_bracket_filleted").unwrap();
+        let rep = filleted.validate(Some(SolidId(0)));
+        assert!(rep.valid, "Concave L-bracket fillet invalid: {:?}", rep.issues);
+
+        let exp_vol = 60.0 * 40.0 * 12.0 + 12.0 * 40.0 * 36.0 + (1.0 - PI / 4.0) * 16.0 * 40.0;
+        let mp = filleted.mass_properties(Some(SolidId(0)));
+        assert!(
+            (mp.volume - exp_vol).abs() / exp_vol < 1e-5,
+            "Concave fillet vol mismatch: got {}, exp {}",
+            mp.volume,
+            exp_vol
+        );
+    }
+
+    #[test]
+    fn test_tangent_edge_chain_propagation() {
+        let bx = make_box(Frame3::WORLD, 80.0, 60.0, 20.0, true);
+        let v_edges = EdgeSelector::select(
+            &bx,
+            Some(SolidId(0)),
+            &EdgeQuery {
+                parallel: Some(Vec3::Z),
+                sharp_only: true,
+                ..Default::default()
+            },
+        );
+        let rounded = fillet_edges(&bx, &v_edges, 8.0, "rounded").unwrap();
+
+        // Select ONLY ONE straight edge on top (parallel to X, z=10) with `chain: true` ->
+        // automatic G1 tangent propagation must collect all 8 top perimeter edges (4 lines + 4 arcs)!
+        let one_edge_seeds = EdgeSelector::select(
+            &rounded,
+            Some(SolidId(0)),
+            &EdgeQuery {
+                parallel: Some(Vec3::X),
+                z_eq: Some(10.0),
+                sharp_only: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(one_edge_seeds.len(), 2); // front & back X-lines on top
+        let chained = EdgeSelector::expand_tangent_chains(&rounded, &[one_edge_seeds[0]], true);
+        assert_eq!(chained.len(), 8, "Tangent chain from 1 edge should collect all 8 perimeter edges!");
+
+        let res = fillet_edges(&rounded, &chained, 2.0, "chained_fillet").unwrap();
+        assert!(res.validate(Some(SolidId(0))).valid);
     }
 }

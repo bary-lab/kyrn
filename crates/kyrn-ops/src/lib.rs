@@ -18,7 +18,9 @@ pub use features::{
     add_hole, make_hole_tool, mirror_solid, pattern_circular_subtract, pattern_circular_union,
     pattern_linear_subtract, pattern_linear_union, shell_solid, HoleSpec,
 };
-pub use fillet::{chamfer_edges, fillet_edges, BlendKind};
+pub use fillet::{
+    chamfer_edges, chamfer_edges_angle, chamfer_edges_asymmetric, fillet_edges, BlendKind,
+};
 pub use primitives::{make_box, make_cone, make_cylinder, make_sphere, make_torus};
 pub use revolve::{revolve_profile, RevolveOptions};
 pub use select::{EdgeQuery, EdgeSelector, FaceQuery, FaceSelector};

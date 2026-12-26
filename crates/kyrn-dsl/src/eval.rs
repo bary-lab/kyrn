@@ -3,7 +3,8 @@ use kyrn_brep::{BRep, EdgeId, FaceId, SolidId};
 use kyrn_geom::{Curve3D, NurbsCurve, SurfaceKind};
 use kyrn_math::{Frame3, Transform, Vec2, Vec3};
 use kyrn_ops::{
-    add_hole, chamfer_edges, extrude_profile, fillet_edges, intersect, loft_profiles, make_box,
+    add_hole, chamfer_edges, chamfer_edges_angle, chamfer_edges_asymmetric, extrude_profile,
+    fillet_edges, intersect, loft_profiles, make_box,
     make_cone, make_cylinder, make_hole_tool, make_sphere, make_torus, mirror_solid,
     pattern_circular_subtract, pattern_circular_union, pattern_linear_subtract,
     pattern_linear_union, revolve_profile, shell_solid, subtract, sweep_pipe_polyline,
@@ -511,11 +512,30 @@ impl Env {
                 self.record(&format!("fillet(r={r:.2})"), &out);
                 Ok(Value::Solid(out))
             }
-            // Apply chamfer to selected edges
+            // Apply chamfer to selected edges (supports symmetric `d`, asymmetric `d1`/`d2`, or `d`+`angle`!)
             (Value::EdgeSelection(solid, ids), "chamfer") => {
-                let d = get_num(&pos, &kw, "d", 0)?;
-                let out = chamfer_edges(&solid, &ids, d, "chamfer")?;
-                self.record(&format!("chamfer(d={d:.2})"), &out);
+                let (out, tag) = if kw.contains_key("d1") || kw.contains_key("d2") {
+                    let d1 = get_num(&pos, &kw, "d1", 0)?;
+                    let d2 = get_num(&pos, &kw, "d2", 1)?;
+                    (
+                        chamfer_edges_asymmetric(&solid, &ids, d1, d2, "chamfer")?,
+                        format!("chamfer(d1={d1:.2}, d2={d2:.2})"),
+                    )
+                } else if let Some(ang_val) = kw.get("angle") {
+                    let d = get_num(&pos, &kw, "d", 0)?;
+                    let ang = ang_val.as_num()?;
+                    (
+                        chamfer_edges_angle(&solid, &ids, d, ang, "chamfer")?,
+                        format!("chamfer(d={d:.2}, angle={:.1}deg)", ang.to_degrees()),
+                    )
+                } else {
+                    let d = get_num(&pos, &kw, "d", 0)?;
+                    (
+                        chamfer_edges(&solid, &ids, d, "chamfer")?,
+                        format!("chamfer(d={d:.2})"),
+                    )
+                };
+                self.record(&tag, &out);
                 Ok(Value::Solid(out))
             }
             // Apply shell to selected open faces
@@ -1032,6 +1052,7 @@ fn parse_axis(kw: &HashMap<String, Value>, key: &str, default: Vec3) -> Result<V
 fn parse_edge_query(kw: &HashMap<String, Value>) -> Result<EdgeQuery, String> {
     let mut q = EdgeQuery {
         sharp_only: get_bool(kw, "sharp_only", true),
+        chain: get_bool(kw, "chain", false),
         ..Default::default()
     };
     if kw.contains_key("parallel") {
