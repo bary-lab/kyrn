@@ -201,3 +201,9 @@ Tracking every autonomous local milestone (`v0.1.0` → `v1.0.0` → `v2.0.0` �
 - **Deliverables:**
   - `crates/kyrn-ops/tests/chaos_fuzz.rs`: Added deterministic xorshift64-seeded 50-case stress suite covering 15 randomized filleted/chamfered bolt-circle flanges, 10 randomized coaxial stepped shafts with concave torus fillets & 25°–55° conical chamfers, 10 randomized shelled ported enclosures, 8 randomized oblique-elliptic & cross-drilled cylinders, and 7 boundary degeneracies (disjoint subtract, tangent grazing kiss, multi-shell internal spherical void `S=2`, coplanar T-bracket dual concave fillets, bored C2 NURBS loft, 3D out-of-plane torus pipe, and 12-edge spherical cuboid).
 - **Checks:** `RUSTFLAGS="-D warnings" cargo test --workspace --release` — 49/49 test suites (including all 50 chaos cases in `0.32s`!), zero warnings, `< 1e-4` volume accuracy on every closed-form benchmark.
+
+
+## v2.2.0 — Comprehensive Local Benchmark Suite & Manufacturing Conformance Audit (`BENCHMARK_REPORT.md`)
+- **Deliverables:**
+  - `BENCHMARK_REPORT.md`: Published full measured benchmarks comparing Kyrn's exact analytic B-Rep/NURBS engine against OpenSCAD-style faceted meshes (`$fn = 16..256`), binary linkage (`otool -L`: `/usr/lib/libSystem.B.dylib` only, **832.2 KB** full / **784.0 KB** lite, **2.23 ms** cold start), all 4 industrial parts' STEP AP242 round-trip accuracy (`5.28e-14` to `1.72e-10`, **3.0×–8.6× smaller than STL**), independent validation of STL, OPC 3MF (ZIP+XML), binary glTF 2.0 (GLB), AutoCAD DXF (`CIRCLE`/`ARC`/`LINE`/`TEXT`), and live JSON-RPC 2.0 `kyrn mcp` 5-tool session (`271.4 ms`).
+- **Checks:** All 4 parts' STEP, STL, 3MF, GLB, DXF, SVG, PNG, and MCP formats verified programmatically with 100% pass rate.
