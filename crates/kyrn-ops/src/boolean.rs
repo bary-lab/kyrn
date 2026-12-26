@@ -1,0 +1,1355 @@
+//! Exact Analytic B-Rep Boolean Engine (`Union`, `Subtract`, `Intersect`).
+//!
+//! Architecture:
+//! 1. Broad-phase BBox3 filtering across `(F_a, F_b)`.
+//! 2. Exact analytic & marching Surface-Surface Intersection (SSI) + coplanar/coaxial edge projection.
+//! 3. Exact per-face UV-space DCEL planar arrangement splitting (preserving analytic curves,
+//!    handling inner hole loops and coplanar overlaps cleanly without fragmentation!).
+//! 4. Exact analytic B-Rep ray-cast inside/outside/on-boundary classification.
+//! 5. Global vertex & oriented-edge deduplication stitching into a watertight manifold `BRep`.
+
+use crate::ssi::{intersect_surfaces, SsiCurve, SsiResult};
+use kyrn_brep::{BRep, FaceId, FeatureTag, OrientedEdge as OE, PointClass, SolidId, VertexId};
+use kyrn_geom::{Curve3D, Surface};
+use kyrn_math::predicates::{
+    circle_circle_2d, line_circle_2d, point_in_polygon_2d, polygon_area_2d, segments_intersect_2d,
+};
+use kyrn_math::{angle_diff, BBox3, Vec2, Vec3};
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoolOp {
+    Union,
+    Subtract,
+    Intersect,
+}
+
+/// Perform an exact analytic B-Rep Boolean operation (`Union`, `Subtract`, or `Intersect`)
+/// between two manifold B-Rep solids `a` and `b`.
+pub fn boolean_op(a: &BRep, b: &BRep, op: BoolOp, name: &str) -> BRep {
+    let faces_a = if !a.solids.is_empty() {
+        a.solid_faces(SolidId(0))
+    } else {
+        (0..a.faces.len()).map(FaceId).collect()
+    };
+    let faces_b = if !b.solids.is_empty() {
+        b.solid_faces(SolidId(0))
+    } else {
+        (0..b.faces.len()).map(FaceId).collect()
+    };
+
+    let bbs_a: Vec<BBox3> = faces_a.iter().map(|&f| a.face_bbox(f)).collect();
+    let bbs_b: Vec<BBox3> = faces_b.iter().map(|&f| b.face_bbox(f)).collect();
+
+    // Collect cutting curves per face of A and per face of B
+    let mut cuts_a: Vec<Vec<SsiCurve>> = vec![Vec::new(); faces_a.len()];
+    let mut cuts_b: Vec<Vec<SsiCurve>> = vec![Vec::new(); faces_b.len()];
+
+    for (ia, &fa) in faces_a.iter().enumerate() {
+        for (ib, &fb) in faces_b.iter().enumerate() {
+            if !bbs_a[ia].intersects_tol(&bbs_b[ib], 1e-3) {
+                continue;
+            }
+            let overlap = BBox3::new(
+                bbs_a[ia].min.max(bbs_b[ib].min),
+                bbs_a[ia].max.min(bbs_b[ib].max),
+            );
+            let sa = &a.faces[fa.0].surface;
+            let sb = &b.faces[fb.0].surface;
+
+            match intersect_surfaces(sa, sb, &overlap) {
+                SsiResult::Disjoint => {}
+                SsiResult::Coincident { .. } => {
+                    // Project B's boundary edges onto A and A's boundary edges onto B
+                    for oe in b.face_oriented_edges(fb) {
+                        let e = &b.edges[oe.edge.0];
+                        cuts_a[ia].push(SsiCurve::new(e.curve.clone(), e.t_start, e.t_end));
+                    }
+                    for oe in a.face_oriented_edges(fa) {
+                        let e = &a.edges[oe.edge.0];
+                        cuts_b[ib].push(SsiCurve::new(e.curve.clone(), e.t_start, e.t_end));
+                    }
+                }
+                SsiResult::Curves(curves) => {
+                    for sc in curves {
+                        // Clip `sc` against BOTH faces' trimmed domains so only the actual
+                        // mutual intersection segments enter the face arrangements!
+                        let pieces_ab = clip_curve_to_two_faces(&sc, a, fa, b, fb);
+                        for piece in pieces_ab {
+                            cuts_a[ia].push(piece.clone());
+                            cuts_b[ib].push(piece);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Split each face of A and B into exact trimmed sub-faces
+    let mut out = BRep::new();
+    let mut kept_faces: Vec<FaceId> = Vec::new();
+
+    // Process solid A's faces
+    for (ia, &fa) in faces_a.iter().enumerate() {
+        let subfaces = split_face_into_subfaces(a, fa, &cuts_a[ia]);
+        for sf in subfaces {
+            let class = classify_subface(&sf, b);
+            let keep = match (op, class) {
+                (BoolOp::Union, FaceRel::Outside) => true,
+                (BoolOp::Union, FaceRel::CoincidentSame) => true,
+                (BoolOp::Subtract, FaceRel::Outside) => true,
+                (BoolOp::Subtract, FaceRel::CoincidentOpp) => true,
+                (BoolOp::Intersect, FaceRel::Inside) => true,
+                (BoolOp::Intersect, FaceRel::CoincidentSame) => true,
+                _ => false,
+            };
+            if keep {
+                let fid = emit_subface(&mut out, &sf, false);
+                kept_faces.push(fid);
+            }
+        }
+    }
+
+    // Process solid B's faces
+    for (ib, &fb) in faces_b.iter().enumerate() {
+        let subfaces = split_face_into_subfaces(b, fb, &cuts_b[ib]);
+        for sf in subfaces {
+            let class = classify_subface(&sf, a);
+            let (keep, flip) = match (op, class) {
+                (BoolOp::Union, FaceRel::Outside) => (true, false),
+                (BoolOp::Subtract, FaceRel::Inside) => (true, true),
+                (BoolOp::Intersect, FaceRel::Inside) => (true, false),
+                _ => (false, false),
+            };
+            if keep {
+                let fid = emit_subface(&mut out, &sf, flip);
+                kept_faces.push(fid);
+            }
+        }
+    }
+
+    // Post-stitch: split any T-junction edge where another face's vertex sits strictly in its interior!
+    resolve_t_junctions(&mut out, 5e-4);
+
+    let sh = out.add_shell(kept_faces, true);
+    out.add_solid(sh, name);
+    out
+}
+
+pub fn union(a: &BRep, b: &BRep, name: &str) -> BRep {
+    boolean_op(a, b, BoolOp::Union, name)
+}
+
+pub fn subtract(a: &BRep, b: &BRep, name: &str) -> BRep {
+    boolean_op(a, b, BoolOp::Subtract, name)
+}
+
+pub fn intersect(a: &BRep, b: &BRep, name: &str) -> BRep {
+    boolean_op(a, b, BoolOp::Intersect, name)
+}
+
+// =============================================================================
+// Curve Clipping Against Two Trimmed Faces
+// =============================================================================
+
+/// Clip an SSI curve `[t0, t1]` to the maximal parameter sub-intervals where points lie
+/// inside (or on boundary of) BOTH face `fa` of `a` AND face `fb` of `b`.
+fn clip_curve_to_two_faces(
+    sc: &SsiCurve,
+    a: &BRep,
+    fa: FaceId,
+    b: &BRep,
+    fb: FaceId,
+) -> Vec<SsiCurve> {
+    let mut split_ts: Vec<f64> = vec![sc.t0, sc.t1];
+
+    // Collect exact parameter values where `sc` intersects boundary edges of `fa` or `fb`
+    collect_curve_loop_intersections(&sc.curve, sc.t0, sc.t1, a, fa, &mut split_ts);
+    collect_curve_loop_intersections(&sc.curve, sc.t0, sc.t1, b, fb, &mut split_ts);
+
+    let (lo, hi) = if sc.t0 <= sc.t1 {
+        (sc.t0, sc.t1)
+    } else {
+        (sc.t1, sc.t0)
+    };
+    split_ts.retain(|&t| t >= lo - 1e-7 && t <= hi + 1e-7);
+    for t in &mut split_ts {
+        *t = t.clamp(lo, hi);
+    }
+    split_ts.sort_by(|x, y| x.total_cmp(y));
+
+    let mut unique_ts: Vec<f64> = Vec::new();
+    for t in split_ts {
+        if unique_ts.last().map_or(true, |&last| (t - last).abs() > 1e-6) {
+            unique_ts.push(t);
+        }
+    }
+
+    let mut kept_intervals: Vec<(f64, f64)> = Vec::new();
+    for w in unique_ts.windows(2) {
+        let (ta, tb) = (w[0], w[1]);
+        if sc.curve.arc_length(ta, tb) < 1e-5 {
+            continue;
+        }
+        let mid_p = sc.curve.point(0.5 * (ta + tb));
+        let (ua, va, da) = a.faces[fa.0].surface.project(mid_p);
+        let (ub, vb, db) = b.faces[fb.0].surface.project(mid_p);
+        if da > 2e-3 || db > 2e-3 {
+            continue;
+        }
+        let in_a = a.uv_in_face(fa, ua, va, 5e-4) >= 0;
+        let in_b = b.uv_in_face(fb, ub, vb, 5e-4) >= 0;
+        if in_a && in_b {
+            // Merge adjacent kept intervals
+            if let Some(last) = kept_intervals.last_mut() {
+                if (last.1 - ta).abs() < 1e-5 {
+                    last.1 = tb;
+                    continue;
+                }
+            }
+            kept_intervals.push((ta, tb));
+        }
+    }
+
+    kept_intervals
+        .into_iter()
+        .map(|(ta, tb)| SsiCurve::new(sc.curve.clone(), ta, tb))
+        .collect()
+}
+
+fn collect_curve_loop_intersections(
+    curve: &Curve3D,
+    t0: f64,
+    t1: f64,
+    brep: &BRep,
+    fid: FaceId,
+    out_ts: &mut Vec<f64>,
+) {
+    let surf = &brep.faces[fid.0].surface;
+    let (outer_uv, inners_uv) = brep.face_uv_polygons(fid, 0.02, 0.1);
+    let mut loops = vec![outer_uv];
+    loops.extend(inners_uv);
+
+    // Also add parameter projections of all vertices of `fid` that lie close to `curve`
+    for oe in brep.face_oriented_edges(fid) {
+        let e = &brep.edges[oe.edge.0];
+        for vid in [e.start, e.end] {
+            let vp = brep.vertices[vid.0].point;
+            let (tc, _, dist) = curve.project_in_range(vp, t0, t1);
+            if dist < 2e-3 {
+                out_ts.push(tc);
+            }
+        }
+        // Analytic curve-curve intersection for planar Line/Circle edges
+        match (curve, &e.curve) {
+            (
+                Curve3D::Line {
+                    origin: o1,
+                    dir: d1,
+                },
+                Curve3D::Line {
+                    origin: o2,
+                    dir: d2,
+                },
+            ) => {
+                if let Some((t_hit, _)) = closest_line_line(*o1, *d1, *o2, *d2, 2e-3) {
+                    out_ts.push(t_hit);
+                }
+            }
+            (
+                Curve3D::Line {
+                    origin: o1,
+                    dir: d1,
+                },
+                Curve3D::Circle { frame: cf, radius },
+            ) => {
+                // Intersect line with circle in cf's XY plane
+                let ol = cf.world_to_local(*o1);
+                let dl = cf.vector_to_local(*d1);
+                if dl.z.abs() < 1e-6 && ol.z.abs() < 2e-3 {
+                    for (t_hit, _) in
+                        line_circle_2d(Vec2::new(ol.x, ol.y), Vec2::new(dl.x, dl.y), Vec2::ZERO, *radius)
+                    {
+                        out_ts.push(t_hit);
+                    }
+                } else if dl.z.abs() >= 1e-6 {
+                    let t_hit = -ol.z / dl.z;
+                    let p = *o1 + *d1 * t_hit;
+                    let pl = cf.world_to_local(p);
+                    if ((pl.x * pl.x + pl.y * pl.y).sqrt() - *radius).abs() < 2e-3 {
+                        out_ts.push(t_hit);
+                    }
+                }
+            }
+            (
+                Curve3D::Circle { frame: cf, radius },
+                Curve3D::Line {
+                    origin: o2,
+                    dir: d2,
+                },
+            ) => {
+                let ol = cf.world_to_local(*o2);
+                let dl = cf.vector_to_local(*d2);
+                if dl.z.abs() < 1e-6 && ol.z.abs() < 2e-3 {
+                    for (_, pt2) in
+                        line_circle_2d(Vec2::new(ol.x, ol.y), Vec2::new(dl.x, dl.y), Vec2::ZERO, *radius)
+                    {
+                        let pw = cf.point_2d(pt2.x, pt2.y);
+                        let (tc, _, _) = curve.project_in_range(pw, t0, t1);
+                        out_ts.push(tc);
+                    }
+                } else if dl.z.abs() >= 1e-6 {
+                    let t_line = -ol.z / dl.z;
+                    let pw = *o2 + *d2 * t_line;
+                    let (tc, _, dist) = curve.project_in_range(pw, t0, t1);
+                    if dist < 2e-3 {
+                        out_ts.push(tc);
+                    }
+                }
+            }
+            (
+                Curve3D::Circle {
+                    frame: f1,
+                    radius: r1,
+                },
+                Curve3D::Circle {
+                    frame: f2,
+                    radius: r2,
+                },
+            ) => {
+                if f1.z.cross(f2.z).norm() < 1e-5 && f1.signed_distance(f2.origin).abs() < 2e-3 {
+                    let c2 = f1.project_2d(f2.origin);
+                    for pt2 in circle_circle_2d(Vec2::ZERO, *r1, c2, *r2) {
+                        let pw = f1.point_2d(pt2.x, pt2.y);
+                        let (tc, _, _) = curve.project_in_range(pw, t0, t1);
+                        out_ts.push(tc);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Also sample-bracket transitions across `uv_in_face` boundary (catches NURBS/Ellipse/Cylinder edge hits!)
+    let n_samp = 48usize;
+    let mut prev_t = t0;
+    let mut prev_in = {
+        let (u, v, d) = surf.project(curve.point(prev_t));
+        d < 2e-3 && brep.uv_in_face(fid, u, v, 1e-5) >= 0
+    };
+    for i in 1..=n_samp {
+        let cur_t = t0 + (t1 - t0) * (i as f64) / (n_samp as f64);
+        let (u, v, d) = surf.project(curve.point(cur_t));
+        let cur_in = d < 2e-3 && brep.uv_in_face(fid, u, v, 1e-5) >= 0;
+        if cur_in != prev_in {
+            // Bisect boundary crossing to 1e-8!
+            let mut a_t = prev_t;
+            let mut b_t = cur_t;
+            let a_in = prev_in;
+            for _ in 0..28 {
+                let m = 0.5 * (a_t + b_t);
+                let (um, vm, dm) = surf.project(curve.point(m));
+                let m_in = dm < 2e-3 && brep.uv_in_face(fid, um, vm, 1e-5) >= 0;
+                if m_in == a_in {
+                    a_t = m;
+                } else {
+                    b_t = m;
+                }
+            }
+            out_ts.push(0.5 * (a_t + b_t));
+        }
+        prev_t = cur_t;
+        prev_in = cur_in;
+    }
+    let _ = loops;
+}
+
+fn closest_line_line(o1: Vec3, d1: Vec3, o2: Vec3, d2: Vec3, tol: f64) -> Option<(f64, f64)> {
+    let w = o1 - o2;
+    let a = d1.dot(d1);
+    let b = d1.dot(d2);
+    let c = d2.dot(d2);
+    let d = d1.dot(w);
+    let e = d2.dot(w);
+    let denom = a * c - b * b;
+    if denom.abs() < 1e-12 {
+        return None;
+    }
+    let t1 = (b * e - c * d) / denom;
+    let t2 = (a * e - b * d) / denom;
+    let p1 = o1 + d1 * t1;
+    let p2 = o2 + d2 * t2;
+    if p1.distance(p2) <= tol {
+        Some((t1, t2))
+    } else {
+        None
+    }
+}
+
+// =============================================================================
+// Exact Per-Face DCEL UV Arrangement Splitter
+// =============================================================================
+
+#[derive(Debug, Clone)]
+struct CurveSeg {
+    curve: Curve3D,
+    t0: f64,
+    t1: f64,
+    p0: Vec3,
+    p1: Vec3,
+    uv0: Vec2,
+    uv1: Vec2,
+}
+
+#[derive(Debug, Clone)]
+struct SubFace {
+    surface: Surface,
+    same_sense: bool,
+    feature: FeatureTag,
+    /// Outer loop of exact 3D curve segments (CCW wrt outward normal).
+    outer: Vec<CurveSeg>,
+    /// Inner hole loops (CW wrt outward normal).
+    inners: Vec<Vec<CurveSeg>>,
+    /// Strictly interior sample point & outward normal.
+    interior_pt: Vec3,
+    interior_normal: Vec3,
+}
+
+/// Split face `fid` of `brep` by `cuts` into minimal trimmed `SubFace`s using a UV DCEL arrangement.
+fn split_face_into_subfaces(brep: &BRep, fid: FaceId, cuts: &[SsiCurve]) -> Vec<SubFace> {
+    let f = &brep.faces[fid.0];
+    let surf = &f.surface;
+
+    // Fast path: if no cuts intersect this face, preserve the exact original face untouched!
+    if cuts.is_empty() {
+        let mut outer = Vec::new();
+        for &oe in &brep.loops[f.outer_loop.0].edges {
+            outer.push(edge_to_curve_seg(brep, oe, surf));
+        }
+        let mut inners = Vec::new();
+        for &il in &f.inner_loops {
+            let mut h = Vec::new();
+            for &oe in &brep.loops[il.0].edges {
+                h.push(edge_to_curve_seg(brep, oe, surf));
+            }
+            inners.push(h);
+        }
+        let (u, v, pt) = brep.face_interior_sample(fid);
+        let normal = brep.face_normal(fid, u, v);
+        return vec![SubFace {
+            surface: surf.clone(),
+            same_sense: f.same_sense,
+            feature: f.feature.clone(),
+            outer,
+            inners,
+            interior_pt: pt,
+            interior_normal: normal,
+        }];
+    }
+
+    // Canonical UV sheet anchor from the face's outer loop
+    let (outer_uv_ref, inners_uv_ref) = brep.face_uv_polygons(fid, 0.03, 0.15);
+    let uv_ref_center = if outer_uv_ref.is_empty() {
+        Vec2::ZERO
+    } else {
+        outer_uv_ref.iter().copied().fold(Vec2::ZERO, |a, b| a + b) / (outer_uv_ref.len() as f64)
+    };
+    let u_per = surf.is_u_periodic();
+    let v_per = surf.is_v_periodic();
+
+    let project_on_sheet = |p: Vec3, near: Option<Vec2>| -> Vec2 {
+        let (mut u, mut v, _) = surf.project(p);
+        let anchor = near.unwrap_or(uv_ref_center);
+        if u_per.is_some() {
+            u = anchor.x + angle_diff(anchor.x, u);
+        }
+        if v_per.is_some() {
+            v = anchor.y + angle_diff(anchor.y, v);
+        }
+        Vec2::new(u, v)
+    };
+
+    // 1. Gather all raw curve segments (original face loops + cutting curves clipped to face)
+    let mut raw_curves: Vec<SsiCurve> = Vec::new();
+    for &oe in &brep.loops[f.outer_loop.0].edges {
+        let e = &brep.edges[oe.edge.0];
+        let (ta, tb) = if oe.forward {
+            (e.t_start, e.t_end)
+        } else {
+            (e.t_end, e.t_start)
+        };
+        raw_curves.push(SsiCurve::new(e.curve.clone(), ta, tb));
+    }
+    for &il in &f.inner_loops {
+        for &oe in &brep.loops[il.0].edges {
+            let e = &brep.edges[oe.edge.0];
+            let (ta, tb) = if oe.forward {
+                (e.t_start, e.t_end)
+            } else {
+                (e.t_end, e.t_start)
+            };
+            raw_curves.push(SsiCurve::new(e.curve.clone(), ta, tb));
+        }
+    }
+    for c in cuts {
+        // Only keep cutting curves that actually lie on this surface and overlap this face
+        let mid = c.curve.point(0.5 * (c.t0 + c.t1));
+        let (_, _, dist) = surf.project(mid);
+        if dist < 2e-3 && c.curve.arc_length(c.t0, c.t1) > 1e-5 {
+            raw_curves.push(c.clone());
+        }
+    }
+
+    // 2. Pairwise split EVERY curve at all intersections with EVERY other curve!
+    let mut split_params: Vec<Vec<f64>> = raw_curves.iter().map(|c| vec![c.t0, c.t1]).collect();
+    let n_raw = raw_curves.len();
+    for i in 0..n_raw {
+        for j in (i + 1)..n_raw {
+            let hits = intersect_curve_pair_3d(&raw_curves[i], &raw_curves[j], surf, 2e-3);
+            for (ti, tj) in hits {
+                split_params[i].push(ti);
+                split_params[j].push(tj);
+            }
+        }
+    }
+
+    // 3. Build deduplicated elementary curve segments lying inside or on the boundary of `fid`
+    let mut segs: Vec<CurveSeg> = Vec::new();
+    for (ci, rc) in raw_curves.iter().enumerate() {
+        let (lo, hi) = if rc.t0 <= rc.t1 {
+            (rc.t0, rc.t1)
+        } else {
+            (rc.t1, rc.t0)
+        };
+        let mut ts = split_params[ci].clone();
+        ts.retain(|&t| t >= lo - 1e-7 && t <= hi + 1e-7);
+        for t in &mut ts {
+            *t = t.clamp(lo, hi);
+        }
+        ts.sort_by(|x, y| x.total_cmp(y));
+        let mut uts: Vec<f64> = Vec::new();
+        for t in ts {
+            if uts.last().map_or(true, |&last| (t - last).abs() > 1e-6) {
+                uts.push(t);
+            }
+        }
+
+        for w in uts.windows(2) {
+            let (ta, tb) = (w[0], w[1]);
+            if rc.curve.arc_length(ta, tb) < 1e-5 {
+                continue;
+            }
+            let p0 = rc.curve.point(ta);
+            let p1 = rc.curve.point(tb);
+            let pm = rc.curve.point(0.5 * (ta + tb));
+
+            // Check segment midpoint lies inside or on boundary of original face `fid`
+            let (um, vm, dm) = surf.project(pm);
+            if dm > 2e-3 || brep.uv_in_face(fid, um, vm, 1e-3) < 0 {
+                continue;
+            }
+
+            // Deduplicate identical segments (either same direction or reversed!)
+            let dup = segs.iter().any(|s| {
+                let s_mid = s.curve.point(0.5 * (s.t0 + s.t1));
+                let same_pts = (s.p0.distance(p0) < 5e-4 && s.p1.distance(p1) < 5e-4)
+                    || (s.p0.distance(p1) < 5e-4 && s.p1.distance(p0) < 5e-4);
+                same_pts && s_mid.distance(pm) < 2e-3
+            });
+            if dup {
+                continue;
+            }
+
+            let uv_mid = project_on_sheet(pm, None);
+            let uv0 = project_on_sheet(p0, Some(uv_mid));
+            let uv1 = project_on_sheet(p1, Some(uv_mid));
+            segs.push(CurveSeg {
+                curve: rc.curve.clone(),
+                t0: ta,
+                t1: tb,
+                p0,
+                p1,
+                uv0,
+                uv1,
+            });
+        }
+    }
+
+    if segs.is_empty() {
+        return Vec::new();
+    }
+
+    // 4. Build UV DCEL planar graph from `segs`
+    let mut nodes_3d: Vec<Vec3> = Vec::new();
+    let mut nodes_uv: Vec<Vec2> = Vec::new();
+    let mut get_node = |p3: Vec3, uv: Vec2| -> usize {
+        for (i, &np) in nodes_3d.iter().enumerate() {
+            if np.distance(p3) < 5e-4 && nodes_uv[i].distance(uv) < 0.05 {
+                return i;
+            }
+        }
+        let id = nodes_3d.len();
+        nodes_3d.push(p3);
+        nodes_uv.push(uv);
+        id
+    };
+
+    #[derive(Clone)]
+    struct HalfEdge {
+        to: usize,
+        seg_idx: usize,
+        forward: bool,
+        start_angle: f64, // UV tangent angle leaving `from`
+        twin: usize,
+    }
+
+    let mut half_edges: Vec<HalfEdge> = Vec::new();
+    let mut outgoing: HashMap<usize, Vec<usize>> = HashMap::new();
+
+    for (si, seg) in segs.iter().enumerate() {
+        let u_node = get_node(seg.p0, seg.uv0);
+        let v_node = get_node(seg.p1, seg.uv1);
+        if u_node == v_node {
+            continue;
+        }
+        // Compute exact outgoing UV tangent at start (u -> v) and end (v -> u)
+        let ang_fwd = uv_tangent_angle(surf, seg, true, &project_on_sheet);
+        let ang_rev = uv_tangent_angle(surf, seg, false, &project_on_sheet);
+
+        let he0 = half_edges.len();
+        let he1 = he0 + 1;
+        half_edges.push(HalfEdge {
+            to: v_node,
+            seg_idx: si,
+            forward: true,
+            start_angle: ang_fwd,
+            twin: he1,
+        });
+        half_edges.push(HalfEdge {
+            to: u_node,
+            seg_idx: si,
+            forward: false,
+            start_angle: ang_rev,
+            twin: he0,
+        });
+        outgoing.entry(u_node).or_default().push(he0);
+        outgoing.entry(v_node).or_default().push(he1);
+    }
+
+    // Sort outgoing half-edges at every vertex CCW by `start_angle`
+    for list in outgoing.values_mut() {
+        list.sort_by(|&a, &b| half_edges[a].start_angle.total_cmp(&half_edges[b].start_angle));
+    }
+
+    // Trace minimal DCEL cycles: for half-edge `e` arriving at `v`, its twin `twin(e)` leaves `v`.
+    // The next half-edge along the minimal left-side face is the **previous** entry before `twin(e)` in CCW order!
+    let mut visited = vec![false; half_edges.len()];
+    let mut ccw_cycles: Vec<(f64, Vec<Vec2>, Vec<CurveSeg>)> = Vec::new();
+    let mut cw_cycles: Vec<(f64, Vec<Vec2>, Vec<CurveSeg>)> = Vec::new();
+
+    for start_he in 0..half_edges.len() {
+        if visited[start_he] {
+            continue;
+        }
+        let mut cur = start_he;
+        let mut cycle_hes = Vec::new();
+        let mut guard = half_edges.len() + 4;
+        let mut closed = false;
+        while guard > 0 {
+            guard -= 1;
+            if visited[cur] {
+                closed = cur == start_he;
+                break;
+            }
+            visited[cur] = true;
+            cycle_hes.push(cur);
+
+            let v = half_edges[cur].to;
+            let twin = half_edges[cur].twin;
+            let list = &outgoing[&v];
+            if list.len() < 2 {
+                break; // dangling edge
+            }
+            let pos = list.iter().position(|&h| h == twin).unwrap();
+            let next_pos = (pos + list.len() - 1) % list.len();
+            cur = list[next_pos];
+            if cur == start_he {
+                closed = true;
+                break;
+            }
+        }
+
+        if !closed || cycle_hes.len() < 2 {
+            continue;
+        }
+
+        // Convert cycle to oriented `CurveSeg`s and sampled UV polygon
+        let mut cyc_segs: Vec<CurveSeg> = Vec::with_capacity(cycle_hes.len());
+        let mut cyc_uv_poly: Vec<Vec2> = Vec::new();
+        for &hi in &cycle_hes {
+            let he = &half_edges[hi];
+            let base = &segs[he.seg_idx];
+            let oriented = if he.forward {
+                base.clone()
+            } else {
+                CurveSeg {
+                    curve: base.curve.clone(),
+                    t0: base.t1,
+                    t1: base.t0,
+                    p0: base.p1,
+                    p1: base.p0,
+                    uv0: base.uv1,
+                    uv1: base.uv0,
+                }
+            };
+            let pts = oriented.curve.sample_adaptive(oriented.t0, oriented.t1, 0.03, 0.2);
+            let mut prev_uv = oriented.uv0;
+            for (_, p3) in &pts[..pts.len().saturating_sub(1)] {
+                let uv = project_on_sheet(*p3, Some(prev_uv));
+                cyc_uv_poly.push(uv);
+                prev_uv = uv;
+            }
+            cyc_segs.push(oriented);
+        }
+
+        let area = polygon_area_2d(&cyc_uv_poly);
+        if area.abs() < 1e-7 {
+            continue;
+        }
+        if area > 0.0 {
+            ccw_cycles.push((area, cyc_uv_poly, cyc_segs));
+        } else {
+            cw_cycles.push((area.abs(), cyc_uv_poly, cyc_segs));
+        }
+    }
+
+    // Keep only CCW cycles whose interior lies inside original face `fid`
+    let mut valid_outers: Vec<(f64, Vec<Vec2>, Vec<CurveSeg>, Vec<Vec<CurveSeg>>)> = Vec::new();
+    for (area, poly, cyc_segs) in ccw_cycles {
+        let probe = interior_point_of_uv_poly(&poly, &[]);
+        // Verify probe lies inside original face's UV outer loop and outside original holes
+        if !outer_uv_ref.is_empty()
+            && point_in_polygon_2d(probe, &outer_uv_ref, 1e-5) >= 0
+            && inners_uv_ref
+                .iter()
+                .all(|h| point_in_polygon_2d(probe, h, 1e-5) <= 0)
+        {
+            valid_outers.push((area, poly, cyc_segs, Vec::new()));
+        }
+    }
+
+    // Nest CW hole cycles inside the smallest enclosing valid outer CCW cycle!
+    // Sort outers ascending by area so first enclosing outer is the tightest container!
+    valid_outers.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    for (h_area, h_poly, h_segs) in cw_cycles {
+        let h_probe = h_poly[0];
+        // Also check a second point slightly offset inside the hole or midpoint of edge
+        for (o_area, o_poly, _, o_holes) in &mut valid_outers {
+            if *o_area > h_area + 1e-6 && point_in_polygon_2d(h_probe, o_poly, 1e-5) > 0 {
+                o_holes.push(h_segs);
+                break;
+            }
+        }
+    }
+
+    // Convert each `(outer, holes)` into a `SubFace` oriented according to `f.same_sense`
+    let mut result = Vec::with_capacity(valid_outers.len());
+    for (_, o_poly, mut o_segs, mut h_list) in valid_outers {
+        // Compute a strictly interior sample point avoiding all inner holes!
+        let hole_polys: Vec<Vec<Vec2>> = h_list
+            .iter()
+            .map(|hs| sample_curve_segs_uv(hs, surf, &project_on_sheet))
+            .collect();
+        let probe_uv = interior_point_of_uv_poly(&o_poly, &hole_polys);
+        let pt = surf.point(probe_uv.x, probe_uv.y);
+        let mut n = surf.normal(probe_uv.x, probe_uv.y);
+        if !f.same_sense {
+            n = -n;
+            // Outer loop is CCW in UV (aligned with +surf.normal). For `!same_sense`,
+            // outward normal is `-surf.normal`, so reverse outer and holes!
+            reverse_curve_seg_loop(&mut o_segs);
+            for h in &mut h_list {
+                reverse_curve_seg_loop(h);
+            }
+        }
+        result.push(SubFace {
+            surface: surf.clone(),
+            same_sense: f.same_sense,
+            feature: f.feature.clone(),
+            outer: o_segs,
+            inners: h_list,
+            interior_pt: pt,
+            interior_normal: n,
+        });
+    }
+    result
+}
+
+fn edge_to_curve_seg(brep: &BRep, oe: OE, surf: &Surface) -> CurveSeg {
+    let e = &brep.edges[oe.edge.0];
+    let (t0, t1, p0, p1) = if oe.forward {
+        (
+            e.t_start,
+            e.t_end,
+            brep.vertices[e.start.0].point,
+            brep.vertices[e.end.0].point,
+        )
+    } else {
+        (
+            e.t_end,
+            e.t_start,
+            brep.vertices[e.end.0].point,
+            brep.vertices[e.start.0].point,
+        )
+    };
+    let (u0, v0, _) = surf.project(p0);
+    let (u1, v1, _) = surf.project(p1);
+    CurveSeg {
+        curve: e.curve.clone(),
+        t0,
+        t1,
+        p0,
+        p1,
+        uv0: Vec2::new(u0, v0),
+        uv1: Vec2::new(u1, v1),
+    }
+}
+
+fn reverse_curve_seg_loop(loop_segs: &mut Vec<CurveSeg>) {
+    loop_segs.reverse();
+    for s in loop_segs.iter_mut() {
+        std::mem::swap(&mut s.t0, &mut s.t1);
+        std::mem::swap(&mut s.p0, &mut s.p1);
+        std::mem::swap(&mut s.uv0, &mut s.uv1);
+    }
+}
+
+fn uv_tangent_angle<F: Fn(Vec3, Option<Vec2>) -> Vec2>(
+    _surf: &Surface,
+    seg: &CurveSeg,
+    forward: bool,
+    project_on_sheet: &F,
+) -> f64 {
+    let (t_base, uv_base, t_eps) = if forward {
+        (seg.t0, seg.uv0, seg.t0 + 0.01 * (seg.t1 - seg.t0))
+    } else {
+        (seg.t1, seg.uv1, seg.t1 + 0.01 * (seg.t0 - seg.t1))
+    };
+    let _ = t_base;
+    let p_eps = seg.curve.point(t_eps);
+    let uv_eps = project_on_sheet(p_eps, Some(uv_base));
+    let d = uv_eps - uv_base;
+    d.y.atan2(d.x)
+}
+
+fn sample_curve_segs_uv<F: Fn(Vec3, Option<Vec2>) -> Vec2>(
+    segs: &[CurveSeg],
+    _surf: &Surface,
+    project_on_sheet: &F,
+) -> Vec<Vec2> {
+    let mut out = Vec::new();
+    for s in segs {
+        let pts = s.curve.sample_adaptive(s.t0, s.t1, 0.04, 0.2);
+        let mut prev = s.uv0;
+        for (_, p3) in &pts[..pts.len().saturating_sub(1)] {
+            let uv = project_on_sheet(*p3, Some(prev));
+            out.push(uv);
+            prev = uv;
+        }
+    }
+    out
+}
+
+fn interior_point_of_uv_poly(outer: &[Vec2], holes: &[Vec<Vec2>]) -> Vec2 {
+    if outer.is_empty() {
+        return Vec2::ZERO;
+    }
+    let c = outer.iter().copied().fold(Vec2::ZERO, |a, b| a + b) / (outer.len() as f64);
+    let is_ok = |q: Vec2| -> bool {
+        point_in_polygon_2d(q, outer, 1e-6) > 0
+            && holes.iter().all(|h| point_in_polygon_2d(q, h, 1e-6) < 0)
+    };
+    if is_ok(c) {
+        return c;
+    }
+    let mut min_u = f64::INFINITY;
+    let mut max_u = f64::NEG_INFINITY;
+    let mut min_v = f64::INFINITY;
+    let mut max_v = f64::NEG_INFINITY;
+    for &p in outer {
+        min_u = min_u.min(p.x);
+        max_u = max_u.max(p.x);
+        min_v = min_v.min(p.y);
+        max_v = max_v.max(p.y);
+    }
+    let mut best = c;
+    let mut best_d = -1.0;
+    let n = 15;
+    for i in 1..n {
+        let u = min_u + (max_u - min_u) * (i as f64) / (n as f64);
+        for j in 1..n {
+            let v = min_v + (max_v - min_v) * (j as f64) / (n as f64);
+            let q = Vec2::new(u, v);
+            if is_ok(q) {
+                let mut md = f64::INFINITY;
+                for k in 0..outer.len() {
+                    md = md.min(kyrn_math::predicates::point_segment_distance_2d(
+                        q,
+                        outer[k],
+                        outer[(k + 1) % outer.len()],
+                    ));
+                }
+                for h in holes {
+                    for k in 0..h.len() {
+                        md = md.min(kyrn_math::predicates::point_segment_distance_2d(
+                            q,
+                            h[k],
+                            h[(k + 1) % h.len()],
+                        ));
+                    }
+                }
+                if md > best_d {
+                    best_d = md;
+                    best = q;
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Pairwise intersection of two curves lying on `surf`, returning `(t_a, t_b)` parameter pairs.
+fn intersect_curve_pair_3d(
+    a: &SsiCurve,
+    b: &SsiCurve,
+    surf: &Surface,
+    tol: f64,
+) -> Vec<(f64, f64)> {
+    let mut out = Vec::new();
+    // 1. Check endpoints of A on B and endpoints of B on A (handles collinear overlaps & T-contacts!)
+    for &ta in &[a.t0, a.t1] {
+        let p = a.curve.point(ta);
+        let (tb, _, d) = b.curve.project_in_range(p, b.t0, b.t1);
+        if d <= tol {
+            out.push((ta, tb));
+        }
+    }
+    for &tb in &[b.t0, b.t1] {
+        let p = b.curve.point(tb);
+        let (ta, _, d) = a.curve.project_in_range(p, a.t0, a.t1);
+        if d <= tol {
+            out.push((ta, tb));
+        }
+    }
+
+    // 2. Analytic intersections for Line/Circle pairs
+    match (&a.curve, &b.curve) {
+        (
+            Curve3D::Line {
+                origin: o1,
+                dir: d1,
+            },
+            Curve3D::Line {
+                origin: o2,
+                dir: d2,
+            },
+        ) => {
+            if let Some((t1, t2)) = closest_line_line(*o1, *d1, *o2, *d2, tol) {
+                out.push((t1, t2));
+            }
+        }
+        (
+            Curve3D::Line {
+                origin: o1,
+                dir: d1,
+            },
+            Curve3D::Circle { frame: cf, radius },
+        ) => {
+            let ol = cf.world_to_local(*o1);
+            let dl = cf.vector_to_local(*d1);
+            if dl.z.abs() < 1e-5 && ol.z.abs() < tol {
+                for (t1, pt2) in line_circle_2d(
+                    Vec2::new(ol.x, ol.y),
+                    Vec2::new(dl.x, dl.y),
+                    Vec2::ZERO,
+                    *radius,
+                ) {
+                    let pw = cf.point_2d(pt2.x, pt2.y);
+                    let (t2, _, _) = b.curve.project_in_range(pw, b.t0, b.t1);
+                    out.push((t1, t2));
+                }
+            }
+        }
+        (
+            Curve3D::Circle { frame: cf, radius },
+            Curve3D::Line {
+                origin: o2,
+                dir: d2,
+            },
+        ) => {
+            let ol = cf.world_to_local(*o2);
+            let dl = cf.vector_to_local(*d2);
+            if dl.z.abs() < 1e-5 && ol.z.abs() < tol {
+                for (t2, pt2) in line_circle_2d(
+                    Vec2::new(ol.x, ol.y),
+                    Vec2::new(dl.x, dl.y),
+                    Vec2::ZERO,
+                    *radius,
+                ) {
+                    let pw = cf.point_2d(pt2.x, pt2.y);
+                    let (t1, _, _) = a.curve.project_in_range(pw, a.t0, a.t1);
+                    out.push((t1, t2));
+                }
+            }
+        }
+        (
+            Curve3D::Circle {
+                frame: f1,
+                radius: r1,
+            },
+            Curve3D::Circle {
+                frame: f2,
+                radius: r2,
+            },
+        ) => {
+            if f1.z.cross(f2.z).norm() < 1e-5 && f1.signed_distance(f2.origin).abs() < tol {
+                let c2 = f1.project_2d(f2.origin);
+                for pt2 in circle_circle_2d(Vec2::ZERO, *r1, c2, *r2) {
+                    let pw = f1.point_2d(pt2.x, pt2.y);
+                    let (t1, _, _) = a.curve.project_in_range(pw, a.t0, a.t1);
+                    let (t2, _, _) = b.curve.project_in_range(pw, b.t0, b.t1);
+                    out.push((t1, t2));
+                }
+            }
+        }
+        _ => {
+            // General UV polyline intersection + 3D projection refinement (handles NURBS/Ellipse!)
+            let pa = a.curve.sample_adaptive(a.t0, a.t1, 0.05, 0.18);
+            let pb = b.curve.sample_adaptive(b.t0, b.t1, 0.05, 0.18);
+            let u_per = surf.is_u_periodic();
+            let to_uv = |pts: &[(f64, Vec3)]| -> Vec<(f64, Vec2)> {
+                let mut res = Vec::with_capacity(pts.len());
+                let mut prev: Option<Vec2> = None;
+                for &(t, p) in pts {
+                    let (mut u, v, _) = surf.project(p);
+                    if let (Some(_), Some(pr)) = (u_per, prev) {
+                        u = pr.x + angle_diff(pr.x, u);
+                    }
+                    let q = Vec2::new(u, v);
+                    prev = Some(q);
+                    res.push((t, q));
+                }
+                res
+            };
+            let uva = to_uv(&pa);
+            let uvb = to_uv(&pb);
+            for wa in uva.windows(2) {
+                for wb in uvb.windows(2) {
+                    if let Some((fa, fb, _)) =
+                        segments_intersect_2d(wa[0].1, wa[1].1, wb[0].1, wb[1].1, 1e-4)
+                    {
+                        let ta = wa[0].0 + (wa[1].0 - wa[0].0) * fa;
+                        let tb = wb[0].0 + (wb[1].0 - wb[0].0) * fb;
+                        let p_mid = a.curve.point(ta).lerp(b.curve.point(tb), 0.5);
+                        let (ta_ref, _, da) = a.curve.project_in_range(p_mid, a.t0, a.t1);
+                        let (tb_ref, _, db) = b.curve.project_in_range(p_mid, b.t0, b.t1);
+                        if da < tol * 2.0 && db < tol * 2.0 {
+                            out.push((ta_ref, tb_ref));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+// =============================================================================
+// Sub-Face Classification & Emission
+// =============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FaceRel {
+    Inside,
+    Outside,
+    CoincidentSame,
+    CoincidentOpp,
+}
+
+fn classify_subface(sf: &SubFace, other: &BRep) -> FaceRel {
+    let cls = other.classify_point(Some(SolidId(0)), sf.interior_pt, 1e-3);
+    match cls {
+        PointClass::Inside => FaceRel::Inside,
+        PointClass::Outside => FaceRel::Outside,
+        PointClass::OnBoundary => {
+            // Find the face of `other` containing `sf.interior_pt` and compare normals!
+            let fids = if !other.solids.is_empty() {
+                other.solid_faces(SolidId(0))
+            } else {
+                (0..other.faces.len()).map(FaceId).collect()
+            };
+            let mut best_dot = 0.0;
+            let mut best_dist = f64::INFINITY;
+            for fid in fids {
+                let (u, v, dist) = other.faces[fid.0].surface.project(sf.interior_pt);
+                if dist < best_dist && dist < 5e-3 && other.uv_in_face(fid, u, v, 5e-3) >= 0 {
+                    best_dist = dist;
+                    let n_other = other.face_normal(fid, u, v);
+                    best_dot = sf.interior_normal.dot(n_other);
+                }
+            }
+            if best_dot >= 0.0 {
+                FaceRel::CoincidentSame
+            } else {
+                FaceRel::CoincidentOpp
+            }
+        }
+    }
+}
+
+fn emit_subface(out: &mut BRep, sf: &SubFace, flip: bool) -> FaceId {
+    let tol = 5e-4;
+    let mut emit_loop = |segs: &[CurveSeg], is_outer: bool, rev: bool| {
+        let mut oes = Vec::with_capacity(segs.len());
+        if !rev {
+            for s in segs {
+                let v0 = out.add_vertex_dedup(s.p0, tol);
+                let v1 = out.add_vertex_dedup(s.p1, tol);
+                let oe = out.add_oriented_edge_dedup(v0, v1, s.curve.clone(), s.t0, s.t1, tol);
+                oes.push(oe);
+            }
+        } else {
+            for s in segs.iter().rev() {
+                let v0 = out.add_vertex_dedup(s.p1, tol);
+                let v1 = out.add_vertex_dedup(s.p0, tol);
+                let oe = out.add_oriented_edge_dedup(v0, v1, s.curve.clone(), s.t1, s.t0, tol);
+                oes.push(oe);
+            }
+        }
+        out.add_loop(oes, is_outer)
+    };
+
+    let outer_loop = emit_loop(&sf.outer, true, flip);
+    let inner_loops: Vec<_> = sf
+        .inners
+        .iter()
+        .map(|h| emit_loop(h, false, flip))
+        .collect();
+    let same_sense = if flip { !sf.same_sense } else { sf.same_sense };
+    out.add_face(
+        sf.surface.clone(),
+        outer_loop,
+        inner_loops,
+        same_sense,
+        sf.feature.clone(),
+    )
+}
+
+/// Split any edge that has another existing vertex lying strictly in its interior (eliminating
+/// any possible T-junctions across stitched faces!).
+fn resolve_t_junctions(brep: &mut BRep, tol: f64) {
+    let n_verts = brep.vertices.len();
+    let mut split_map: HashMap<usize, Vec<(f64, VertexId)>> = HashMap::new();
+
+    for ei in 0..brep.edges.len() {
+        let e = &brep.edges[ei];
+        let (lo, hi) = if e.t_start <= e.t_end {
+            (e.t_start, e.t_end)
+        } else {
+            (e.t_end, e.t_start)
+        };
+        let mut hits: Vec<(f64, VertexId)> = Vec::new();
+        for vi in 0..n_verts {
+            let vid = VertexId(vi);
+            if vid == e.start || vid == e.end {
+                continue;
+            }
+            let vp = brep.vertices[vi].point;
+            let (t, _, dist) = e.curve.project_in_range(vp, lo, hi);
+            if dist <= tol
+                && vp.distance(brep.vertices[e.start.0].point) > tol * 2.0
+                && vp.distance(brep.vertices[e.end.0].point) > tol * 2.0
+            {
+                hits.push((t, vid));
+            }
+        }
+        if !hits.is_empty() {
+            let ascending = e.t_end >= e.t_start;
+            if ascending {
+                hits.sort_by(|a, b| a.0.total_cmp(&b.0));
+            } else {
+                hits.sort_by(|a, b| b.0.total_cmp(&a.0));
+            }
+            split_map.insert(ei, hits);
+        }
+    }
+
+    if split_map.is_empty() {
+        return;
+    }
+
+    // Create replacement edge chains for every split edge
+    let mut replacements: HashMap<usize, Vec<OE>> = HashMap::new();
+    for (ei, hits) in split_map {
+        let orig = brep.edges[ei].clone();
+        let mut chain = Vec::with_capacity(hits.len() + 1);
+        let mut prev_v = orig.start;
+        let mut prev_t = orig.t_start;
+        for (t_mid, v_mid) in hits {
+            let oe = brep.add_oriented_edge_dedup(
+                prev_v,
+                v_mid,
+                orig.curve.clone(),
+                prev_t,
+                t_mid,
+                tol,
+            );
+            chain.push(oe);
+            prev_v = v_mid;
+            prev_t = t_mid;
+        }
+        let last = brep.add_oriented_edge_dedup(
+            prev_v,
+            orig.end,
+            orig.curve.clone(),
+            prev_t,
+            orig.t_end,
+            tol,
+        );
+        chain.push(last);
+        replacements.insert(ei, chain);
+    }
+
+    // Substitute into all loops preserving traversal orientation!
+    for lp in &mut brep.loops {
+        let mut new_edges = Vec::with_capacity(lp.edges.len());
+        for &oe in &lp.edges {
+            if let Some(chain) = replacements.get(&oe.edge.0) {
+                if oe.forward {
+                    new_edges.extend_from_slice(chain);
+                } else {
+                    for &c in chain.iter().rev() {
+                        new_edges.push(c.reversed());
+                    }
+                }
+            } else {
+                new_edges.push(oe);
+            }
+        }
+        lp.edges = new_edges;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::primitives::{make_box, make_cylinder};
+    use kyrn_math::Frame3;
+    use std::f64::consts::PI;
+
+    #[test]
+    fn test_boolean_box_minus_through_cylinder_hole() {
+        let plate = make_box(Frame3::WORLD, 60.0, 60.0, 12.0, true);
+        let drill = make_cylinder(
+            Frame3::from_origin_normal(Vec3::new(0.0, 0.0, -10.0), Vec3::Z),
+            10.0,
+            40.0,
+            false,
+        );
+        let res = subtract(&plate, &drill, "plate_with_bore");
+        let rep = res.validate(Some(SolidId(0)));
+        assert!(rep.valid, "Subtract through-hole invalid: {:?}", rep.issues);
+        assert_eq!(rep.genus, 1);
+        assert!(rep.watertight);
+
+        let mp = res.mass_properties(Some(SolidId(0)));
+        let exp = 60.0 * 60.0 * 12.0 - PI * 100.0 * 12.0;
+        let err = (mp.volume - exp).abs() / exp;
+        assert!(err < 1e-5, "vol err: {} (got {}, exp {})", err, mp.volume, exp);
+    }
+
+    #[test]
+    fn test_boolean_box_minus_blind_hole_and_boss_union() {
+        let base = make_box(Frame3::WORLD, 80.0, 80.0, 10.0, false);
+        // Blind pocket cylinder starting at z=4 going above z=10
+        let blind = make_cylinder(
+            Frame3::from_origin_normal(Vec3::new(40.0, 40.0, 4.0), Vec3::Z),
+            12.0,
+            15.0,
+            false,
+        );
+        let pocketed = subtract(&base, &blind, "pocketed");
+        let rep1 = pocketed.validate(Some(SolidId(0)));
+        assert!(rep1.valid, "Blind hole invalid: {:?}", rep1.issues);
+        assert_eq!(rep1.genus, 0);
+        let mp1 = pocketed.mass_properties(Some(SolidId(0)));
+        let exp1 = 80.0 * 80.0 * 10.0 - PI * 144.0 * 6.0;
+        assert!((mp1.volume - exp1).abs() / exp1 < 1e-5);
+
+        // Coplanar boss union sitting right on z = 10 top face (actually overlapping slightly or exact coplanar!)
+        let boss = make_cylinder(
+            Frame3::from_origin_normal(Vec3::new(40.0, 40.0, 10.0), Vec3::Z),
+            20.0,
+            15.0,
+            false,
+        );
+        let with_boss = union(&base, &boss, "base_with_coplanar_boss");
+        let rep2 = with_boss.validate(Some(SolidId(0)));
+        assert!(rep2.valid, "Coplanar boss union invalid: {:?}", rep2.issues);
+        let mp2 = with_boss.mass_properties(Some(SolidId(0)));
+        let exp2 = 80.0 * 80.0 * 10.0 + PI * 400.0 * 15.0;
+        assert!((mp2.volume - exp2).abs() / exp2 < 1e-5);
+    }
+
+    #[test]
+    fn test_boolean_coplanar_box_union_and_intersect() {
+        let a = make_box(Frame3::WORLD, 40.0, 40.0, 20.0, false);
+        let b = make_box(
+            Frame3::from_origin_normal(Vec3::new(20.0, 0.0, 0.0), Vec3::Z),
+            40.0,
+            20.0,
+            20.0,
+            false,
+        );
+        let u = union(&a, &b, "coplanar_l_union");
+        let ru = u.validate(Some(SolidId(0)));
+        assert!(ru.valid, "Coplanar box union invalid: {:?}", ru.issues);
+        let mu = u.mass_properties(Some(SolidId(0)));
+        let exp_u = 40.0 * 40.0 * 20.0 + 20.0 * 20.0 * 20.0;
+        assert!((mu.volume - exp_u).abs() / exp_u < 1e-6);
+
+        let inter = intersect(&a, &b, "coplanar_intersect");
+        let ri = inter.validate(Some(SolidId(0)));
+        assert!(ri.valid, "Coplanar box intersect invalid: {:?}", ri.issues);
+        let mi = inter.mass_properties(Some(SolidId(0)));
+        let exp_i = 20.0 * 20.0 * 20.0;
+        assert!((mi.volume - exp_i).abs() / exp_i < 1e-6);
+    }
+
+    #[test]
+    fn test_boolean_cross_drilled_cylinders_nurbs_intersection() {
+        // Vertical cylinder R=20, H=50 crossed by horizontal smaller bore R=8 along X!
+        let main_cyl = make_cylinder(Frame3::WORLD, 20.0, 50.0, true);
+        let cross_bore = make_cylinder(
+            Frame3::from_origin_normal(Vec3::new(-30.0, 0.0, 0.0), Vec3::X),
+            8.0,
+            60.0,
+            false,
+        );
+        let drilled = subtract(&main_cyl, &cross_bore, "cross_drilled");
+        let rep = drilled.validate(Some(SolidId(0)));
+        assert!(rep.valid, "Cross-drilled cylinders invalid: {:?}", rep.issues);
+        assert_eq!(rep.genus, 1);
+
+        // Exact Steinmetz-like volume of cylinder R=20 minus transverse bore r=8:
+        // V_removed = 4 * int_0^8 sqrt(20^2 - y^2) * 2*sqrt(8^2 - y^2) dy
+        let removed = kyrn_math::quadrature::integrate_composite_gl8(0.0, 8.0, 16, |y| {
+            8.0 * (400.0 - y * y).sqrt() * (64.0 - y * y).sqrt()
+        });
+        let exp = PI * 400.0 * 50.0 - removed;
+        let mp = drilled.mass_properties(Some(SolidId(0)));
+        let err = (mp.volume - exp).abs() / exp;
+        assert!(err < 1e-3, "cross-drill vol err {}: got {}, exp {}", err, mp.volume, exp);
+    }
+}

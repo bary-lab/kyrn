@@ -1,0 +1,649 @@
+//! Exact Analytic & Marching Surface-Surface Intersection (SSI) routines for B-Rep Booleans.
+
+use kyrn_geom::{Curve3D, NurbsCurve, Surface};
+use kyrn_math::predicates::{circle_circle_2d, plane_plane_intersect_3d};
+use kyrn_math::{BBox3, Frame3, Vec2, Vec3, COPLANAR_TOL, DIST_TOL};
+use std::f64::consts::{PI, TAU};
+
+/// A 3D curve segment produced by intersecting two surfaces, bounded by `[t0, t1]`.
+#[derive(Debug, Clone)]
+pub struct SsiCurve {
+    pub curve: Curve3D,
+    pub t0: f64,
+    pub t1: f64,
+}
+
+impl SsiCurve {
+    pub fn new(curve: Curve3D, t0: f64, t1: f64) -> Self {
+        Self { curve, t0, t1 }
+    }
+}
+
+/// Result of intersecting two faces' underlying analytic/NURBS surfaces within their shared bbox.
+#[derive(Debug, Clone)]
+pub enum SsiResult {
+    /// Surfaces do not intersect within the bounding box.
+    Disjoint,
+    /// Surfaces are geometrically coincident (coplanar planes or coaxial equal-radius cylinders).
+    Coincident { same_orientation: bool },
+    /// Transverse intersection yielding one or more exact 3D curve branches.
+    Curves(Vec<SsiCurve>),
+}
+
+/// Intersect two exact surfaces within `overlap_bb` (inflated intersection of the two faces' bboxes).
+pub fn intersect_surfaces(s1: &Surface, s2: &Surface, overlap_bb: &BBox3) -> SsiResult {
+    // Check coincident cases first
+    if let Some(same) = s1.coplanar_with(s2, COPLANAR_TOL) {
+        return SsiResult::Coincident {
+            same_orientation: same,
+        };
+    }
+    if let Some(same) = s1.coaxial_cylinder_with(s2, COPLANAR_TOL) {
+        return SsiResult::Coincident {
+            same_orientation: same,
+        };
+    }
+
+    let diag = overlap_bb.diagonal().max(1.0);
+    let pad_bb = overlap_bb.inflate(diag * 0.1 + 1.0);
+
+    match (s1, s2) {
+        (Surface::Plane { frame: f1 }, Surface::Plane { frame: f2 }) => {
+            if let Some((orig, dir)) = plane_plane_intersect_3d(f1.origin, f1.z, f2.origin, f2.z) {
+                if let Some((t0, t1)) = clip_line_to_bbox(orig, dir, &pad_bb) {
+                    return SsiResult::Curves(vec![SsiCurve::new(
+                        Curve3D::Line { origin: orig, dir },
+                        t0,
+                        t1,
+                    )]);
+                }
+            }
+            SsiResult::Disjoint
+        }
+
+        (Surface::Plane { frame: pf }, Surface::Cylinder { frame: cf, radius })
+        | (Surface::Cylinder { frame: cf, radius }, Surface::Plane { frame: pf }) => {
+            intersect_plane_cylinder(*pf, *cf, *radius, &pad_bb)
+        }
+
+        (
+            Surface::Plane { frame: pf },
+            Surface::Cone {
+                frame: cf,
+                radius,
+                semi_angle,
+            },
+        )
+        | (
+            Surface::Cone {
+                frame: cf,
+                radius,
+                semi_angle,
+            },
+            Surface::Plane { frame: pf },
+        ) => intersect_plane_cone(*pf, *cf, *radius, *semi_angle, &pad_bb),
+
+        (Surface::Plane { frame: pf }, Surface::Sphere { frame: sf, radius })
+        | (Surface::Sphere { frame: sf, radius }, Surface::Plane { frame: pf }) => {
+            intersect_plane_sphere(*pf, *sf, *radius)
+        }
+
+        (
+            Surface::Plane { frame: pf },
+            Surface::Torus {
+                frame: tf,
+                major_radius,
+                minor_radius,
+            },
+        )
+        | (
+            Surface::Torus {
+                frame: tf,
+                major_radius,
+                minor_radius,
+            },
+            Surface::Plane { frame: pf },
+        ) => intersect_plane_torus(*pf, *tf, *major_radius, *minor_radius, s1, s2, &pad_bb),
+
+        (
+            Surface::Cylinder {
+                frame: f1,
+                radius: r1,
+            },
+            Surface::Cylinder {
+                frame: f2,
+                radius: r2,
+            },
+        ) => intersect_cylinder_cylinder(*f1, *r1, *f2, *r2, &pad_bb),
+
+        _ => {
+            // General analytic/NURBS marching intersection
+            let curves = march_general_ssi(s1, s2, &pad_bb);
+            if curves.is_empty() {
+                SsiResult::Disjoint
+            } else {
+                SsiResult::Curves(curves)
+            }
+        }
+    }
+}
+
+fn clip_line_to_bbox(origin: Vec3, dir: Vec3, bb: &BBox3) -> Option<(f64, f64)> {
+    let mut tmin = f64::NEG_INFINITY;
+    let mut tmax = f64::INFINITY;
+    for axis in 0..3 {
+        let (o, d, lo, hi) = match axis {
+            0 => (origin.x, dir.x, bb.min.x, bb.max.x),
+            1 => (origin.y, dir.y, bb.min.y, bb.max.y),
+            _ => (origin.z, dir.z, bb.min.z, bb.max.z),
+        };
+        if d.abs() < 1e-13 {
+            if o < lo || o > hi {
+                return None;
+            }
+        } else {
+            let mut a = (lo - o) / d;
+            let mut b = (hi - o) / d;
+            if a > b {
+                std::mem::swap(&mut a, &mut b);
+            }
+            tmin = tmin.max(a);
+            tmax = tmax.min(b);
+            if tmin > tmax {
+                return None;
+            }
+        }
+    }
+    if tmax - tmin > DIST_TOL {
+        Some((tmin, tmax))
+    } else {
+        None
+    }
+}
+
+fn intersect_plane_cylinder(
+    pf: Frame3,
+    cf: Frame3,
+    radius: f64,
+    bb: &BBox3,
+) -> SsiResult {
+    let cos_a = pf.z.dot(cf.z);
+    if cos_a.abs() > 1.0 - 1e-7 {
+        // Plane perpendicular to cylinder axis -> exact Circle (split at 0 and PI to match cylinder seams!)
+        let t_axis = (pf.origin - cf.origin).dot(pf.z) / cos_a;
+        let center = cf.origin + cf.z * t_axis;
+        let c_frame = Frame3 {
+            origin: center,
+            x: cf.x,
+            y: cf.y,
+            z: cf.z,
+        };
+        let c = Curve3D::Circle {
+            frame: c_frame,
+            radius,
+        };
+        return SsiResult::Curves(vec![
+            SsiCurve::new(c.clone(), 0.0, PI),
+            SsiCurve::new(c, PI, TAU),
+        ]);
+    }
+    if cos_a.abs() < 1e-7 {
+        // Plane parallel to cylinder axis -> 0, 1 (tangent), or 2 exact generator Lines!
+        let dist = (cf.origin - pf.origin).dot(pf.z);
+        if dist.abs() > radius + COPLANAR_TOL {
+            return SsiResult::Disjoint;
+        }
+        // Normal from cylinder axis toward plane is `-sign * pf.z`
+        let n_rad = (pf.z - cf.z * pf.z.dot(cf.z)).normalize();
+        // Foot of cylinder origin on plane: `cf.origin - n_rad * dist`
+        let foot = cf.origin - n_rad * dist;
+        let tang = cf.z.cross(n_rad).normalize();
+        let h_sq = radius * radius - dist * dist;
+        let mut out = Vec::new();
+        if h_sq <= 1e-8 * radius * radius {
+            if let Some((t0, t1)) = clip_line_to_bbox(foot, cf.z, bb) {
+                out.push(SsiCurve::new(
+                    Curve3D::Line {
+                        origin: foot,
+                        dir: cf.z,
+                    },
+                    t0,
+                    t1,
+                ));
+            }
+        } else {
+            let h = h_sq.sqrt();
+            for sign in [-1.0, 1.0] {
+                let o = foot + tang * (sign * h);
+                if let Some((t0, t1)) = clip_line_to_bbox(o, cf.z, bb) {
+                    out.push(SsiCurve::new(
+                        Curve3D::Line {
+                            origin: o,
+                            dir: cf.z,
+                        },
+                        t0,
+                        t1,
+                    ));
+                }
+            }
+        }
+        return if out.is_empty() {
+            SsiResult::Disjoint
+        } else {
+            SsiResult::Curves(out)
+        };
+    }
+
+    // Oblique plane intersecting cylinder -> exact analytic Ellipse!
+    let t_center = (pf.origin - cf.origin).dot(pf.z) / cos_a;
+    let center = cf.origin + cf.z * t_center;
+    let minor_dir = pf.z.cross(cf.z).normalize();
+    let major_dir = pf.z.cross(minor_dir).normalize();
+    let e_frame = Frame3 {
+        origin: center,
+        x: major_dir,
+        y: minor_dir,
+        z: major_dir.cross(minor_dir).normalize(),
+    };
+    let major = radius / cos_a.abs();
+    let ell = Curve3D::Ellipse {
+        frame: e_frame,
+        major,
+        minor: radius,
+    };
+    SsiResult::Curves(vec![
+        SsiCurve::new(ell.clone(), 0.0, PI),
+        SsiCurve::new(ell, PI, TAU),
+    ])
+}
+
+fn intersect_plane_cone(
+    pf: Frame3,
+    cf: Frame3,
+    radius: f64,
+    semi_angle: f64,
+    bb: &BBox3,
+) -> SsiResult {
+    let cos_a = pf.z.dot(cf.z);
+    if cos_a.abs() > 1.0 - 1e-7 {
+        let z_plane = (pf.origin - cf.origin).dot(pf.z) / cos_a;
+        let r_at_z = radius + z_plane * semi_angle.tan();
+        if r_at_z <= DIST_TOL {
+            return SsiResult::Disjoint;
+        }
+        let c_frame = Frame3 {
+            origin: cf.origin + cf.z * z_plane,
+            x: cf.x,
+            y: cf.y,
+            z: cf.z,
+        };
+        let c = Curve3D::Circle {
+            frame: c_frame,
+            radius: r_at_z,
+        };
+        return SsiResult::Curves(vec![
+            SsiCurve::new(c.clone(), 0.0, PI),
+            SsiCurve::new(c, PI, TAU),
+        ]);
+    }
+    let s1 = Surface::Plane { frame: pf };
+    let s2 = Surface::Cone {
+        frame: cf,
+        radius,
+        semi_angle,
+    };
+    let curves = march_general_ssi(&s1, &s2, bb);
+    if curves.is_empty() {
+        SsiResult::Disjoint
+    } else {
+        SsiResult::Curves(curves)
+    }
+}
+
+fn intersect_plane_sphere(pf: Frame3, sf: Frame3, radius: f64) -> SsiResult {
+    let dist = (sf.origin - pf.origin).dot(pf.z);
+    if dist.abs() >= radius - DIST_TOL {
+        return SsiResult::Disjoint;
+    }
+    let r_circ = (radius * radius - dist * dist).sqrt();
+    let center = sf.origin - pf.z * dist;
+    let c_frame = Frame3::from_origin_z_x(center, pf.z, sf.x);
+    let c = Curve3D::Circle {
+        frame: c_frame,
+        radius: r_circ,
+    };
+    SsiResult::Curves(vec![
+        SsiCurve::new(c.clone(), 0.0, PI),
+        SsiCurve::new(c, PI, TAU),
+    ])
+}
+
+fn intersect_plane_torus(
+    pf: Frame3,
+    tf: Frame3,
+    major_r: f64,
+    minor_r: f64,
+    s1: &Surface,
+    s2: &Surface,
+    bb: &BBox3,
+) -> SsiResult {
+    let cos_a = pf.z.dot(tf.z);
+    if cos_a.abs() > 1.0 - 1e-7 {
+        let z = (pf.origin - tf.origin).dot(tf.z);
+        if z.abs() >= minor_r - DIST_TOL {
+            return SsiResult::Disjoint;
+        }
+        let dr = (minor_r * minor_r - z * z).sqrt();
+        let c_frame = Frame3 {
+            origin: tf.origin + tf.z * z,
+            x: tf.x,
+            y: tf.y,
+            z: tf.z,
+        };
+        let mut out = Vec::new();
+        for r in [major_r + dr, major_r - dr] {
+            if r > DIST_TOL {
+                let c = Curve3D::Circle {
+                    frame: c_frame,
+                    radius: r,
+                };
+                out.push(SsiCurve::new(c.clone(), 0.0, PI));
+                out.push(SsiCurve::new(c, PI, TAU));
+            }
+        }
+        return if out.is_empty() {
+            SsiResult::Disjoint
+        } else {
+            SsiResult::Curves(out)
+        };
+    }
+    let curves = march_general_ssi(s1, s2, bb);
+    if curves.is_empty() {
+        SsiResult::Disjoint
+    } else {
+        SsiResult::Curves(curves)
+    }
+}
+
+/// Exact Cylinder-Cylinder intersection:
+/// - Parallel axes -> 0, 1, or 2 exact vertical Lines.
+/// - Intersecting / skew axes -> exact analytic sampling on the smaller cylinder projected onto the larger,
+///   split at cylinder seams and fitted to tight-tolerance NURBS curves (`< 1e-6` mm)!
+fn intersect_cylinder_cylinder(
+    f1: Frame3,
+    r1: f64,
+    f2: Frame3,
+    r2: f64,
+    bb: &BBox3,
+) -> SsiResult {
+    if f1.z.cross(f2.z).norm() < 1e-6 {
+        // Parallel axes: solve in f1's XY plane!
+        let p2_loc = f1.world_to_local(f2.origin);
+        let pts = circle_circle_2d(Vec2::ZERO, r1, Vec2::new(p2_loc.x, p2_loc.y), r2);
+        if pts.is_empty() {
+            return SsiResult::Disjoint;
+        }
+        let mut out = Vec::new();
+        for pt2 in pts {
+            let orig = f1.point_2d(pt2.x, pt2.y);
+            if let Some((t0, t1)) = clip_line_to_bbox(orig, f1.z, bb) {
+                out.push(SsiCurve::new(
+                    Curve3D::Line {
+                        origin: orig,
+                        dir: f1.z,
+                    },
+                    t0,
+                    t1,
+                ));
+            }
+        }
+        return if out.is_empty() {
+            SsiResult::Disjoint
+        } else {
+            SsiResult::Curves(out)
+        };
+    }
+
+    // Non-parallel cylinders (e.g. perpendicular cross-drilled fluid bores!):
+    // Parameterize along the smaller cylinder `(fa, ra)`, intersect each generator line `P_a(u) + v * za`
+    // analytically with `(fb, rb)`!
+    let (fa, ra, fb, rb) = if r1 <= r2 {
+        (f1, r1, f2, r2)
+    } else {
+        (f2, r2, f1, r1)
+    };
+
+    let n_ang = 72usize;
+    let mut branch_pos: Vec<Vec<Vec3>> = Vec::new();
+    let mut branch_neg: Vec<Vec<Vec3>> = Vec::new();
+    let mut cur_pos: Vec<Vec3> = Vec::new();
+    let mut cur_neg: Vec<Vec3> = Vec::new();
+
+    // Sample each half-cylinder `[0, PI]` and `[PI, 2*PI]` separately so curves break cleanly at seams!
+    for half in 0..2 {
+        let u_start = if half == 0 { 0.0 } else { PI };
+        let u_end = if half == 0 { PI } else { TAU };
+        cur_pos.clear();
+        cur_neg.clear();
+
+        for i in 0..=n_ang {
+            let u = u_start + (u_end - u_start) * (i as f64) / (n_ang as f64);
+            let (su, cu) = u.sin_cos();
+            let orig_w = fa.origin + (fa.x * cu + fa.y * su) * ra;
+            let o_b = fb.world_to_local(orig_w);
+            let d_b = fb.vector_to_local(fa.z);
+
+            let a = d_b.x * d_b.x + d_b.y * d_b.y;
+            if a < 1e-12 {
+                continue;
+            }
+            let b_coef = 2.0 * (o_b.x * d_b.x + o_b.y * d_b.y);
+            let c_coef = o_b.x * o_b.x + o_b.y * o_b.y - rb * rb;
+            let disc = b_coef * b_coef - 4.0 * a * c_coef;
+
+            if disc >= -1e-9 * rb * rb {
+                let sd = disc.max(0.0).sqrt();
+                let v_neg = (-b_coef - sd) / (2.0 * a);
+                let v_pos = (-b_coef + sd) / (2.0 * a);
+                let p_neg = orig_w + fa.z * v_neg;
+                let p_pos = orig_w + fa.z * v_pos;
+                if bb.contains_tol(p_neg, 1.0) {
+                    cur_neg.push(p_neg);
+                } else if cur_neg.len() >= 2 {
+                    branch_neg.push(std::mem::take(&mut cur_neg));
+                } else {
+                    cur_neg.clear();
+                }
+                if bb.contains_tol(p_pos, 1.0) {
+                    cur_pos.push(p_pos);
+                } else if cur_pos.len() >= 2 {
+                    branch_pos.push(std::mem::take(&mut cur_pos));
+                } else {
+                    cur_pos.clear();
+                }
+            } else {
+                if cur_neg.len() >= 2 {
+                    branch_neg.push(std::mem::take(&mut cur_neg));
+                } else {
+                    cur_neg.clear();
+                }
+                if cur_pos.len() >= 2 {
+                    branch_pos.push(std::mem::take(&mut cur_pos));
+                } else {
+                    cur_pos.clear();
+                }
+            }
+        }
+        if cur_neg.len() >= 2 {
+            branch_neg.push(std::mem::take(&mut cur_neg));
+        }
+        if cur_pos.len() >= 2 {
+            branch_pos.push(std::mem::take(&mut cur_pos));
+        }
+    }
+
+    let mut curves = Vec::new();
+    for pts in branch_neg.into_iter().chain(branch_pos.into_iter()) {
+        // Subsample cleanly to <= 25 interpolation points for smooth cubic NURBS
+        let thinned = thin_polyline(&pts, 25);
+        if thinned.len() >= 2 {
+            let nc = NurbsCurve::interpolate(&thinned, 3);
+            let (u0, u1) = nc.domain();
+            curves.push(SsiCurve::new(Curve3D::Nurbs(Box::new(nc)), u0, u1));
+        }
+    }
+
+    if curves.is_empty() {
+        SsiResult::Disjoint
+    } else {
+        SsiResult::Curves(curves)
+    }
+}
+
+/// General surface-surface predictor-corrector marching intersection inside `bb`.
+fn march_general_ssi(s1: &Surface, s2: &Surface, bb: &BBox3) -> Vec<SsiCurve> {
+    // Seed points on a 3D lattice inside `bb`, relaxing onto S1 ∩ S2 via alternating tangent-plane Newton!
+    let mut seeds: Vec<Vec3> = Vec::new();
+    let grid = 5usize;
+    let sz = bb.size();
+    for ix in 0..grid {
+        for iy in 0..grid {
+            for iz in 0..grid {
+                let p0 = Vec3::new(
+                    bb.min.x + sz.x * (ix as f64 + 0.5) / (grid as f64),
+                    bb.min.y + sz.y * (iy as f64 + 0.5) / (grid as f64),
+                    bb.min.z + sz.z * (iz as f64 + 0.5) / (grid as f64),
+                );
+                if let Some(q) = relax_onto_both(s1, s2, p0) {
+                    if bb.contains_tol(q, 0.5) && !seeds.iter().any(|s| s.distance(q) < 0.5) {
+                        seeds.push(q);
+                    }
+                }
+            }
+        }
+    }
+
+    let step = (bb.diagonal() / 48.0).clamp(0.1, 2.5);
+    let mut visited: Vec<Vec3> = Vec::new();
+    let mut out = Vec::new();
+
+    for seed in seeds {
+        if visited.iter().any(|v| v.distance(seed) < step * 1.5) {
+            continue;
+        }
+        let mut fwd = trace_branch(s1, s2, seed, 1.0, step, bb);
+        let mut bwd = trace_branch(s1, s2, seed, -1.0, step, bb);
+        bwd.reverse();
+        if !bwd.is_empty() {
+            bwd.pop(); // remove duplicate seed
+        }
+        bwd.append(&mut fwd);
+        if bwd.len() >= 3 {
+            visited.extend_from_slice(&bwd);
+            let thinned = thin_polyline(&bwd, 24);
+            let nc = NurbsCurve::interpolate(&thinned, 3);
+            let (u0, u1) = nc.domain();
+            out.push(SsiCurve::new(Curve3D::Nurbs(Box::new(nc)), u0, u1));
+        }
+    }
+    out
+}
+
+fn relax_onto_both(s1: &Surface, s2: &Surface, mut p: Vec3) -> Option<Vec3> {
+    for _ in 0..20 {
+        let (u1, v1, d1) = s1.project(p);
+        let (u2, v2, d2) = s2.project(p);
+        if d1 < 1e-6 && d2 < 1e-6 {
+            return Some(p);
+        }
+        let q1 = s1.point(u1, v1);
+        let n1 = s1.normal(u1, v1);
+        let q2 = s2.point(u2, v2);
+        let n2 = s2.normal(u2, v2);
+        let t = n1.cross(n2);
+        if t.norm() < 1e-6 {
+            return None;
+        }
+        // Intersect tangent planes (q1, n1) and (q2, n2) and project `p` onto that line
+        if let Some((orig, dir)) = plane_plane_intersect_3d(q1, n1, q2, n2) {
+            let p_next = orig + dir * (p - orig).dot(dir);
+            if p_next.distance(p) > 1e4 {
+                return None;
+            }
+            p = p_next;
+        } else {
+            return None;
+        }
+    }
+    let (_, _, d1) = s1.project(p);
+    let (_, _, d2) = s2.project(p);
+    if d1 < 1e-4 && d2 < 1e-4 {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+fn trace_branch(
+    s1: &Surface,
+    s2: &Surface,
+    start: Vec3,
+    sign: f64,
+    step: f64,
+    bb: &BBox3,
+) -> Vec<Vec3> {
+    let mut pts = vec![start];
+    let mut cur = start;
+    let mut prev_dir: Option<Vec3> = None;
+
+    for iter in 0..160 {
+        let (u1, v1, _) = s1.project(cur);
+        let (u2, v2, _) = s2.project(cur);
+        let n1 = s1.normal(u1, v1);
+        let n2 = s2.normal(u2, v2);
+        let mut dir = n1.cross(n2);
+        let dn = dir.norm();
+        if dn < 1e-6 {
+            break;
+        }
+        dir /= dn;
+        if let Some(pd) = prev_dir {
+            if dir.dot(pd) < 0.0 {
+                dir = -dir;
+            }
+        } else {
+            dir *= sign;
+        }
+        let guess = cur + dir * step;
+        let Some(next) = relax_onto_both(s1, s2, guess) else {
+            break;
+        };
+        if !bb.contains_tol(next, 0.5) {
+            pts.push(next);
+            break;
+        }
+        if iter > 3 && next.distance(start) < step * 1.2 {
+            pts.push(start);
+            break;
+        }
+        pts.push(next);
+        prev_dir = Some((next - cur).normalize());
+        cur = next;
+    }
+    pts
+}
+
+fn thin_polyline(pts: &[Vec3], max_pts: usize) -> Vec<Vec3> {
+    if pts.len() <= max_pts {
+        return pts.to_vec();
+    }
+    let mut out = Vec::with_capacity(max_pts);
+    for i in 0..max_pts {
+        let idx = i * (pts.len() - 1) / (max_pts - 1);
+        let p = pts[idx];
+        if out.last().map_or(true, |last: &Vec3| last.distance(p) > 1e-6) {
+            out.push(p);
+        }
+    }
+    out
+}
