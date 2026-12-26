@@ -71,6 +71,7 @@ version = "0.1.0"
 dependencies = [
  "kyrn-brep",
  "kyrn-geom",
+ "kyrn-io",
  "kyrn-math",
 ]
 

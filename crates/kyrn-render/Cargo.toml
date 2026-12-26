@@ -8,6 +8,7 @@ license.workspace = true
 kyrn-math = { path = "../kyrn-math" }
 kyrn-geom = { path = "../kyrn-geom" }
 kyrn-brep = { path = "../kyrn-brep" }
+kyrn-io = { path = "../kyrn-io" }
 
 [lints]
 workspace = true

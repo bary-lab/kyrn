@@ -68,3 +68,9 @@ Tracking every autonomous local milestone (`v0.1.0` → `v1.0.0` → `v2.0.0` �
 ## v0.10.0 — Analytic HLR 2D DXF & 4-View ISO Engineering Drawing SVG (`kyrn-io`)
 - **Deliverables:** `drawing.rs` implementing exact B-Rep edge projection + analytic cylinder/cone silhouette generators + analytic B-Rep ray-cast Hidden-Line Removal (`project_brep_hlr`), true 2D AutoCAD DXF (`export_dxf` emitting real `LINE`, `CIRCLE`, `ARC`, `CENTER` crosshairs, `VISIBLE`/`HIDDEN`/`DIM` layers, real `Ø` & tolerance callouts), and publication-grade 4-View ISO Engineering Drawing SVG (`export_svg_4view`: Third-Angle Top/Front/Right + Shaded Isometric + ISO Title Block + overall/hole dimensions & ISO 2768-mK tolerances).
 - **Checks:** `RUSTFLAGS="-D warnings" cargo test -p kyrn-io` — all STEP, STL, 3MF, GLB, DXF, and 4-View SVG tests passed.
+
+## v0.11.0 — Pure-Rust PBR Studio & B-Rep Feature-Edge PNG Renderer (`kyrn-render`)
+- **Deliverables:**
+  - `png.rs`: Zero-dependency RFC-2083 8-bit RGB PNG encoder using Sub scanline filtering + RFC-1950 zlib DEFLATE.
+  - `renderer.rs`: 2×2 SSAA software PBR renderer (Cook-Torrance GGX microfacet specular, 3-point softbox lighting, machined Aluminum/Steel/Titanium/AnodizedBlue/Brass presets, screen-space cavity AO, floor contact shadow & mm grid, depth-tested B-Rep feature-edge overlay distinguishing sharp creases from $G^1$ fillet tangent boundaries, arbitrary cutaway section planes, and 2×2 1600×1200 inspection quad-sheets with bitmap HUD labels).
+- **Checks:** `RUSTFLAGS="-D warnings" cargo test -p kyrn-render` — valid PNG rendering test passed.
