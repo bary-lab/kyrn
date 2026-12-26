@@ -26,3 +26,7 @@ Tracking every autonomous local milestone (`v0.1.0` → `v1.0.0` → `v2.0.0` �
 ## v0.1.0 — Foundation & `kyrn-math`
 - **Deliverables:** `COMPETITOR_ANALYSIS.md` (11 competitors audited), Cargo workspace (9 zero-dependency pure-Rust crates, `unsafe_code = "forbid"`), `kyrn-math` (Vec2/3/4, Mat3/4 + Jacobi symmetric eigensolver, Frame3, Transform, BBox2/3, 2D/3D predicates, Gaussian elimination + Levenberg-Marquardt solver, 8-pt Gauss-Legendre quadrature).
 - **Checks:** `RUSTFLAGS="-D warnings" cargo test -p kyrn-math` — 5/5 passed (0.3s build).
+
+## v0.2.0 — Exact Analytic Curves, Surfaces & Rational NURBS (`kyrn-geom`)
+- **Deliverables:** Piegl & Tiller B-spline basis/derivatives (`find_span`, `basis_funs`, `ders_basis_funs`), rational `NurbsCurve` (exact rational quadratic arcs, chord-length cubic interpolation, Boehm knot insertion, Gauss-Legendre arc length, Newton point inversion), rational `NurbsSurface` (bilinear, ruled, $C^2$ multi-section loft skinning, Gauss-Newton projection), `Curve3D` (`Line`, `Circle`, `Ellipse`, `Nurbs`) with curvature-adaptive sampling, `Surface` (`Plane`, `Cylinder`, `Cone`, `Sphere`, `Torus`, `Extruded`, `Revolved`, `Nurbs`) in exact ISO 10303-42 STEP parameterization with analytic ray-surface intersection.
+- **Checks:** `RUSTFLAGS="-D warnings" cargo test -p kyrn-math -p kyrn-geom` — all tests passed.
