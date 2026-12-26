@@ -1875,4 +1875,89 @@ mod tests {
             exp2
         );
     }
+
+    #[test]
+    fn test_boolean_exact_quadric_ssi_sphere_napkin_ring_cone_and_torus() {
+        use crate::primitives::{make_cone, make_sphere, make_torus};
+
+        // 1. Sphere (R=20) minus coaxial Cylinder (r=10) -> classic Napkin Ring!
+        // Exact analytical volume = (4/3)*PI*(R^2 - r^2)^(3/2) = (4/3)*PI*(300)^(3/2)!
+        let sph = make_sphere(Frame3::WORLD, 20.0);
+        let drill = make_cylinder(
+            Frame3::from_origin_normal(Vec3::new(0.0, 0.0, -30.0), Vec3::Z),
+            10.0,
+            60.0,
+            false,
+        );
+        let napkin = subtract(&sph, &drill, "napkin_ring");
+        let rn = napkin.validate(Some(SolidId(0)));
+        assert!(rn.valid, "Sphere-Cylinder napkin ring invalid: {:?}", rn.issues);
+        assert_eq!(rn.genus, 1);
+        let exp_napkin = (4.0 / 3.0) * PI * (300.0_f64).powf(1.5);
+        let mp_n = napkin.mass_properties(Some(SolidId(0)));
+        assert!(
+            (mp_n.volume - exp_napkin).abs() / exp_napkin < 5e-4,
+            "Napkin ring vol mismatch: got {}, exp {}",
+            mp_n.volume,
+            exp_napkin
+        );
+
+        // 2. Sphere (R=18 at z=0) U Sphere (R=18 at z=16) -> exact double-sphere union!
+        // Overlap lens = 2 * (PI/3) * h^2 * (3R - h), where h = R - d/2 = 18 - 8 = 10
+        let s1 = make_sphere(Frame3::WORLD, 18.0);
+        let s2 = make_sphere(
+            Frame3::from_origin_normal(Vec3::new(0.0, 0.0, 16.0), Vec3::Z),
+            18.0,
+        );
+        let peanut = union(&s1, &s2, "sphere_union");
+        let rp = peanut.validate(Some(SolidId(0)));
+        assert!(rp.valid, "Sphere-Sphere union invalid: {:?}", rp.issues);
+        let h_cap = 10.0_f64;
+        let v_lens = 2.0 * (PI / 3.0) * h_cap * h_cap * (3.0 * 18.0 - h_cap);
+        let exp_p = 2.0 * (4.0 / 3.0) * PI * 18.0_f64.powi(3) - v_lens;
+        let mp_p = peanut.mass_properties(Some(SolidId(0)));
+        assert!(
+            (mp_p.volume - exp_p).abs() / exp_p < 5e-4,
+            "Sphere-Sphere union vol mismatch: got {}, exp {}",
+            mp_p.volume,
+            exp_p
+        );
+
+        // 3. Conical Frustum (r1=24 -> r2=10, h=30) bored coaxially by r=14 cylinder (coaxial Cyl ∩ Cone!)
+        // Cylinder punches from bottom up through cone wall at r=14 (z = (24-14)/(14/30) = 150/7)
+        let cone = make_cone(Frame3::WORLD, 24.0, 10.0, 30.0);
+        let c_bore = make_cylinder(
+            Frame3::from_origin_normal(Vec3::new(0.0, 0.0, -5.0), Vec3::Z),
+            14.0,
+            40.0,
+            false,
+        );
+        let cone_ring = subtract(&cone, &c_bore, "cone_minus_cyl");
+        let rcr = cone_ring.validate(Some(SolidId(0)));
+        assert!(rcr.valid, "Coaxial Cone-Cylinder invalid: {:?}", rcr.issues);
+        assert_eq!(rcr.genus, 1);
+        let z_hit = 30.0 * (24.0 - 14.0) / (24.0 - 10.0);
+        let v_lower_frustum = (PI * z_hit / 3.0) * (24.0 * 24.0 + 24.0 * 14.0 + 14.0 * 14.0);
+        let exp_cr = v_lower_frustum - PI * 14.0 * 14.0 * z_hit;
+        let mp_cr = cone_ring.mass_properties(Some(SolidId(0)));
+        assert!(
+            (mp_cr.volume - exp_cr).abs() / exp_cr < 5e-4,
+            "Coaxial Cone-Cyl vol mismatch: got {}, exp {}",
+            mp_cr.volume,
+            exp_cr
+        );
+
+        // 4. Coaxial Torus (R=24, r=6) minus coaxial Cylinder (r=22) -> outer torus ring!
+        let tor = make_torus(Frame3::WORLD, 24.0, 6.0);
+        let t_cut = make_cylinder(
+            Frame3::from_origin_normal(Vec3::new(0.0, 0.0, -15.0), Vec3::Z),
+            22.0,
+            30.0,
+            false,
+        );
+        let t_ring = subtract(&tor, &t_cut, "torus_cyl_trim");
+        let rtr = t_ring.validate(Some(SolidId(0)));
+        assert!(rtr.valid, "Coaxial Torus-Cylinder invalid: {:?}", rtr.issues);
+        assert_eq!(rtr.genus, 1);
+    }
 }

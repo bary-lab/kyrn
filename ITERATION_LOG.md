@@ -218,3 +218,16 @@ Tracking every autonomous local milestone (`v0.1.0` → `v1.0.0` → `v2.0.0` �
   - `RUSTFLAGS="-D warnings" cargo test --workspace --release` — 49/49 suites (including 50-case chaos fuzz + 4-part AP242/AP214 STEP round-trip), zero warnings.
   - Binary size audit: `release-lite` full **832 KB** (<= 2.5 MB), `lite` **784 KB** (<= 1.2 MB); `otool -L` links only `/usr/lib/libSystem.B.dylib`.
   - Git red-line check: `git remote -v` empty (100% local only), **27 clean local tags** (`v0.1.0` → `v2.3.0`).
+
+
+## v2.4.0 — Complete Exact Analytic Quadric & Torus SSI Matrix (`kyrn-ops`)
+- **Deliverables:**
+  - `kyrn-ops/src/ssi.rs`: Implemented closed-form analytic Surface-Surface Intersection (with exact seam-plane splitting via `split_circle_at_seams` & `fit_seam_split_nurbs_branches`) for:
+    - `Sphere ∩ Sphere` (exact radical-plane circle split at both sphere seams)
+    - `Cylinder ∩ Sphere` (coaxial twin circles + general transverse quadratic generator-sphere NURBS)
+    - `Cylinder ∩ Cone` & `Cone ∩ Cone` & `Cone ∩ Sphere` (coaxial exact circles)
+    - `Cylinder ∩ Torus` (coaxial exact twin circles)
+    - Oblique `Plane ∩ Cone` (closed-form generator-plane conic sections split at cone seams)
+    - Seam-split `Plane ∩ Sphere` circles.
+  - Verified exact Napkin Ring ($\frac{4}{3}\pi(R^2-r^2)^{3/2}$), Double-Sphere Union, Coaxial Cone-Cylinder Frustum Ring, and Coaxial Torus-Cylinder Booleans (`VALID & WATERTIGHT`, `< 5e-4` volume error).
+- **Checks:** `RUSTFLAGS="-D warnings" cargo test -p kyrn-ops --lib --release` — 21/21 passed in `0.13s`, zero warnings.

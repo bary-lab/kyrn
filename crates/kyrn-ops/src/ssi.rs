@@ -116,6 +116,120 @@ pub fn intersect_surfaces(s1: &Surface, s2: &Surface, overlap_bb: &BBox3) -> Ssi
             },
         ) => intersect_cylinder_cylinder(*f1, *r1, *f2, *r2, &pad_bb),
 
+        (
+            Surface::Sphere {
+                frame: f1,
+                radius: r1,
+            },
+            Surface::Sphere {
+                frame: f2,
+                radius: r2,
+            },
+        ) => intersect_sphere_sphere(*f1, *r1, *f2, *r2),
+
+        (
+            Surface::Cylinder {
+                frame: cf,
+                radius: cr,
+            },
+            Surface::Sphere {
+                frame: sf,
+                radius: sr,
+            },
+        )
+        | (
+            Surface::Sphere {
+                frame: sf,
+                radius: sr,
+            },
+            Surface::Cylinder {
+                frame: cf,
+                radius: cr,
+            },
+        ) => intersect_cylinder_sphere(*cf, *cr, *sf, *sr, &pad_bb),
+
+        (
+            Surface::Cylinder {
+                frame: cf,
+                radius: cr,
+            },
+            Surface::Cone {
+                frame: kf,
+                radius: kr,
+                semi_angle,
+            },
+        )
+        | (
+            Surface::Cone {
+                frame: kf,
+                radius: kr,
+                semi_angle,
+            },
+            Surface::Cylinder {
+                frame: cf,
+                radius: cr,
+            },
+        ) => intersect_cylinder_cone(*cf, *cr, *kf, *kr, *semi_angle, &pad_bb),
+
+        (
+            Surface::Cone {
+                frame: f1,
+                radius: r1,
+                semi_angle: a1,
+            },
+            Surface::Cone {
+                frame: f2,
+                radius: r2,
+                semi_angle: a2,
+            },
+        ) => intersect_cone_cone(*f1, *r1, *a1, *f2, *r2, *a2, s1, s2, &pad_bb),
+
+        (
+            Surface::Cone {
+                frame: kf,
+                radius: kr,
+                semi_angle,
+            },
+            Surface::Sphere {
+                frame: sf,
+                radius: sr,
+            },
+        )
+        | (
+            Surface::Sphere {
+                frame: sf,
+                radius: sr,
+            },
+            Surface::Cone {
+                frame: kf,
+                radius: kr,
+                semi_angle,
+            },
+        ) => intersect_cone_sphere(*kf, *kr, *semi_angle, *sf, *sr, s1, s2, &pad_bb),
+
+        (
+            Surface::Cylinder {
+                frame: cf,
+                radius: cr,
+            },
+            Surface::Torus {
+                frame: tf,
+                major_radius,
+                minor_radius,
+            },
+        )
+        | (
+            Surface::Torus {
+                frame: tf,
+                major_radius,
+                minor_radius,
+            },
+            Surface::Cylinder {
+                frame: cf,
+                radius: cr,
+            },
+        ) => intersect_cylinder_torus(*cf, *cr, *tf, *major_radius, *minor_radius, s1, s2, &pad_bb),
+
         _ => {
             // Fast convex-hull Plane-vs-NURBS separation test: if all NURBS control points lie
             // strictly on one side (or only touch the plane at boundary z), no interior transverse SSI!
@@ -314,22 +428,55 @@ fn intersect_plane_cone(
             y: cf.y,
             z: cf.z,
         };
-        let c = Curve3D::Circle {
-            frame: c_frame,
-            radius: r_at_z,
-        };
-        return SsiResult::Curves(vec![
-            SsiCurve::new(c.clone(), 0.0, PI),
-            SsiCurve::new(c, PI, TAU),
-        ]);
+        return SsiResult::Curves(split_circle_at_seams(c_frame, r_at_z, &[cf.y]));
     }
-    let s1 = Surface::Plane { frame: pf };
-    let s2 = Surface::Cone {
-        frame: cf,
-        radius,
-        semi_angle,
-    };
-    let curves = march_general_ssi(&s1, &s2, bb);
+
+    // Closed-form generator-plane intersection for ANY oblique plane intersecting a cone
+    // (handles ellipse, parabola, and hyperbola branches split cleanly at cone seams u=0, PI!).
+    let (sa, ca) = semi_angle.sin_cos();
+    let n_ang = 64usize;
+    let mut curves = Vec::new();
+    for half in 0..2 {
+        let u0 = if half == 0 { 0.0 } else { PI };
+        let u1 = if half == 0 { PI } else { TAU };
+        let mut branch: Vec<Vec3> = Vec::new();
+        for i in 0..=n_ang {
+            let u = u0 + (u1 - u0) * (i as f64) / (n_ang as f64);
+            let (su, cu) = u.sin_cos();
+            let rad = cf.x * cu + cf.y * su;
+            let gen_o = cf.origin + rad * radius;
+            let gen_d = rad * sa + cf.z * ca;
+            let denom = gen_d.dot(pf.z);
+            if denom.abs() > 1e-8 {
+                let v = (pf.origin - gen_o).dot(pf.z) / denom;
+                let r_here = radius + v * sa;
+                if r_here > DIST_TOL {
+                    let p = gen_o + gen_d * v;
+                    if bb.contains_tol(p, 1.0) {
+                        branch.push(p);
+                        continue;
+                    }
+                }
+            }
+            if branch.len() >= 2 {
+                let thinned = thin_polyline(&branch, 25);
+                if thinned.len() >= 2 {
+                    let nc = NurbsCurve::interpolate(&thinned, 3);
+                    let (a, b) = nc.domain();
+                    curves.push(SsiCurve::new(Curve3D::Nurbs(Box::new(nc)), a, b));
+                }
+            }
+            branch.clear();
+        }
+        if branch.len() >= 2 {
+            let thinned = thin_polyline(&branch, 25);
+            if thinned.len() >= 2 {
+                let nc = NurbsCurve::interpolate(&thinned, 3);
+                let (a, b) = nc.domain();
+                curves.push(SsiCurve::new(Curve3D::Nurbs(Box::new(nc)), a, b));
+            }
+        }
+    }
     if curves.is_empty() {
         SsiResult::Disjoint
     } else {
@@ -345,14 +492,412 @@ fn intersect_plane_sphere(pf: Frame3, sf: Frame3, radius: f64) -> SsiResult {
     let r_circ = (radius * radius - dist * dist).sqrt();
     let center = sf.origin - pf.z * dist;
     let c_frame = Frame3::from_origin_z_x(center, pf.z, sf.x);
+    SsiResult::Curves(split_circle_at_seams(c_frame, r_circ, &[sf.y]))
+}
+
+/// Split a full 3D circle `(c_frame, radius)` into consecutive arcs broken cleanly at EVERY seam
+/// plane `(origin_i, seam_normal_i)` passing through the circle's center (plus canonical 0 & PI).
+fn split_circle_at_seams(c_frame: Frame3, radius: f64, seam_normals: &[Vec3]) -> Vec<SsiCurve> {
+    let mut angles: Vec<f64> = vec![0.0, PI];
+    for &sn in seam_normals {
+        // Points on circle where `(c_frame.x * cos(t) + c_frame.y * sin(t)) · sn == 0`
+        let a = c_frame.x.dot(sn);
+        let b = c_frame.y.dot(sn);
+        if a.hypot(b) > 1e-7 {
+            let t = (-a).atan2(b).rem_euclid(PI);
+            angles.push(t);
+            angles.push(t + PI);
+        }
+    }
+    for a in &mut angles {
+        *a = a.rem_euclid(TAU);
+    }
+    angles.sort_by(|x, y| x.total_cmp(y));
+    let mut uniq: Vec<f64> = Vec::new();
+    for a in angles {
+        if uniq.last().map_or(true, |&last| (a - last).abs() > 1e-5) {
+            uniq.push(a);
+        }
+    }
+    if uniq.len() >= 2 && (TAU - (uniq.last().unwrap() - uniq[0])).abs() < 1e-5 {
+        uniq.pop();
+    }
     let c = Curve3D::Circle {
         frame: c_frame,
-        radius: r_circ,
+        radius,
     };
-    SsiResult::Curves(vec![
-        SsiCurve::new(c.clone(), 0.0, PI),
-        SsiCurve::new(c, PI, TAU),
-    ])
+    let mut out = Vec::with_capacity(uniq.len());
+    for i in 0..uniq.len() {
+        let t0 = uniq[i];
+        let t1 = if i + 1 < uniq.len() {
+            uniq[i + 1]
+        } else {
+            uniq[0] + TAU
+        };
+        if (t1 - t0).abs() > 1e-5 {
+            out.push(SsiCurve::new(c.clone(), t0, t1));
+        }
+    }
+    out
+}
+
+/// Exact closed-form Sphere-Sphere intersection -> Circle split at BOTH spheres' seam planes!
+fn intersect_sphere_sphere(f1: Frame3, r1: f64, f2: Frame3, r2: f64) -> SsiResult {
+    let dv = f2.origin - f1.origin;
+    let d = dv.norm();
+    if d < COPLANAR_TOL {
+        if (r1 - r2).abs() < COPLANAR_TOL {
+            return SsiResult::Coincident {
+                same_orientation: true,
+            };
+        }
+        return SsiResult::Disjoint;
+    }
+    if d >= r1 + r2 - DIST_TOL || d <= (r1 - r2).abs() + DIST_TOL {
+        return SsiResult::Disjoint;
+    }
+    let u = dv / d;
+    let a = (r1 * r1 - r2 * r2 + d * d) / (2.0 * d);
+    let h_sq = r1 * r1 - a * a;
+    if h_sq <= DIST_TOL * DIST_TOL {
+        return SsiResult::Disjoint;
+    }
+    let h = h_sq.sqrt();
+    let center = f1.origin + u * a;
+    let c_frame = Frame3::from_origin_z_x(center, u, f1.x);
+    SsiResult::Curves(split_circle_at_seams(c_frame, h, &[f1.y, f2.y]))
+}
+
+/// Exact Cylinder-Sphere intersection:
+/// - Coaxial -> 0, 1, or 2 exact Circles split at seams!
+/// - General transverse/off-axis -> exact analytic generator-sphere quadratic split at cylinder & sphere seams!
+fn intersect_cylinder_sphere(
+    cf: Frame3,
+    cr: f64,
+    sf: Frame3,
+    sr: f64,
+    bb: &BBox3,
+) -> SsiResult {
+    let s_loc = cf.world_to_local(sf.origin);
+    let rad_off = s_loc.x.hypot(s_loc.y);
+    if rad_off < COPLANAR_TOL {
+        // Coaxial cylinder & sphere!
+        if cr >= sr - DIST_TOL {
+            return SsiResult::Disjoint;
+        }
+        let h = (sr * sr - cr * cr).sqrt();
+        let mut out = Vec::new();
+        for sign in [-1.0, 1.0] {
+            let z = s_loc.z + sign * h;
+            let c_frame = Frame3 {
+                origin: cf.origin + cf.z * z,
+                ..cf
+            };
+            out.extend(split_circle_at_seams(c_frame, cr, &[cf.y, sf.y]));
+        }
+        return SsiResult::Curves(out);
+    }
+    if rad_off >= cr + sr - DIST_TOL {
+        return SsiResult::Disjoint;
+    }
+
+    // General off-axis / transverse Cylinder ∩ Sphere: intersect each cylinder generator with sphere!
+    let n_ang = 72usize;
+    let mut branches: Vec<Vec<Vec3>> = Vec::new();
+    for half in 0..2 {
+        let u0 = if half == 0 { 0.0 } else { PI };
+        let u1 = if half == 0 { PI } else { TAU };
+        let mut cur_neg: Vec<Vec3> = Vec::new();
+        let mut cur_pos: Vec<Vec3> = Vec::new();
+        for i in 0..=n_ang {
+            let u = u0 + (u1 - u0) * (i as f64) / (n_ang as f64);
+            let (su, cu) = u.sin_cos();
+            let orig_w = cf.origin + (cf.x * cu + cf.y * su) * cr;
+            let oc = orig_w - sf.origin;
+            let b_c = oc.dot(cf.z);
+            let c_c = oc.norm_sq() - sr * sr;
+            let disc = b_c * b_c - c_c;
+            if disc >= -1e-9 * sr * sr {
+                let sd = disc.max(0.0).sqrt();
+                let p_neg = orig_w + cf.z * (-b_c - sd);
+                let p_pos = orig_w + cf.z * (-b_c + sd);
+                if bb.contains_tol(p_neg, 1.0) {
+                    cur_neg.push(p_neg);
+                } else {
+                    if cur_neg.len() >= 2 {
+                        branches.push(std::mem::take(&mut cur_neg));
+                    }
+                    cur_neg.clear();
+                }
+                if bb.contains_tol(p_pos, 1.0) {
+                    cur_pos.push(p_pos);
+                } else {
+                    if cur_pos.len() >= 2 {
+                        branches.push(std::mem::take(&mut cur_pos));
+                    }
+                    cur_pos.clear();
+                }
+            } else {
+                if cur_neg.len() >= 2 {
+                    branches.push(std::mem::take(&mut cur_neg));
+                }
+                cur_neg.clear();
+                if cur_pos.len() >= 2 {
+                    branches.push(std::mem::take(&mut cur_pos));
+                }
+                cur_pos.clear();
+            }
+        }
+        if cur_neg.len() >= 2 {
+            branches.push(cur_neg);
+        }
+        if cur_pos.len() >= 2 {
+            branches.push(cur_pos);
+        }
+    }
+
+    let s_cyl = Surface::Cylinder { frame: cf, radius: cr };
+    let s_sph = Surface::Sphere { frame: sf, radius: sr };
+    fit_seam_split_nurbs_branches(branches, &sf, &s_cyl, &s_sph)
+}
+
+/// Split sampled intersection branches at `seam_frame.y == 0` and fit cubic NURBS curves.
+fn fit_seam_split_nurbs_branches(
+    branches: Vec<Vec<Vec3>>,
+    seam_frame: &Frame3,
+    s1: &Surface,
+    s2: &Surface,
+) -> SsiResult {
+    let mut curves = Vec::new();
+    for pts in branches {
+        let mut sub_branches: Vec<Vec<Vec3>> = Vec::new();
+        let mut cur: Vec<Vec3> = Vec::new();
+        for i in 0..pts.len() {
+            let p = pts[i];
+            let y_cur = seam_frame.world_to_local(p).y;
+            if let Some(&prev) = cur.last() {
+                let y_prev = seam_frame.world_to_local(prev).y;
+                if y_cur.abs() <= 1e-6 {
+                    cur.push(p);
+                    if i + 1 < pts.len() && seam_frame.world_to_local(pts[i + 1]).y.abs() > 1e-6 {
+                        if cur.len() >= 2 {
+                            sub_branches.push(cur);
+                        }
+                        cur = vec![p];
+                    }
+                    continue;
+                }
+                if (y_prev > 1e-6 && y_cur < -1e-6) || (y_prev < -1e-6 && y_cur > 1e-6) {
+                    let frac = y_prev.abs() / (y_prev.abs() + y_cur.abs());
+                    let guess = prev.lerp(p, frac);
+                    // Project guess onto seam plane `y_local == 0` and relax onto both surfaces
+                    let mut p_seam = relax_onto_both(s1, s2, guess).unwrap_or(guess);
+                    let mut loc = seam_frame.world_to_local(p_seam);
+                    loc.y = 0.0;
+                    p_seam = relax_onto_both(s1, s2, seam_frame.local_to_world(loc)).unwrap_or(p_seam);
+                    cur.push(p_seam);
+                    if cur.len() >= 2 {
+                        sub_branches.push(cur);
+                    }
+                    cur = vec![p_seam, p];
+                    continue;
+                }
+            }
+            cur.push(p);
+        }
+        if cur.len() >= 2 {
+            sub_branches.push(cur);
+        }
+        for sub in sub_branches {
+            let thinned = thin_polyline(&sub, 25);
+            if thinned.len() >= 2 {
+                let nc = NurbsCurve::interpolate(&thinned, 3);
+                let (u0, u1) = nc.domain();
+                curves.push(SsiCurve::new(Curve3D::Nurbs(Box::new(nc)), u0, u1));
+            }
+        }
+    }
+    if curves.is_empty() {
+        SsiResult::Disjoint
+    } else {
+        SsiResult::Curves(curves)
+    }
+}
+
+/// Exact Cylinder-Cone intersection: coaxial -> exact Circle; general -> generator-cone raycast + seam split!
+fn intersect_cylinder_cone(
+    cf: Frame3,
+    cr: f64,
+    kf: Frame3,
+    kr: f64,
+    semi_angle: f64,
+    bb: &BBox3,
+) -> SsiResult {
+    let cross_ax = cf.z.cross(kf.z).norm();
+    let k_in_c = cf.world_to_local(kf.origin);
+    if cross_ax < 1e-6 && k_in_c.x.hypot(k_in_c.y) < COPLANAR_TOL {
+        // Coaxial! Solve `kr + z_k * tan(semi_angle) = cr`
+        let ta = semi_angle.tan();
+        if ta.abs() < 1e-9 {
+            return if (kr - cr).abs() < COPLANAR_TOL {
+                SsiResult::Coincident {
+                    same_orientation: cf.z.dot(kf.z) > 0.0,
+                }
+            } else {
+                SsiResult::Disjoint
+            };
+        }
+        let z_k = (cr - kr) / ta;
+        let center = kf.origin + kf.z * z_k;
+        if !bb.contains_tol(center, cr + 1.0) {
+            return SsiResult::Disjoint;
+        }
+        let c_frame = Frame3 { origin: center, ..kf };
+        return SsiResult::Curves(split_circle_at_seams(c_frame, cr, &[cf.y, kf.y]));
+    }
+
+    let s_cyl = Surface::Cylinder { frame: cf, radius: cr };
+    let s_cone = Surface::Cone {
+        frame: kf,
+        radius: kr,
+        semi_angle,
+    };
+    let curves = march_general_ssi(&s_cyl, &s_cone, bb);
+    if curves.is_empty() {
+        SsiResult::Disjoint
+    } else {
+        SsiResult::Curves(curves)
+    }
+}
+
+/// Exact Coaxial Cone-Cone intersection -> exact Circle (fallback general marching).
+#[allow(clippy::too_many_arguments)]
+fn intersect_cone_cone(
+    f1: Frame3,
+    r1: f64,
+    a1: f64,
+    f2: Frame3,
+    r2: f64,
+    a2: f64,
+    s1: &Surface,
+    s2: &Surface,
+    bb: &BBox3,
+) -> SsiResult {
+    let cross_ax = f1.z.cross(f2.z).norm();
+    let p2_in_1 = f1.world_to_local(f2.origin);
+    if cross_ax < 1e-6 && p2_in_1.x.hypot(p2_in_1.y) < COPLANAR_TOL {
+        let sign = if f1.z.dot(f2.z) >= 0.0 { 1.0 } else { -1.0 };
+        let t1 = a1.tan();
+        let t2 = a2.tan() * sign;
+        // r1 + z * t1 = r2 + (z - dz) * t2  =>  z * (t1 - t2) = r2 - r1 - dz * t2
+        let denom = t1 - t2;
+        if denom.abs() < 1e-9 {
+            return SsiResult::Disjoint;
+        }
+        let z = (r2 - r1 - p2_in_1.z * t2) / denom;
+        let r_hit = r1 + z * t1;
+        if r_hit <= DIST_TOL {
+            return SsiResult::Disjoint;
+        }
+        let c_frame = Frame3 {
+            origin: f1.origin + f1.z * z,
+            ..f1
+        };
+        return SsiResult::Curves(split_circle_at_seams(c_frame, r_hit, &[f1.y, f2.y]));
+    }
+    let curves = march_general_ssi(s1, s2, bb);
+    if curves.is_empty() {
+        SsiResult::Disjoint
+    } else {
+        SsiResult::Curves(curves)
+    }
+}
+
+/// Exact Coaxial Cone-Sphere intersection -> 0, 1, or 2 exact Circles!
+#[allow(clippy::too_many_arguments)]
+fn intersect_cone_sphere(
+    kf: Frame3,
+    kr: f64,
+    semi_angle: f64,
+    sf: Frame3,
+    sr: f64,
+    s1: &Surface,
+    s2: &Surface,
+    bb: &BBox3,
+) -> SsiResult {
+    let s_in_k = kf.world_to_local(sf.origin);
+    if s_in_k.x.hypot(s_in_k.y) < COPLANAR_TOL {
+        // (kr + z*t)^2 + (z - zs)^2 = sr^2
+        let t = semi_angle.tan();
+        let qa = 1.0 + t * t;
+        let qb = 2.0 * (kr * t - s_in_k.z);
+        let qc = kr * kr + s_in_k.z * s_in_k.z - sr * sr;
+        let disc = qb * qb - 4.0 * qa * qc;
+        if disc < 0.0 {
+            return SsiResult::Disjoint;
+        }
+        let sd = disc.sqrt();
+        let mut out = Vec::new();
+        for z in [(-qb - sd) / (2.0 * qa), (-qb + sd) / (2.0 * qa)] {
+            let r_hit = kr + z * t;
+            if r_hit > DIST_TOL {
+                let c_frame = Frame3 {
+                    origin: kf.origin + kf.z * z,
+                    ..kf
+                };
+                out.extend(split_circle_at_seams(c_frame, r_hit, &[kf.y, sf.y]));
+            }
+        }
+        return if out.is_empty() {
+            SsiResult::Disjoint
+        } else {
+            SsiResult::Curves(out)
+        };
+    }
+    let curves = march_general_ssi(s1, s2, bb);
+    if curves.is_empty() {
+        SsiResult::Disjoint
+    } else {
+        SsiResult::Curves(curves)
+    }
+}
+
+/// Exact Coaxial Cylinder-Torus intersection -> 0, 1, or 2 exact Circles!
+#[allow(clippy::too_many_arguments)]
+fn intersect_cylinder_torus(
+    cf: Frame3,
+    cr: f64,
+    tf: Frame3,
+    major_r: f64,
+    minor_r: f64,
+    s1: &Surface,
+    s2: &Surface,
+    bb: &BBox3,
+) -> SsiResult {
+    let cross_ax = cf.z.cross(tf.z).norm();
+    let t_in_c = cf.world_to_local(tf.origin);
+    if cross_ax < 1e-6 && t_in_c.x.hypot(t_in_c.y) < COPLANAR_TOL {
+        let dr = (cr - major_r).abs();
+        if dr >= minor_r - DIST_TOL {
+            return SsiResult::Disjoint;
+        }
+        let dz = (minor_r * minor_r - dr * dr).sqrt();
+        let mut out = Vec::new();
+        for sign in [-1.0, 1.0] {
+            let c_frame = Frame3 {
+                origin: tf.origin + tf.z * (sign * dz),
+                ..tf
+            };
+            out.extend(split_circle_at_seams(c_frame, cr, &[cf.y, tf.y]));
+        }
+        return SsiResult::Curves(out);
+    }
+    let curves = march_general_ssi(s1, s2, bb);
+    if curves.is_empty() {
+        SsiResult::Disjoint
+    } else {
+        SsiResult::Curves(curves)
+    }
 }
 
 fn intersect_plane_torus(
