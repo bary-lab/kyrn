@@ -1,0 +1,13 @@
+[package]
+name = "kyrn-io"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+kyrn-math = { path = "../kyrn-math" }
+kyrn-geom = { path = "../kyrn-geom" }
+kyrn-brep = { path = "../kyrn-brep" }
+
+[lints]
+workspace = true

@@ -1,0 +1,28 @@
+# Kyrn Iteration Log
+
+Tracking every autonomous local milestone (`v0.1.0` → `v1.0.0` → `v2.0.0` → ...) with test metrics, binary sizes, numerical accuracy checks, visual QA findings, and engineering refinements.
+
+---
+
+## Roadmap
+- **v0.1.0**: Workspace initialization, competitor analysis, `kyrn-math` (vectors, transforms, frames, linear solver, robust geometric predicates).
+- **v0.2.0**: `kyrn-geom` exact analytic curves (`Line`, `Circle`, `Ellipse`, `NurbsCurve`) & analytic/NURBS surfaces (`Plane`, `Cylinder`, `Cone`, `Sphere`, `Torus`, `Extruded`, `Revolved`, `NurbsSurface`) + derivatives/curvatures/projection.
+- **v0.3.0**: `kyrn-brep` canonical arena B-Rep topology (`Vertex/Edge/Loop/Face/Shell/Solid`), Euler-Poincaré + manifold validator, analytic mass properties (exact volume/centroid/inertia), curvature-adaptive watertight tessellator.
+- **v0.4.0**: `kyrn-sketch` 2D parametric sketcher + Levenberg-Marquardt geometric constraint solver (coincident, H/V, parallel, perpendicular, tangent, distance, radius, angle, equal, symmetric, midpoint) + closed wire extraction.
+- **v0.5.0**: `kyrn-ops` exact analytic primitives (`Box`, `Cylinder`, `Cone`, `Sphere`, `Torus`), `Extrude` (with inner hole loops & draft), `Revolve` (full & partial).
+- **v0.6.0**: `kyrn-ops` `Sweep` (Bishop RMF frame, analytic cylinder/torus + exact NURBS) and multi-section $C^2$ `Loft` (NURBS skinning).
+- **v0.7.0**: `kyrn-ops` exact analytic B-Rep Boolean engine (`Union`, `Subtract`, `Intersect`) with analytic SSI, coplanar/coaxial overlap handling, inner-loop hole punching, and analytic ray-cast classification.
+- **v0.8.0**: `kyrn-ops` true analytic rolling-ball `Fillet` (`Cylinder`/`Torus`/`Sphere` corners) & `Chamfer` (`Plane`/`Cone` corners), edge-chain propagation, plus `Shell`, `Hole/Counterbore/Countersink`, and `Linear/Circular Pattern`.
+- **v0.9.0**: `kyrn-io` true analytic ISO-10303-21 STEP AP214/AP242 exporter + round-trip STEP parser/conformance validator, plus STL, 3MF (valid OPC ZIP), and GLB (glTF 2.0) exporters.
+- **v0.10.0**: `kyrn-io` analytic HLR 2D DXF (real `LINE`/`CIRCLE`/`ARC`/`SPLINE` + centerlines + dimensions) & 4-view ISO Engineering Drawing SVG with dimensions, diameters, tolerances, and title block.
+- **v0.11.0**: `kyrn-render` pure-Rust PBR technical CAD renderer (Cook-Torrance + studio lighting + B-Rep feature-edge overlay + multi-view & cutaway section PNG sheets).
+- **v0.12.0**: `kyrn-dsl` compact parametric `.kyrn` DSL parser & evaluator with units, variables, sketches, semantic face/edge selectors, and pipe operators.
+- **v0.13.0**: `kyrn-cli` CLI (`build`, `eval`, `render`, `inspect`, `sketch`, `mcp`, `bench`) + Slim 5-tool MCP JSON-RPC 2.0 server + full engineering `eval` audit (mass/inertia, Euler topology, min wall thickness, CNC accessibility).
+- **v1.0.0**: First complete end-to-end production release — all 4 industrial mechanical parts modeled in `.kyrn`, rendered & visually audited via `read_file`, STEP-validated, size-audited (`<= 2.5 MB`, `lite <= 1.2 MB`).
+- **v1.1.0 – v2.x.x+**: Deep iterative hardening across 15–30+ total tagged versions: numerical robustness (coplanar/tangent booleans, complex multi-edge fillet chains, curved-face fillets, NURBS intersection refinement, wall-thickness & CNC DFM accuracy, rendering lighting/silhouette polish, DXF/SVG drawing layout polish, chaos/fuzz testing, OpenSCAD/mesh benchmark suite, `BENCHMARK_REPORT.md`, and bilingual EN/ZH `README`).
+
+---
+
+## v0.1.0 — Foundation & `kyrn-math`
+- **Deliverables:** `COMPETITOR_ANALYSIS.md` (11 competitors audited), Cargo workspace (9 zero-dependency pure-Rust crates, `unsafe_code = "forbid"`), `kyrn-math` (Vec2/3/4, Mat3/4 + Jacobi symmetric eigensolver, Frame3, Transform, BBox2/3, 2D/3D predicates, Gaussian elimination + Levenberg-Marquardt solver, 8-pt Gauss-Legendre quadrature).
+- **Checks:** `RUSTFLAGS="-D warnings" cargo test -p kyrn-math` — 5/5 passed (0.3s build).

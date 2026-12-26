@@ -1,0 +1,12 @@
+[package]
+name = "kyrn-brep"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+kyrn-math = { path = "../kyrn-math" }
+kyrn-geom = { path = "../kyrn-geom" }
+
+[lints]
+workspace = true

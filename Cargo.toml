@@ -1,0 +1,34 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/kyrn-math",
+    "crates/kyrn-geom",
+    "crates/kyrn-brep",
+    "crates/kyrn-sketch",
+    "crates/kyrn-ops",
+    "crates/kyrn-io",
+    "crates/kyrn-render",
+    "crates/kyrn-dsl",
+    "crates/kyrn-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
+[profile.release-lite]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

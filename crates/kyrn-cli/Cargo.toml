@@ -1,0 +1,29 @@
+[package]
+name = "kyrn-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "kyrn"
+path = "src/main.rs"
+
+[features]
+default = ["render", "mcp", "drawings"]
+lite = []
+render = ["dep:kyrn-render"]
+mcp = []
+drawings = []
+
+[dependencies]
+kyrn-math = { path = "../kyrn-math" }
+kyrn-geom = { path = "../kyrn-geom" }
+kyrn-brep = { path = "../kyrn-brep" }
+kyrn-sketch = { path = "../kyrn-sketch" }
+kyrn-ops = { path = "../kyrn-ops" }
+kyrn-io = { path = "../kyrn-io" }
+kyrn-dsl = { path = "../kyrn-dsl" }
+kyrn-render = { path = "../kyrn-render", optional = true }
+
+[lints]
+workspace = true
