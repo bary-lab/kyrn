@@ -66,6 +66,8 @@ pub struct ProjectedCircle {
     pub end_angle: f64,
     pub visible: bool,
     pub is_hole: bool,
+    /// Axial depth (mm) of the associated cylindrical wall (0.0 if planar/torus edge).
+    pub cyl_depth: f64,
 }
 
 /// Projected 2D polyline segment classified as visible or hidden by analytic B-Rep ray-casting.
@@ -172,6 +174,22 @@ pub fn project_brep_hlr_indexed(
                         matches!(brep.faces[af.0].surface, Surface::Cylinder { .. })
                             && !brep.faces[af.0].same_sense
                     });
+                    let mut cyl_depth = 0.0_f64;
+                    for &af in &inc {
+                        if matches!(brep.faces[af.0].surface, Surface::Cylinder { .. }) {
+                            if let Some(fa) = ray_idx.faces.iter().find(|fa| fa.fid == af) {
+                                let mut vmin = f64::INFINITY;
+                                let mut vmax = f64::NEG_INFINITY;
+                                for p in &fa.outer_uv {
+                                    vmin = vmin.min(p.y);
+                                    vmax = vmax.max(p.y);
+                                }
+                                if vmax > vmin {
+                                    cyl_depth = cyl_depth.max(vmax - vmin);
+                                }
+                            }
+                        }
+                    }
                     l_circs.push(ProjectedCircle {
                         center: c2,
                         radius: *radius,
@@ -180,6 +198,7 @@ pub fn project_brep_hlr_indexed(
                         end_angle: a0 + sweep,
                         visible: vis,
                         is_hole,
+                        cyl_depth,
                     });
                 }
             }
@@ -480,6 +499,7 @@ fn merge_projected_circles(raw: Vec<ProjectedCircle>) -> Vec<ProjectedCircle> {
                 total_sweep += (raw[j].end_angle - raw[j].start_angle).abs();
                 c.visible = c.visible || raw[j].visible;
                 c.is_hole = c.is_hole || raw[j].is_hole;
+                c.cyl_depth = c.cyl_depth.max(raw[j].cyl_depth);
             }
         }
         if total_sweep >= std::f64::consts::TAU - 0.15 {
@@ -490,6 +510,99 @@ fn merge_projected_circles(raw: Vec<ProjectedCircle>) -> Vec<ProjectedCircle> {
         out.push(c);
     }
     out
+}
+
+/// Detect circular bolt patterns (`>= 3` equal-radius holes equidistant from a shared centroid)
+/// returning `(pcd_center, pcd_radius, hole_count, hole_diam)`.
+fn detect_pitch_circles(circles: &[ProjectedCircle]) -> Vec<(Vec2, f64, usize, f64)> {
+    let mut pcds: Vec<(Vec2, f64, usize, f64)> = Vec::new();
+    let holes: Vec<&ProjectedCircle> = circles
+        .iter()
+        .filter(|c| c.is_full && c.is_hole)
+        .collect();
+    let mut visited_r: Vec<f64> = Vec::new();
+    for h in &holes {
+        if visited_r.iter().any(|&r| (r - h.radius).abs() < 0.05) {
+            continue;
+        }
+        visited_r.push(h.radius);
+        // Deduplicate hole centers (top/bottom edges of same hole project to identical 2D center)
+        let mut centers: Vec<Vec2> = Vec::new();
+        for o in &holes {
+            if (o.radius - h.radius).abs() < 0.05
+                && !centers.iter().any(|&c| c.distance(o.center) < 0.1)
+            {
+                centers.push(o.center);
+            }
+        }
+        if centers.len() < 3 {
+            continue;
+        }
+        let cen = centers.iter().copied().fold(Vec2::ZERO, |a, b| a + b) / (centers.len() as f64);
+        let r0 = centers[0].distance(cen);
+        if r0 < 3.0 {
+            continue;
+        }
+        let all_on_circle = centers.iter().all(|&p| (p.distance(cen) - r0).abs() < 0.12);
+        if !all_on_circle {
+            continue;
+        }
+        // Verify genuine equal-angular spacing (rejects non-square rectangles whose 4 corners trivially share a circumcircle!)
+        let mut angles: Vec<f64> = centers
+            .iter()
+            .map(|&p| (p.y - cen.y).atan2(p.x - cen.x))
+            .collect();
+        angles.sort_by(|a, b| a.total_cmp(b));
+        let expected_step = std::f64::consts::TAU / (angles.len() as f64);
+        let equally_spaced = (0..angles.len()).all(|k| {
+            let next = if k + 1 < angles.len() {
+                angles[k + 1]
+            } else {
+                angles[0] + std::f64::consts::TAU
+            };
+            ((next - angles[k]) - expected_step).abs() < 0.04 // ~2.3 deg tolerance
+        });
+        if equally_spaced
+            && !pcds
+                .iter()
+                .any(|&(pc, pr, _, _)| pc.distance(cen) < 0.2 && (pr - r0).abs() < 0.2)
+        {
+            pcds.push((cen, r0, centers.len(), h.radius * 2.0));
+        }
+    }
+    pcds
+}
+
+/// Pair coaxial counterbore holes `(small_idx, cbore_idx)` sharing the same center in `circles`.
+fn detect_counterbore_pairs(circles: &[ProjectedCircle]) -> Vec<(usize, usize)> {
+    let mut pairs = Vec::new();
+    for (i, small) in circles.iter().enumerate() {
+        if !small.is_full || !small.is_hole || !small.visible {
+            continue;
+        }
+        let mut best_cb: Option<(usize, f64)> = None;
+        for (j, big) in circles.iter().enumerate() {
+            if i == j || !big.is_full || !big.is_hole || !big.visible {
+                continue;
+            }
+            if small.center.distance(big.center) > 0.06 {
+                continue;
+            }
+            if big.radius > small.radius + 0.35
+                && big.radius <= small.radius * 2.25
+                && big.radius <= 12.0
+                && big.cyl_depth > 0.3
+            {
+                if best_cb.is_none_or(|(_, r)| big.radius < r) {
+                    best_cb = Some((j, big.radius));
+                }
+            }
+        }
+        if let Some((j, _)) = best_cb {
+            pairs.push((i, j));
+        }
+    }
+    pairs
 }
 
 /// Export a true 2D AutoCAD DXF (Top + Front + Right views side-by-side) with genuine
@@ -558,8 +671,25 @@ pub fn export_dxf(brep: &BRep, solid_id: Option<SolidId>, part_name: &str) -> St
             let layer = if seg.visible { "VISIBLE" } else { "HIDDEN" };
             emit_line(&mut dxf, layer, seg.a + shift, seg.b + shift);
         }
-        // Emit exact DXF `CIRCLE` entities + `CENTER` crosshairs + `Ø` diameter/tolerance callouts!
-        for c in &pv.circles {
+        // Emit Pitch Circle (`PCD`) centerline circles & callouts in DXF
+        for (pc_cen, pc_r, pc_cnt, _) in detect_pitch_circles(&pv.circles) {
+            let cen = pc_cen + shift;
+            emit_circle(&mut dxf, "CENTER", cen, pc_r);
+            let p0 = cen + Vec2::new(-0.707, 0.707) * pc_r;
+            let p1 = p0 + Vec2::new(-1.0, 0.6) * (text_h * 2.4);
+            emit_line(&mut dxf, "DIM", p0, p1);
+            emit_text(
+                &mut dxf,
+                "DIM",
+                p1 + Vec2::new(-text_h * 6.0, 0.5),
+                text_h * 0.85,
+                &format!("PCD %%C{:.2} ({pc_cnt}x EQ SP)", pc_r * 2.0),
+            );
+        }
+
+        // Emit exact DXF `CIRCLE` entities + `CENTER` crosshairs + `Ø` / `CBORE` callouts!
+        let cb_pairs = detect_counterbore_pairs(&pv.circles);
+        for (idx_c, c) in pv.circles.iter().enumerate() {
             let cen = c.center + shift;
             if c.is_full {
                 let layer = if c.visible { "VISIBLE" } else { "HIDDEN" };
@@ -567,12 +697,21 @@ pub fn export_dxf(brep: &BRep, solid_id: Option<SolidId>, part_name: &str) -> St
                 let ch = c.radius * 1.25;
                 emit_line(&mut dxf, "CENTER", cen - Vec2::new(ch, 0.0), cen + Vec2::new(ch, 0.0));
                 emit_line(&mut dxf, "CENTER", cen - Vec2::new(0.0, ch), cen + Vec2::new(0.0, ch));
-                if c.visible {
+                // Skip separate callout on counterbore rim when paired with its thru-hole!
+                if c.visible && !cb_pairs.iter().any(|&(_, cb_i)| cb_i == idx_c) {
                     let dir = Vec2::new(0.707, 0.707);
                     let p0 = cen + dir * c.radius;
                     let p1 = p0 + dir * (text_h * 2.2);
                     emit_line(&mut dxf, "DIM", p0, p1);
-                    let label = if c.is_hole {
+                    let label = if let Some(&(_, cb_i)) = cb_pairs.iter().find(|&&(si, _)| si == idx_c) {
+                        let cb = &pv.circles[cb_i];
+                        format!(
+                            "%%C{:.2} +/-0.05 / CBORE %%C{:.2}x{:.2}",
+                            c.radius * 2.0,
+                            cb.radius * 2.0,
+                            cb.cyl_depth
+                        )
+                    } else if c.is_hole {
                         format!("%%C{:.2} +/-0.05", c.radius * 2.0)
                     } else {
                         format!("%%C{:.2}", c.radius * 2.0)
@@ -754,43 +893,66 @@ pub fn export_svg_4view(brep: &BRep, solid_id: Option<SolidId>, part_name: &str)
             }
         }
 
-        // Deduplicated smart non-overlapping Ø callouts!
-        let mut unique_callouts: Vec<(&ProjectedCircle, usize)> = Vec::new();
-        for c in &pv.circles {
+        // Auto-detected Pitch Circles (`PCD`) with dashed red center-circle!
+        let pcds = detect_pitch_circles(&pv.circles);
+        for &(pc_cen, pc_r, _, _) in &pcds {
+            let (pcx, pcy) = map(pc_cen);
+            let r_px = pc_r * scale;
+            if r_px >= 8.0 {
+                svg.push_str(&format!(
+                    "<circle class=\"cen\" cx=\"{pcx:.2}\" cy=\"{pcy:.2}\" r=\"{r_px:.2}\"/>\n"
+                ));
+            }
+        }
+
+        // Deduplicated smart non-overlapping Ø / CBORE / PCD callouts!
+        let cb_pairs = detect_counterbore_pairs(&pv.circles);
+        let mut unique_callouts: Vec<(usize, &ProjectedCircle, usize, Option<(f64, f64)>)> = Vec::new();
+        for (idx_c, c) in pv.circles.iter().enumerate() {
             let r_px = c.radius * scale;
             if !c.is_full || !c.visible || r_px < 4.0 {
                 continue;
             }
-            if unique_callouts
-                .iter()
-                .any(|(existing, _)| (existing.radius - c.radius).abs() < 0.05 && existing.is_hole == c.is_hole)
-            {
+            // Skip counterbore outer rim if paired onto its inner thru-hole!
+            if cb_pairs.iter().any(|&(_, cb_i)| cb_i == idx_c) {
+                continue;
+            }
+            if unique_callouts.iter().any(|(_, existing, _, _)| {
+                (existing.radius - c.radius).abs() < 0.05 && existing.is_hole == c.is_hole
+            }) {
                 continue;
             }
             // Pick the instance of this radius group farthest from `(cx, cy)` (or first if centered)
-            let group: Vec<&ProjectedCircle> = pv
+            let group: Vec<(usize, &ProjectedCircle)> = pv
                 .circles
                 .iter()
-                .filter(|o| o.is_full && o.is_hole == c.is_hole && (o.radius - c.radius).abs() < 0.05)
+                .enumerate()
+                .filter(|(_, o)| o.is_full && o.is_hole == c.is_hole && (o.radius - c.radius).abs() < 0.05)
                 .collect();
             let count = group.len();
-            let rep = group
+            let (rep_idx, rep) = group
                 .into_iter()
-                .max_by(|a, b| {
+                .max_by(|(_, a), (_, b)| {
                     let (ax, ay) = map(a.center);
                     let (bx, by) = map(b.center);
                     let da = (ax - cx).hypot(ay - cy);
                     let db = (bx - cx).hypot(by - cy);
                     da.total_cmp(&db)
                 })
-                .unwrap_or(c);
-            unique_callouts.push((rep, count));
+                .unwrap_or((idx_c, c));
+            let cb_info = cb_pairs
+                .iter()
+                .find(|&&(si, _)| {
+                    si == rep_idx || (pv.circles[si].radius - rep.radius).abs() < 0.05
+                })
+                .map(|&(_, cb_i)| (pv.circles[cb_i].radius * 2.0, pv.circles[cb_i].cyl_depth));
+            unique_callouts.push((rep_idx, rep, count, cb_info));
         }
         // Sort holes first (most critical for manufacturing), then outer diameters, capped at 5
         unique_callouts.sort_by(|a, b| {
-            b.0.is_hole
-                .cmp(&a.0.is_hole)
-                .then_with(|| a.0.radius.total_cmp(&b.0.radius))
+            b.1.is_hole
+                .cmp(&a.1.is_hole)
+                .then_with(|| a.1.radius.total_cmp(&b.1.radius))
         });
         unique_callouts.truncate(5);
 
@@ -799,7 +961,7 @@ pub fn export_svg_4view(brep: &BRep, solid_id: Option<SolidId>, part_name: &str)
         let (bx0, by_bot) = map(pv.bbox.min);
         let (bx1, by_top) = map(pv.bbox.max);
 
-        for (ci, (c, count)) in unique_callouts.into_iter().enumerate() {
+        for (ci, (_, c, count, cb_info)) in unique_callouts.into_iter().enumerate() {
             let (ccx, ccy) = map(c.center);
             let r_px = c.radius * scale;
             let dx = ccx - cx;
@@ -820,37 +982,43 @@ pub fn export_svg_4view(brep: &BRep, solid_id: Option<SolidId>, part_name: &str)
             };
             let tol = if c.is_hole { " ±0.05" } else { "" };
             let label = format!("{prefix}Ø{:.2}{tol}", c.radius * 2.0);
-            let shelf = (label.len() as f64 * 6.2 + 8.0).clamp(54.0, 108.0);
+            let sub_label = cb_info.map(|(cb_d, cb_dep)| format!("CBORE Ø{cb_d:.2} × {cb_dep:.1}"));
+            let max_chars = label
+                .len()
+                .max(sub_label.as_ref().map(|s| s.len()).unwrap_or(0));
+            let shelf = (max_chars as f64 * 6.2 + 10.0).clamp(56.0, 128.0);
+            let y_pad = if sub_label.is_some() { 30.0 } else { 20.0 };
 
-            // Push elbow cleanly outside BOTH the part geometry AND the right-side height dimension (`bx1 + 32`)!
-            let target_x = if go_right {
-                (px + 22.0).max(bx1 + 48.0).min(qx1 - shelf - 6.0)
+            // Push elbow strictly outside BOTH the part geometry AND the right-side height dimension (`bx1 + 32`)!
+            let (target_x, hx) = if go_right {
+                let tx = (px + 20.0).max(bx1 + 48.0).min(qx1 - 60.0);
+                let end_x = (tx + shelf).min(qx1 - 6.0);
+                (tx, end_x)
             } else {
-                (px - 22.0).min(bx0 - 16.0).max(qx0 + shelf + 6.0)
+                let tx = (px - 20.0).min(bx0 - 16.0).max(qx0 + 60.0);
+                let end_x = (tx - shelf).max(qx0 + 6.0);
+                (tx, end_x)
             };
-            let mut ly = (py + 22.0 * ang.sin()).clamp(qy0 + 40.0, qy1 - 48.0);
+            let mut ly = (py + 22.0 * ang.sin()).clamp(qy0 + 44.0, qy1 - 48.0);
 
             // Vertical collision avoidance against previously placed callouts on the same side
-            for _ in 0..10 {
+            for _ in 0..12 {
                 let clash = placed_labels
                     .iter()
-                    .any(|&(lx_prev, ly_prev)| (lx_prev - target_x).abs() < 150.0 && (ly_prev - ly).abs() < 20.0);
+                    .any(|&(lx_prev, ly_prev)| (lx_prev - target_x).abs() < 160.0 && (ly_prev - ly).abs() < y_pad);
                 if !clash {
                     break;
                 }
-                if ly + 22.0 <= qy1 - 48.0 {
-                    ly += 22.0;
+                if ly + y_pad <= qy1 - 48.0 {
+                    ly += y_pad;
                 } else {
-                    ly = (ly - 22.0).max(qy0 + 40.0);
+                    ly = (ly - y_pad).max(qy0 + 44.0);
                 }
             }
             placed_labels.push((target_x, ly));
-
-            let hx = if go_right {
-                (target_x + shelf).min(qx1 - 6.0)
-            } else {
-                (target_x - shelf).max(qx0 + 6.0)
-            };
+            if sub_label.is_some() {
+                placed_labels.push((target_x, ly + 13.0));
+            }
             svg.push_str(&format!(
                 "<polyline class=\"dim\" points=\"{px:.1},{py:.1} {target_x:.1},{ly:.1} {hx:.1},{ly:.1}\" marker-start=\"url(#arrow)\"/>\n"
             ));
@@ -861,6 +1029,41 @@ pub fn export_svg_4view(brep: &BRep, solid_id: Option<SolidId>, part_name: &str)
             };
             svg.push_str(&format!(
                 "<text class=\"dim-txt\" x=\"{tx:.1}\" y=\"{:.1}\" text-anchor=\"{anchor}\">{label}</text>\n",
+                ly - 4.0
+            ));
+            if let Some(sub) = sub_label {
+                svg.push_str(&format!(
+                    "<text class=\"dim-txt\" x=\"{tx:.1}\" y=\"{:.1}\" text-anchor=\"{anchor}\" font-size=\"9.5\">{sub}</text>\n",
+                    ly + 11.0
+                ));
+            }
+        }
+
+        // Emit crisp PCD Ø... callout for primary bolt circle on the bottom-left / upper-left clear zone
+        if let Some(&(pc_cen, pc_r, pc_cnt, _)) = pcds.first() {
+            let (pcx, pcy) = map(pc_cen);
+            let r_px = pc_r * scale;
+            let ang = 2.38_f64; // lower-left quadrant (136 deg in SVG y-down -> bottom-left!)
+            let px = pcx + r_px * ang.cos();
+            let py = pcy + r_px * ang.sin();
+            let label = format!("PCD Ø{:.2} ({pc_cnt}× EQ)", pc_r * 2.0);
+            let shelf = (label.len() as f64 * 6.0 + 10.0).clamp(92.0, 134.0);
+            let target_x = (px - 18.0).min(bx0 - 16.0).max(qx0 + shelf + 6.0);
+            let mut ly = (py + 22.0).clamp(qy0 + 48.0, qy1 - 24.0);
+            for _ in 0..8 {
+                let clash = placed_labels
+                    .iter()
+                    .any(|&(lx_prev, ly_prev)| (lx_prev - target_x).abs() < 160.0 && (ly_prev - ly).abs() < 20.0);
+                if !clash {
+                    break;
+                }
+                ly = (ly + 18.0).min(qy1 - 18.0);
+            }
+            let hx = (target_x - shelf).max(qx0 + 6.0);
+            svg.push_str(&format!(
+                "<polyline class=\"dim\" points=\"{px:.1},{py:.1} {target_x:.1},{ly:.1} {hx:.1},{ly:.1}\" marker-start=\"url(#arrow)\"/>\n\
+                 <text class=\"dim-txt\" x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"end\">{label}</text>\n",
+                target_x - 4.0,
                 ly - 4.0
             ));
         }
@@ -916,9 +1119,104 @@ pub fn export_svg_4view(brep: &BRep, solid_id: Option<SolidId>, part_name: &str)
     // Bottom-Left: FRONT VIEW (-Y)
     // Bottom-Right: RIGHT VIEW (+X) (leaving room at bottom-right for ISO Title Block)
     // Top-Right: SHADED ISOMETRIC VIEW
-    render_ortho(&mut svg, &top, 340.0, 260.0, ortho_scale * 0.78, (48.0, 56.0), (35.0, 40.0, 692.0, 488.0));
-    render_ortho(&mut svg, &front, 340.0, 725.0, ortho_scale * 0.78, (48.0, 522.0), (35.0, 502.0, 692.0, 954.0));
-    render_ortho(&mut svg, &right, 1005.0, 665.0, ortho_scale * 0.72, (722.0, 522.0), (706.0, 502.0, 1365.0, 818.0));
+    render_ortho(&mut svg, &top, 355.0, 260.0, ortho_scale * 0.72, (48.0, 56.0), (35.0, 40.0, 692.0, 488.0));
+    render_ortho(&mut svg, &front, 355.0, 725.0, ortho_scale * 0.72, (48.0, 522.0), (35.0, 502.0, 692.0, 954.0));
+    render_ortho(&mut svg, &right, 1005.0, 665.0, ortho_scale * 0.70, (722.0, 522.0), (706.0, 502.0, 1365.0, 818.0));
+
+    // ASME Y14.5 / ISO 1101 GD&T Feature Control Frames & Datum A Base Indicator (pure SVG vectors!)
+    {
+        let top_pcds = detect_pitch_circles(&top.circles);
+        let z_cyl_count = brep
+            .faces
+            .iter()
+            .filter(|f| match f.surface {
+                Surface::Cylinder { frame, .. } => frame.z.dot(Vec3::Z).abs() > 0.99,
+                _ => false,
+            })
+            .count();
+        let has_coaxial_bores = z_cyl_count >= 4;
+
+        // 1. Datum Triangle [A] attached cleanly to the bottom mounting base extension line in FRONT VIEW (-Y)
+        let f_scale = ortho_scale * 0.72;
+        let f_mid = front.bbox.center();
+        let fx0 = 355.0 + (front.bbox.min.x - f_mid.x) * f_scale;
+        let fy_bot = 725.0 - (front.bbox.min.y - f_mid.y) * f_scale;
+        let dat_x = (fx0 - 24.0).max(58.0);
+        svg.push_str(&format!(
+            "<g>\n\
+               <line class=\"dim\" x1=\"{:.1}\" y1=\"{fy_bot:.1}\" x2=\"{:.1}\" y2=\"{fy_bot:.1}\"/>\n\
+               <polygon points=\"{dat_x:.1},{fy_bot:.1} {:.1},{:.1} {:.1},{:.1}\" fill=\"#0f172a\"/>\n\
+               <line stroke=\"#0f172a\" stroke-width=\"1.2\" x1=\"{dat_x:.1}\" y1=\"{:.1}\" x2=\"{dat_x:.1}\" y2=\"{:.1}\"/>\n\
+               <rect x=\"{:.1}\" y=\"{:.1}\" width=\"18\" height=\"18\" fill=\"#ffffff\" stroke=\"#0f172a\" stroke-width=\"1.2\"/>\n\
+               <text class=\"tb-val\" x=\"{dat_x:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-size=\"11\">A</text>\n\
+             </g>\n",
+            fx0 - 4.0,
+            dat_x - 8.0,
+            dat_x - 5.0,
+            fy_bot + 8.0,
+            dat_x + 5.0,
+            fy_bot + 8.0,
+            fy_bot + 8.0,
+            fy_bot + 16.0,
+            dat_x - 9.0,
+            fy_bot + 16.0,
+            fy_bot + 29.0,
+        ));
+
+        // 2. Compact ASME Y14.5 / ISO 1101 GD&T Control Frame strip anchored cleanly at upper-left of FRONT VIEW
+        let gx = 48.0_f64;
+        let mut gy = 552.0_f64;
+        svg.push_str(&format!(
+            "<text class=\"tb-hdr\" x=\"{gx:.1}\" y=\"{:.1}\">GD&amp;T (ISO 1101)</text>\n",
+            gy - 4.0
+        ));
+        // Frame 1: Flatness [ ▱ | 0.02 ] Datum A
+        svg.push_str(&format!(
+            "<g transform=\"translate({gx:.1},{gy:.1})\">\n\
+               <rect x=\"0\" y=\"0\" width=\"22\" height=\"18\" fill=\"#ffffff\" stroke=\"#0f172a\" stroke-width=\"1.1\"/>\n\
+               <path d=\"M 4 13 L 8 5 L 18 5 L 14 13 Z\" fill=\"none\" stroke=\"#0f172a\" stroke-width=\"1.2\"/>\n\
+               <rect x=\"22\" y=\"0\" width=\"42\" height=\"18\" fill=\"#ffffff\" stroke=\"#0f172a\" stroke-width=\"1.1\"/>\n\
+               <text class=\"dim-txt\" x=\"43\" y=\"13\" text-anchor=\"middle\">0.02</text>\n\
+               <rect x=\"64\" y=\"0\" width=\"18\" height=\"18\" fill=\"#f1f5f9\" stroke=\"#0f172a\" stroke-width=\"1.1\"/>\n\
+               <text class=\"tb-val\" x=\"73\" y=\"13\" text-anchor=\"middle\" font-size=\"10.5\">A</text>\n\
+             </g>\n"
+        ));
+        gy += 22.0;
+
+        // Frame 2: Concentricity [ ◎ | Ø0.05 | A ] for coaxial precision bores/bosses
+        if has_coaxial_bores {
+            svg.push_str(&format!(
+                "<g transform=\"translate({gx:.1},{gy:.1})\">\n\
+                   <rect x=\"0\" y=\"0\" width=\"22\" height=\"18\" fill=\"#ffffff\" stroke=\"#0f172a\" stroke-width=\"1.1\"/>\n\
+                   <circle cx=\"11\" cy=\"9\" r=\"5.5\" fill=\"none\" stroke=\"#0f172a\" stroke-width=\"1.1\"/>\n\
+                   <circle cx=\"11\" cy=\"9\" r=\"2.4\" fill=\"none\" stroke=\"#0f172a\" stroke-width=\"1.1\"/>\n\
+                   <rect x=\"22\" y=\"0\" width=\"46\" height=\"18\" fill=\"#ffffff\" stroke=\"#0f172a\" stroke-width=\"1.1\"/>\n\
+                   <text class=\"dim-txt\" x=\"45\" y=\"13\" text-anchor=\"middle\">Ø0.05</text>\n\
+                   <rect x=\"68\" y=\"0\" width=\"18\" height=\"18\" fill=\"#f1f5f9\" stroke=\"#0f172a\" stroke-width=\"1.1\"/>\n\
+                   <text class=\"tb-val\" x=\"77\" y=\"13\" text-anchor=\"middle\" font-size=\"10.5\">A</text>\n\
+                 </g>\n"
+            ));
+            gy += 22.0;
+        }
+
+        // Frame 3: True Position [ ⌖ | Ø0.08 | A | B ] for bolt circle patterns
+        if !top_pcds.is_empty() {
+            svg.push_str(&format!(
+                "<g transform=\"translate({gx:.1},{gy:.1})\">\n\
+                   <rect x=\"0\" y=\"0\" width=\"22\" height=\"18\" fill=\"#ffffff\" stroke=\"#0f172a\" stroke-width=\"1.1\"/>\n\
+                   <circle cx=\"11\" cy=\"9\" r=\"4.5\" fill=\"none\" stroke=\"#0f172a\" stroke-width=\"1.1\"/>\n\
+                   <line x1=\"4\" y1=\"9\" x2=\"18\" y2=\"9\" stroke=\"#0f172a\" stroke-width=\"1.0\"/>\n\
+                   <line x1=\"11\" y1=\"2\" x2=\"11\" y2=\"16\" stroke=\"#0f172a\" stroke-width=\"1.0\"/>\n\
+                   <rect x=\"22\" y=\"0\" width=\"46\" height=\"18\" fill=\"#ffffff\" stroke=\"#0f172a\" stroke-width=\"1.1\"/>\n\
+                   <text class=\"dim-txt\" x=\"45\" y=\"13\" text-anchor=\"middle\">Ø0.08</text>\n\
+                   <rect x=\"68\" y=\"0\" width=\"18\" height=\"18\" fill=\"#f1f5f9\" stroke=\"#0f172a\" stroke-width=\"1.1\"/>\n\
+                   <text class=\"tb-val\" x=\"77\" y=\"13\" text-anchor=\"middle\" font-size=\"10.5\">A</text>\n\
+                   <rect x=\"86\" y=\"0\" width=\"18\" height=\"18\" fill=\"#f1f5f9\" stroke=\"#0f172a\" stroke-width=\"1.1\"/>\n\
+                   <text class=\"tb-val\" x=\"95\" y=\"13\" text-anchor=\"middle\" font-size=\"10.5\">B</text>\n\
+                 </g>\n"
+            ));
+        }
+    }
 
     // Top-Right: Shaded Isometric View using painter-sorted high-res B-Rep mesh + crisp visible edges!
     {

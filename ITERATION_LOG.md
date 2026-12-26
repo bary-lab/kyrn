@@ -290,3 +290,13 @@ Tracking every autonomous local milestone (`v0.1.0` → `v1.0.0` → `v2.0.0` �
   - `kyrn-render/src/renderer.rs`: Expanded ISO 128 alternating section-cut palette to 7 distinct hues so every body in a 7-part assembly cutaway is visually unmistakable.
   - **Visual QA (`read_file`):** Personally inspected both 1600×1200 multi-material quad PNGs (`docs/gallery/06_planetary_gearbox_assembly_quad.png` & `docs/gallery/07_helical_spring_valve_assembly_quad.png`) — verified razor-sharp helical coil wire cross-sections, meshing gear teeth, drafted conical fillet, and alternating ISO 128 cutaway hatching!
 - **Checks:** `RUSTFLAGS="-D warnings" cargo test --workspace --release` (including `test_industrial_assemblies_6_and_7_zero_clash_and_step_roundtrip`) — all passed, zero warnings.
+
+
+## v3.1.0 — ASME Y14.5 / ISO 1101 GD&T Feature Control Frames, Pitch Circle (`PCD Ø`) & Counterbore (`CBORE`) Symbols in SVG & DXF (`kyrn-io`)
+- **Deliverables:**
+  - `kyrn-io/src/drawing.rs`:
+    - **Equal-Angle Pitch Circle (`PCD Ø...`) Detection**: Auto-detects genuine circular bolt patterns (`>= 3` equal-radius holes equidistant from a shared centroid with equal angular spacing `|Δθ - 360°/N| < 2.3°`, rejecting non-square rectangular bolt grids), drawing dashed red Pitch Circles + `PCD Ø... (N× EQ)` callouts in both 4-View SVG and AutoCAD DXF (`CENTER` + `DIM` layers).
+    - **Coaxial Counterbore Pairing (`CBORE Ø... × depth`)**: Extracts exact B-Rep cylinder axial depths (`cyl_depth`) directly into `ProjectedCircle` and merges coaxial counterbore + thru-hole features into single crisp composite callouts (`4× Ø6.60 ±0.05 / CBORE Ø11.00 × 6.5`, `6× Ø6.20 ±0.05 / CBORE Ø10.50 × 5.5`, SAE O-ring ports, IP67 cable glands).
+    - **Pure-Vector GD&T Feature Control Frames & Datum Triangle**: Auto-emits ISO 5459 Datum `[A]` base indicator on `FRONT VIEW (-Y)` and vector-drawn ISO 1101 / ASME Y14.5 control frames (`[▱ | 0.02 | A]` Flatness, `[◎ | Ø0.05 | A]` Concentricity for coaxial bores, `[⌖ | Ø0.08 | A | B]` True Position for bolt patterns).
+  - **Visual QA (`read_file`):** Re-rasterized and personally inspected ALL 4 industrial A3 4-view engineering drawings (`docs/gallery/01..04_*_drawing.png`) — confirmed zero text collisions, crisp vector GD&T symbols, exact PCD circles only on circular flanges, and accurate CBORE callouts across all 4 parts.
+- **Checks:** `RUSTFLAGS="-D warnings" cargo test -p kyrn-io --release` — passed, zero warnings.
