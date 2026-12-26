@@ -28,6 +28,7 @@ pub struct EvalOutput {
     pub solid: BRep,
     pub features: Vec<FeatureRecord>,
     pub sketch_reports: Vec<(String, kyrn_sketch::SolveReport)>,
+    pub sketch_svgs: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -51,6 +52,7 @@ struct Env {
     vars: HashMap<String, Value>,
     features: Vec<FeatureRecord>,
     sketch_reports: Vec<(String, kyrn_sketch::SolveReport)>,
+    sketch_svgs: Vec<(String, String)>,
     part_name: String,
 }
 
@@ -65,6 +67,7 @@ impl Env {
             vars,
             features: Vec::new(),
             sketch_reports: Vec::new(),
+            sketch_svgs: Vec::new(),
             part_name: "kyrn_part".to_string(),
         }
     }
@@ -86,9 +89,12 @@ impl Env {
                     self.vars.insert(name.clone(), v);
                 }
                 Stmt::Sketch { name, body } => {
-                    let (prof, rep) = self.eval_sketch(name, body)?;
+                    let (prof, rep, svg) = self.eval_sketch(name, body)?;
                     if let Some(r) = rep {
                         self.sketch_reports.push((name.clone(), r));
+                    }
+                    if let Some(s) = svg {
+                        self.sketch_svgs.push((name.clone(), s));
                     }
                     self.vars.insert(name.clone(), Value::Profile(prof));
                 }
@@ -796,11 +802,12 @@ impl Env {
         &mut self,
         _name: &str,
         calls: &[CallExpr],
-    ) -> Result<(Profile2D, Option<kyrn_sketch::SolveReport>), String> {
+    ) -> Result<(Profile2D, Option<kyrn_sketch::SolveReport>, Option<String>), String> {
         let mut sk = Sketch::new();
         let mut pt_map: HashMap<String, kyrn_sketch::PtId> = HashMap::new();
         let mut line_map: HashMap<String, kyrn_sketch::LineId> = HashMap::new();
         let mut circ_map: HashMap<String, kyrn_sketch::CircleId> = HashMap::new();
+        let mut arc_map: HashMap<String, kyrn_sketch::ArcId> = HashMap::new();
         let mut direct_loops: Vec<Loop2D> = Vec::new();
         let mut used_solver = false;
 
@@ -846,28 +853,65 @@ impl Env {
                     let pa = *pt_map.get(a).ok_or_else(|| format!("Unknown point '{a}'"))?;
                     let pb = *pt_map.get(b).ok_or_else(|| format!("Unknown point '{b}'"))?;
                     let lid = sk.add_line(pa, pb);
+                    if get_bool(&kw, "construction", false) {
+                        sk.lines[lid.0].construction = true;
+                    }
                     line_map.insert(id.to_string(), lid);
+                }
+                "arc" => {
+                    used_solver = true;
+                    let id = kw.get("id").or_else(|| pos.first()).ok_or("arc requires id")?.as_str()?;
+                    let c_name = kw.get("center").or_else(|| pos.get(1)).ok_or("arc requires center")?.as_str()?;
+                    let s_name = kw.get("start").or_else(|| pos.get(2)).ok_or("arc requires start")?.as_str()?;
+                    let e_name = kw.get("end").or_else(|| pos.get(3)).ok_or("arc requires end")?.as_str()?;
+                    let ccw = get_bool(&kw, "ccw", true);
+                    let pc = *pt_map.get(c_name).ok_or_else(|| format!("Unknown point '{c_name}'"))?;
+                    let ps = *pt_map.get(s_name).ok_or_else(|| format!("Unknown point '{s_name}'"))?;
+                    let pe = *pt_map.get(e_name).ok_or_else(|| format!("Unknown point '{e_name}'"))?;
+                    let aid = sk.add_arc(pc, ps, pe, ccw);
+                    arc_map.insert(id.to_string(), aid);
                 }
                 "sketch_circle" | "circle" => {
                     used_solver = true;
                     let id = kw.get("id").or_else(|| pos.first()).ok_or("circle requires id")?.as_str()?;
-                    let cid_name = kw.get("center_id").or_else(|| pos.get(1)).ok_or("circle requires center_id")?.as_str()?;
+                    let cid_name = kw.get("center_id").or_else(|| kw.get("center")).or_else(|| pos.get(1)).ok_or("circle requires center_id")?.as_str()?;
                     let r = get_num(&pos, &kw, "r", 2)?;
                     let cp = *pt_map.get(cid_name).ok_or_else(|| format!("Unknown point '{cid_name}'"))?;
                     let cid = sk.add_circle(cp, r);
+                    if get_bool(&kw, "construction", false) {
+                        sk.circles[cid.0].construction = true;
+                    }
                     circ_map.insert(id.to_string(), cid);
+                }
+                "coincident" => {
+                    used_solver = true;
+                    let p1 = *pt_map.get(pos[0].as_str()?).ok_or("Unknown point")?;
+                    let p2 = *pt_map.get(pos[1].as_str()?).ok_or("Unknown point")?;
+                    sk.constrain(Constraint::Coincident(p1, p2));
                 }
                 "horizontal" => {
                     used_solver = true;
-                    let lid_name = pos[0].as_str()?;
-                    let lid = *line_map.get(lid_name).ok_or_else(|| format!("Unknown line '{lid_name}'"))?;
-                    sk.constrain(Constraint::HorizontalLine(lid));
+                    if pos.len() >= 2 {
+                        let p1 = *pt_map.get(pos[0].as_str()?).ok_or("Unknown point")?;
+                        let p2 = *pt_map.get(pos[1].as_str()?).ok_or("Unknown point")?;
+                        sk.constrain(Constraint::Horizontal(p1, p2));
+                    } else {
+                        let lid_name = pos[0].as_str()?;
+                        let lid = *line_map.get(lid_name).ok_or_else(|| format!("Unknown line '{lid_name}'"))?;
+                        sk.constrain(Constraint::HorizontalLine(lid));
+                    }
                 }
                 "vertical" => {
                     used_solver = true;
-                    let lid_name = pos[0].as_str()?;
-                    let lid = *line_map.get(lid_name).ok_or_else(|| format!("Unknown line '{lid_name}'"))?;
-                    sk.constrain(Constraint::VerticalLine(lid));
+                    if pos.len() >= 2 {
+                        let p1 = *pt_map.get(pos[0].as_str()?).ok_or("Unknown point")?;
+                        let p2 = *pt_map.get(pos[1].as_str()?).ok_or("Unknown point")?;
+                        sk.constrain(Constraint::Vertical(p1, p2));
+                    } else {
+                        let lid_name = pos[0].as_str()?;
+                        let lid = *line_map.get(lid_name).ok_or_else(|| format!("Unknown line '{lid_name}'"))?;
+                        sk.constrain(Constraint::VerticalLine(lid));
+                    }
                 }
                 "parallel" => {
                     used_solver = true;
@@ -888,17 +932,107 @@ impl Env {
                     let d = pos[2].as_num()?;
                     sk.constrain(Constraint::Distance(p1, p2, d));
                 }
+                "horizontal_dist" => {
+                    used_solver = true;
+                    let p1 = *pt_map.get(pos[0].as_str()?).ok_or("Unknown point")?;
+                    let p2 = *pt_map.get(pos[1].as_str()?).ok_or("Unknown point")?;
+                    let d = pos[2].as_num()?;
+                    sk.constrain(Constraint::HorizontalDist(p1, p2, d));
+                }
+                "vertical_dist" => {
+                    used_solver = true;
+                    let p1 = *pt_map.get(pos[0].as_str()?).ok_or("Unknown point")?;
+                    let p2 = *pt_map.get(pos[1].as_str()?).ok_or("Unknown point")?;
+                    let d = pos[2].as_num()?;
+                    sk.constrain(Constraint::VerticalDist(p1, p2, d));
+                }
                 "radius" => {
                     used_solver = true;
-                    let c = *circ_map.get(pos[0].as_str()?).ok_or("Unknown circle")?;
+                    let name_id = pos[0].as_str()?;
                     let r = pos[1].as_num()?;
-                    sk.constrain(Constraint::RadiusCircle(c, r));
+                    if let Some(&c) = circ_map.get(name_id) {
+                        sk.constrain(Constraint::RadiusCircle(c, r));
+                    } else if let Some(&a) = arc_map.get(name_id) {
+                        sk.constrain(Constraint::RadiusArc(a, r));
+                    } else {
+                        return Err(format!("Unknown circle/arc '{name_id}'"));
+                    }
                 }
                 "tangent" => {
                     used_solver = true;
                     let l = *line_map.get(pos[0].as_str()?).ok_or("Unknown line")?;
+                    let target = pos[1].as_str()?;
+                    if let Some(&c) = circ_map.get(target) {
+                        sk.constrain(Constraint::TangentLineCircle(l, c));
+                    } else if let Some(&a) = arc_map.get(target) {
+                        sk.constrain(Constraint::TangentLineArc(l, a));
+                    } else {
+                        return Err(format!("Unknown circle/arc '{target}'"));
+                    }
+                }
+                "tangent_circles" => {
+                    used_solver = true;
+                    let c1 = *circ_map.get(pos[0].as_str()?).ok_or("Unknown circle")?;
+                    let c2 = *circ_map.get(pos[1].as_str()?).ok_or("Unknown circle")?;
+                    let external = get_bool(&kw, "external", true);
+                    sk.constrain(Constraint::TangentCircles { c1, c2, external });
+                }
+                "equal_length" => {
+                    used_solver = true;
+                    let l1 = *line_map.get(pos[0].as_str()?).ok_or("Unknown line")?;
+                    let l2 = *line_map.get(pos[1].as_str()?).ok_or("Unknown line")?;
+                    sk.constrain(Constraint::EqualLength(l1, l2));
+                }
+                "equal_radius" => {
+                    used_solver = true;
+                    let c1 = *circ_map.get(pos[0].as_str()?).ok_or("Unknown circle")?;
+                    let c2 = *circ_map.get(pos[1].as_str()?).ok_or("Unknown circle")?;
+                    sk.constrain(Constraint::EqualRadius(c1, c2));
+                }
+                "midpoint" => {
+                    used_solver = true;
+                    let p = *pt_map.get(pos[0].as_str()?).ok_or("Unknown point")?;
+                    let l = *line_map.get(pos[1].as_str()?).ok_or("Unknown line")?;
+                    sk.constrain(Constraint::Midpoint(p, l));
+                }
+                "symmetric_x" => {
+                    used_solver = true;
+                    let p1 = *pt_map.get(pos[0].as_str()?).ok_or("Unknown point")?;
+                    let p2 = *pt_map.get(pos[1].as_str()?).ok_or("Unknown point")?;
+                    sk.constrain(Constraint::SymmetricX(p1, p2));
+                }
+                "symmetric_y" => {
+                    used_solver = true;
+                    let p1 = *pt_map.get(pos[0].as_str()?).ok_or("Unknown point")?;
+                    let p2 = *pt_map.get(pos[1].as_str()?).ok_or("Unknown point")?;
+                    sk.constrain(Constraint::SymmetricY(p1, p2));
+                }
+                "symmetric_line" => {
+                    used_solver = true;
+                    let p1 = *pt_map.get(pos[0].as_str()?).ok_or("Unknown point")?;
+                    let p2 = *pt_map.get(pos[1].as_str()?).ok_or("Unknown point")?;
+                    let l = *line_map.get(pos[2].as_str()?).ok_or("Unknown line")?;
+                    sk.constrain(Constraint::SymmetricLine(p1, p2, l));
+                }
+                "point_on_line" => {
+                    used_solver = true;
+                    let p = *pt_map.get(pos[0].as_str()?).ok_or("Unknown point")?;
+                    let l = *line_map.get(pos[1].as_str()?).ok_or("Unknown line")?;
+                    sk.constrain(Constraint::PointOnLine(p, l));
+                }
+                "point_on_circle" => {
+                    used_solver = true;
+                    let p = *pt_map.get(pos[0].as_str()?).ok_or("Unknown point")?;
                     let c = *circ_map.get(pos[1].as_str()?).ok_or("Unknown circle")?;
-                    sk.constrain(Constraint::TangentLineCircle(l, c));
+                    sk.constrain(Constraint::PointOnCircle(p, c));
+                }
+                "concentric" => {
+                    used_solver = true;
+                    let c1 = *circ_map.get(pos[0].as_str()?).ok_or("Unknown circle")?;
+                    let c2 = *circ_map.get(pos[1].as_str()?).ok_or("Unknown circle")?;
+                    let p1 = sk.circles[c1.0].center;
+                    let p2 = sk.circles[c2.0].center;
+                    sk.constrain(Constraint::Coincident(p1, p2));
                 }
                 "angle" => {
                     used_solver = true;
@@ -913,6 +1047,7 @@ impl Env {
 
         if used_solver {
             let rep = sk.solve();
+            let svg = sk.to_svg();
             let mut profs = sk.extract_profiles(1e-4);
             for dl in direct_loops {
                 if let Some(p) = profs.first_mut() {
@@ -925,14 +1060,14 @@ impl Env {
                 .into_iter()
                 .next()
                 .ok_or("Solved sketch produced no closed profile")?;
-            Ok((prof, Some(rep)))
+            Ok((prof, Some(rep), Some(svg)))
         } else {
             let profs = Profile2D::from_loops(direct_loops);
             let prof = profs
                 .into_iter()
                 .next()
                 .ok_or("Sketch produced no closed loops")?;
-            Ok((prof, None))
+            Ok((prof, None, None))
         }
     }
 }
@@ -1190,6 +1325,7 @@ pub fn eval_script(src: &str) -> Result<EvalOutput, String> {
         solid,
         features: env.features,
         sketch_reports: env.sketch_reports,
+        sketch_svgs: env.sketch_svgs,
     })
 }
 
@@ -1248,5 +1384,47 @@ mod tests {
         assert!(out2.sketch_reports[0].1.converged);
         let mp2 = out2.solid.mass_properties(Some(SolidId(0)));
         assert!((mp2.volume - 60.0 * 35.0 * 8.0).abs() < 1e-4);
+
+        // Test full constrained mechanical link with tangent arcs, concentric holes, and symmetry!
+        let link_src = r#"
+            sketch rocker_link {
+                point("c0", 0, 0, fixed=true)
+                point("c1", 58, 1)
+                point("t0", 0, 14)
+                point("t1", 58, 15)
+                point("b0", 0, -14)
+                point("b1", 58, -15)
+                line("top", "t0", "t1")
+                line("bot", "b1", "b0")
+                arc("left_arc", "c0", "b0", "t0", ccw=false)
+                arc("right_arc", "c1", "t1", "b1", ccw=false)
+                horizontal("c0", "c1")
+                distance("c0", "c1", 60mm)
+                radius("left_arc", 15mm)
+                radius("right_arc", 15mm)
+                tangent("top", "left_arc")
+                tangent("top", "right_arc")
+                tangent("bot", "left_arc")
+                tangent("bot", "right_arc")
+                horizontal("top")
+                horizontal("bot")
+                circle(at=(0, 0), r=6mm)
+                circle(at=(60, 0), r=6mm)
+            }
+            part link_arm {
+                rocker_link | extrude(h=10mm)
+            }
+        "#;
+        let out3 = eval_script(link_src).expect("Rocker link constrained sketch failed");
+        assert!(out3.sketch_reports[0].1.converged);
+        assert!(out3.sketch_reports[0].1.max_residual < 1e-8);
+        assert!(out3.sketch_svgs[0].1.contains("<path d=\"M"));
+        let rep3 = out3.solid.validate(Some(SolidId(0)));
+        assert!(rep3.valid, "Rocker link invalid: {:?}", rep3.issues);
+        assert_eq!(rep3.genus, 2);
+        // Exact stadium area minus 2 holes: (60*30 + PI*15^2 - 2*PI*6^2) * 10
+        let exp3 = (60.0 * 30.0 + PI * 225.0 - 2.0 * PI * 36.0) * 10.0;
+        let mp3 = out3.solid.mass_properties(Some(SolidId(0)));
+        assert!((mp3.volume - exp3).abs() / exp3 < 1e-5);
     }
 }

@@ -28,6 +28,7 @@ fn print_help() {
                                   [--camera hero|rear|plan|front|top|right|bottom]\n\
                                   [--material aluminum|steel|titanium|blue|brass]\n\
            kyrn inspect <file.kyrn> [--step-audit]\n\
+           kyrn sketch <file.kyrn> [--svg out.svg]\n\
            kyrn mcp               (Start Slim 5-tool MCP server on stdio)\n\
            kyrn bench             (Run built-in B-Rep kernel performance & accuracy benchmark)",
         env!("CARGO_PKG_VERSION")
@@ -46,6 +47,7 @@ fn main() {
         "eval" => cmd_eval(&args[1..]),
         "render" => cmd_render(&args[1..]),
         "inspect" => cmd_inspect(&args[1..]),
+        "sketch" => cmd_sketch(&args[1..]),
         #[cfg(feature = "mcp")]
         "mcp" => {
             mcp::run_mcp_stdio();
@@ -378,6 +380,37 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
         let a = validate_step(&step);
         println!("\nSTEP AP242 Audit: valid={} entities={} dangling={} FACETED_BREP={} surfaces={:?}",
             a.valid_iso_10303_21, a.total_entities, a.dangling_refs, a.faceted_breps, a.surface_counts);
+    }
+    Ok(())
+}
+
+fn cmd_sketch(args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err("Usage: kyrn sketch <file.kyrn> [--svg out.svg]".to_string());
+    }
+    let src = load_script(&args[0])?;
+    let out = eval_script(&src)?;
+    if out.sketch_reports.is_empty() {
+        println!("No constrained 2D sketches found in '{}'.", args[0]);
+        return Ok(());
+    }
+    for (name, rep) in &out.sketch_reports {
+        println!(
+            "Sketch '{}': status={:?} converged={} dof={} vars={} eqs={} rank={} max_residual={:.2e} iters={}",
+            name, rep.status, rep.converged, rep.dof, rep.num_variables, rep.num_equations,
+            rep.jacobian_rank, rep.max_residual, rep.iterations
+        );
+    }
+    let mut i = 1;
+    while i < args.len() {
+        if args[i] == "--svg" {
+            i += 1;
+            if let (Some(path), Some((_, svg))) = (args.get(i), out.sketch_svgs.first()) {
+                fs::write(path, svg).map_err(|e| format!("Write SVG failed: {e}"))?;
+                println!("  SVG  -> {path} ({} bytes)", svg.len());
+            }
+        }
+        i += 1;
     }
     Ok(())
 }

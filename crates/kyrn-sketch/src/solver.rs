@@ -614,6 +614,26 @@ impl Sketch {
                 p.x, -p.y, c.radius, stroke, sw
             ));
         }
+        for a in &self.arcs {
+            let c = self.pt(a.center);
+            let s = self.pt(a.start);
+            let e = self.pt(a.end);
+            let r = s.distance(c).max(1e-6);
+            let a0 = (s.y - c.y).atan2(s.x - c.x);
+            let a1 = (e.y - c.y).atan2(e.x - c.x);
+            let mut sweep = if a.ccw { a1 - a0 } else { a0 - a1 };
+            while sweep <= 0.0 {
+                sweep += TAU;
+            }
+            let large_arc = if sweep > std::f64::consts::PI { 1 } else { 0 };
+            // SVG Y is inverted (-y), so CCW in math is sweep-flag=0 in SVG!
+            let svg_sweep = if a.ccw { 0 } else { 1 };
+            let stroke = if a.construction { "#64748b" } else { "#38bdf8" };
+            svg.push_str(&format!(
+                "<path d=\"M {:.3} {:.3} A {:.3} {:.3} 0 {} {} {:.3} {:.3}\" fill=\"none\" stroke=\"{}\" stroke-width=\"{:.3}\"/>\n",
+                s.x, -s.y, r, r, large_arc, svg_sweep, e.x, -e.y, stroke, sw
+            ));
+        }
         for p in &self.points {
             let fill = if p.fixed { "#f59e0b" } else { "#e2e8f0" };
             svg.push_str(&format!(

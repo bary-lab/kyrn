@@ -130,3 +130,11 @@ Tracking every autonomous local milestone (`v0.1.0` → `v1.0.0` → `v2.0.0` �
   - `kyrn-ops/src/boolean.rs`: Added `merge_coplanar_planar_faces` (with valence-2 collinear straight-edge collapse) + `compact_brep_faces` eliminating redundant Boolean seam faces and orphan arena entries (reducing Servo Flange `55 -> 50` faces, Gearbox `96 -> 88` faces with identical analytic volume to 9 digits!).
   - `kyrn-dsl/src/eval.rs`: Wired `edges(..., chain=true)`, `chamfer(d1=..., d2=...)`, and `chamfer(d=..., angle=30deg)`.
 - **Checks:** `RUSTFLAGS="-D warnings" cargo test --workspace` — 39/39 passed, zero warnings; all 4 industrial parts `VALID & WATERTIGHT`.
+
+
+## v1.4.0 — Extended 2D Constraint DSL (`arc`, `tangent`, `symmetry`, `concentric`) & `kyrn sketch` SVG CLI (`kyrn-sketch`, `kyrn-dsl`, `kyrn-cli`)
+- **Deliverables:**
+  - `kyrn-sketch/src/solver.rs`: Added exact SVG `<path A ...>` rendering for `SketchArc` entities in `Sketch::to_svg`.
+  - `kyrn-dsl/src/eval.rs`: Wired full 2D parametric constraint directives into `.kyrn` `sketch { ... }` blocks (`arc`, `coincident`, `horizontal`, `vertical`, `equal_length`, `equal_radius`, `midpoint`, `symmetric_x/y/line`, `point_on_line`, `point_on_circle`, `horizontal_dist`, `vertical_dist`, `concentric`, `tangent_circles`, `tangent` line-to-arc, `radius` for arcs, `construction=true`) and stored solved sketch SVG previews in `EvalOutput::sketch_svgs`. Verified full constrained tangent-arc mechanical rocker-link (`max_residual < 1e-8`, exact stadium extrusion volume `< 1e-5`, genus 2).
+  - `kyrn-cli/src/main.rs`: Added `kyrn sketch <file.kyrn> [--svg out.svg]` subcommand printing DOF, status, Jacobian rank, max residual, and exporting sketch SVG.
+- **Checks:** `RUSTFLAGS="-D warnings" cargo test --workspace` — 39/39 passed, zero warnings.
