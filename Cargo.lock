@@ -19,7 +19,6 @@ dependencies = [
  "kyrn-geom",
  "kyrn-io",
  "kyrn-math",
- "kyrn-ops",
  "kyrn-render",
  "kyrn-sketch",
 ]

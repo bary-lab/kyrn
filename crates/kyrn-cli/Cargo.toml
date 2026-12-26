@@ -12,17 +12,16 @@ path = "src/main.rs"
 default = ["render", "mcp", "drawings"]
 lite = []
 render = ["dep:kyrn-render"]
-mcp = []
+mcp = ["dep:kyrn-sketch"]
 drawings = []
 
 [dependencies]
 kyrn-math = { path = "../kyrn-math" }
 kyrn-geom = { path = "../kyrn-geom" }
 kyrn-brep = { path = "../kyrn-brep" }
-kyrn-sketch = { path = "../kyrn-sketch" }
-kyrn-ops = { path = "../kyrn-ops" }
 kyrn-io = { path = "../kyrn-io" }
 kyrn-dsl = { path = "../kyrn-dsl" }
+kyrn-sketch = { path = "../kyrn-sketch", optional = true }
 kyrn-render = { path = "../kyrn-render", optional = true }
 
 [lints]

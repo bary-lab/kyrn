@@ -1,3 +1,433 @@
+mod audit;
+mod json;
+#[cfg(feature = "mcp")]
+mod mcp;
+
+use audit::run_engineering_audit;
+use kyrn_brep::{SolidId, TessellationConfig};
+use kyrn_dsl::eval_script;
+use kyrn_io::{
+    export_3mf, export_dxf, export_glb, export_step, export_stl_binary, export_svg_4view,
+    validate_step, StepSchema,
+};
+use std::env;
+use std::fs;
+use std::process;
+use std::time::Instant;
+
+fn print_help() {
+    println!(
+        "kyrn v{} — Pure-Rust AI-Native True B-Rep / NURBS Mechanical CAD Kernel\n\n\
+         USAGE:\n\
+           kyrn build <file.kyrn> [--step out.step] [--ap214|--ap242] [--stl out.stl]\n\
+                                  [--3mf out.3mf] [--glb out.glb] [--dxf out.dxf]\n\
+                                  [--svg out.svg] [--png out.png] [--quad out_quad.png]\n\
+                                  [--material aluminum|steel|titanium|blue|brass]\n\
+           kyrn eval  <file.kyrn> [--material aluminum|steel|titanium] [--min-wall 1.5] [--json]\n\
+           kyrn render <file.kyrn> -o <out.png> [--quad] [--width 800] [--height 600]\n\
+                                  [--camera hero|rear|plan|front|top|right|bottom]\n\
+                                  [--material aluminum|steel|titanium|blue|brass]\n\
+           kyrn inspect <file.kyrn> [--step-audit]\n\
+           kyrn mcp               (Start Slim 5-tool MCP server on stdio)\n\
+           kyrn bench             (Run built-in B-Rep kernel performance & accuracy benchmark)",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
 fn main() {
-    println!("kyrn v0.1.0 — Pure-Rust True B-Rep / NURBS Mechanical CAD Kernel");
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+        print_help();
+        return;
+    }
+
+    let res = match args[0].as_str() {
+        "build" => cmd_build(&args[1..]),
+        "eval" => cmd_eval(&args[1..]),
+        "render" => cmd_render(&args[1..]),
+        "inspect" => cmd_inspect(&args[1..]),
+        #[cfg(feature = "mcp")]
+        "mcp" => {
+            mcp::run_mcp_stdio();
+            Ok(())
+        }
+        "bench" => cmd_bench(),
+        "--version" | "-V" => {
+            println!("kyrn {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        other => Err(format!("Unknown subcommand '{other}'. Run `kyrn --help`.")),
+    };
+
+    if let Err(e) = res {
+        eprintln!("kyrn error: {e}");
+        process::exit(1);
+    }
+}
+
+fn load_script(path: &str) -> Result<String, String> {
+    fs::read_to_string(path).map_err(|e| format!("Failed to read '{path}': {e}"))
+}
+
+fn cmd_build(args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err("Usage: kyrn build <file.kyrn> [export flags...]".to_string());
+    }
+    let src = load_script(&args[0])?;
+    let t0 = Instant::now();
+    let out = eval_script(&src)?;
+    let build_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let mut step_out: Option<String> = None;
+    let mut stl_out: Option<String> = None;
+    let mut tmf_out: Option<String> = None;
+    let mut glb_out: Option<String> = None;
+    let mut dxf_out: Option<String> = None;
+    let mut svg_out: Option<String> = None;
+    let mut png_out: Option<String> = None;
+    let mut quad_out: Option<String> = None;
+    let mut schema = StepSchema::Ap242;
+    let mut material = "aluminum".to_string();
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--step" => {
+                i += 1;
+                step_out = args.get(i).cloned();
+            }
+            "--ap214" => schema = StepSchema::Ap214,
+            "--ap242" => schema = StepSchema::Ap242,
+            "--stl" => {
+                i += 1;
+                stl_out = args.get(i).cloned();
+            }
+            "--3mf" => {
+                i += 1;
+                tmf_out = args.get(i).cloned();
+            }
+            "--glb" => {
+                i += 1;
+                glb_out = args.get(i).cloned();
+            }
+            "--dxf" => {
+                i += 1;
+                dxf_out = args.get(i).cloned();
+            }
+            "--svg" => {
+                i += 1;
+                svg_out = args.get(i).cloned();
+            }
+            "--png" => {
+                i += 1;
+                png_out = args.get(i).cloned();
+            }
+            "--quad" => {
+                i += 1;
+                quad_out = args.get(i).cloned();
+            }
+            "--material" => {
+                i += 1;
+                if let Some(m) = args.get(i) {
+                    material = m.clone();
+                }
+            }
+            other => return Err(format!("Unknown flag '{other}'")),
+        }
+        i += 1;
+    }
+
+    let topo = out.solid.validate(Some(SolidId(0)));
+    let mp = out.solid.mass_properties(Some(SolidId(0)));
+    println!(
+        "Built '{}' in {:.1} ms | V={} E={} F={} G={} | vol={:.2} mm3 | {}",
+        out.part_name,
+        build_ms,
+        topo.vertices,
+        topo.edges,
+        topo.faces,
+        topo.genus,
+        mp.volume,
+        if topo.valid { "VALID & WATERTIGHT" } else { "CHECK TOPOLOGY" }
+    );
+
+    if let Some(ref p) = step_out {
+        let s = export_step(&out.solid, Some(SolidId(0)), &out.part_name, schema);
+        let audit = validate_step(&s);
+        fs::write(p, &s).map_err(|e| e.to_string())?;
+        println!(
+            "  STEP -> {p} ({} bytes, valid={}, FACETED_BREP={}, faces={})",
+            s.len(),
+            audit.valid_iso_10303_21,
+            audit.faceted_breps,
+            audit.advanced_faces
+        );
+    }
+
+    let need_mesh = stl_out.is_some() || tmf_out.is_some() || glb_out.is_some();
+    if need_mesh {
+        let mesh = out.solid.tessellate(Some(SolidId(0)), TessellationConfig::fine());
+        if let Some(ref p) = stl_out {
+            let bytes = export_stl_binary(&mesh, &out.part_name);
+            fs::write(p, &bytes).map_err(|e| e.to_string())?;
+            println!("  STL  -> {p} ({} tris, {} bytes)", mesh.indices.len(), bytes.len());
+        }
+        if let Some(ref p) = tmf_out {
+            let bytes = export_3mf(&mesh, &out.part_name);
+            fs::write(p, &bytes).map_err(|e| e.to_string())?;
+            println!("  3MF  -> {p} ({} bytes)", bytes.len());
+        }
+        if let Some(ref p) = glb_out {
+            let bytes = export_glb(&mesh, &out.part_name, [0.76, 0.79, 0.83, 1.0], 0.82, 0.28);
+            fs::write(p, &bytes).map_err(|e| e.to_string())?;
+            println!("  GLB  -> {p} ({} bytes)", bytes.len());
+        }
+    }
+
+    if let Some(ref p) = dxf_out {
+        let s = export_dxf(&out.solid, Some(SolidId(0)), &out.part_name);
+        fs::write(p, &s).map_err(|e| e.to_string())?;
+        println!("  DXF  -> {p} ({} bytes)", s.len());
+    }
+    if let Some(ref p) = svg_out {
+        let s = export_svg_4view(&out.solid, Some(SolidId(0)), &out.part_name);
+        fs::write(p, &s).map_err(|e| e.to_string())?;
+        println!("  SVG  -> {p} ({} bytes)", s.len());
+    }
+
+    #[cfg(feature = "render")]
+    {
+        let mat_preset = parse_material(&material);
+        if let Some(ref p) = png_out {
+            let img = kyrn_render::render_view(
+                &out.solid,
+                Some(SolidId(0)),
+                &kyrn_render::RenderConfig {
+                    material: mat_preset,
+                    label: Some(out.part_name.clone()),
+                    ..Default::default()
+                },
+            );
+            let bytes = img.to_png_bytes();
+            fs::write(p, &bytes).map_err(|e| e.to_string())?;
+            println!("  PNG  -> {p} ({}x{}, {} bytes)", img.width, img.height, bytes.len());
+        }
+        if let Some(ref p) = quad_out {
+            let img = kyrn_render::render_quad_sheet(
+                &out.solid,
+                Some(SolidId(0)),
+                &out.part_name,
+                mat_preset,
+            );
+            let bytes = img.to_png_bytes();
+            fs::write(p, &bytes).map_err(|e| e.to_string())?;
+            println!("  QUAD -> {p} ({}x{}, {} bytes)", img.width, img.height, bytes.len());
+        }
+    }
+    #[cfg(not(feature = "render"))]
+    {
+        let _ = (&png_out, &quad_out, &material);
+    }
+
+    Ok(())
+}
+
+fn cmd_eval(args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err("Usage: kyrn eval <file.kyrn> [--material aluminum] [--min-wall 1.5] [--json]".to_string());
+    }
+    let src = load_script(&args[0])?;
+    let mut material = "aluminum".to_string();
+    let mut min_wall = 1.5_f64;
+    let mut as_json = false;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--material" => {
+                i += 1;
+                if let Some(m) = args.get(i) {
+                    material = m.clone();
+                }
+            }
+            "--min-wall" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    min_wall = v.parse().map_err(|_| "invalid --min-wall")?;
+                }
+            }
+            "--json" => as_json = true,
+            other => return Err(format!("Unknown flag '{other}'")),
+        }
+        i += 1;
+    }
+
+    let out = eval_script(&src)?;
+    let audit = run_engineering_audit(&out.solid, Some(SolidId(0)), &out.part_name, &material, min_wall);
+    if as_json {
+        println!("{}", audit.to_json());
+    } else {
+        print!("{}", audit.to_pretty_summary());
+    }
+    Ok(())
+}
+
+fn cmd_render(args: &[String]) -> Result<(), String> {
+    #[cfg(not(feature = "render"))]
+    {
+        let _ = args;
+        return Err("kyrn was compiled in lite mode without --features render".to_string());
+    }
+    #[cfg(feature = "render")]
+    {
+        if args.is_empty() {
+            return Err("Usage: kyrn render <file.kyrn> -o <out.png> [--quad]".to_string());
+        }
+        let src = load_script(&args[0])?;
+        let mut out_path = "render.png".to_string();
+        let mut quad = false;
+        let mut width = 800u32;
+        let mut height = 600u32;
+        let mut camera = kyrn_render::CameraPreset::HeroIso;
+        let mut material = kyrn_render::MaterialPreset::Aluminum6061;
+
+        let mut i = 1;
+        while i < args.len() {
+            match args[i].as_str() {
+                "-o" | "--out" => {
+                    i += 1;
+                    out_path = args.get(i).cloned().ok_or("Missing -o path")?;
+                }
+                "--quad" => quad = true,
+                "--width" => {
+                    i += 1;
+                    width = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(800);
+                }
+                "--height" => {
+                    i += 1;
+                    height = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(600);
+                }
+                "--material" => {
+                    i += 1;
+                    material = parse_material(args.get(i).map(|s| s.as_str()).unwrap_or("aluminum"));
+                }
+                "--camera" => {
+                    i += 1;
+                    camera = match args.get(i).map(|s| s.as_str()).unwrap_or("hero") {
+                        "rear" => kyrn_render::CameraPreset::RearIso,
+                        "plan" => kyrn_render::CameraPreset::HighPlan,
+                        "front" => kyrn_render::CameraPreset::Front,
+                        "top" => kyrn_render::CameraPreset::Top,
+                        "right" => kyrn_render::CameraPreset::Right,
+                        "bottom" => kyrn_render::CameraPreset::BottomIso,
+                        _ => kyrn_render::CameraPreset::HeroIso,
+                    };
+                }
+                other => return Err(format!("Unknown render flag '{other}'")),
+            }
+            i += 1;
+        }
+        let out = eval_script(&src)?;
+        let img = if quad {
+            kyrn_render::render_quad_sheet(&out.solid, Some(SolidId(0)), &out.part_name, material)
+        } else {
+            kyrn_render::render_view(
+                &out.solid,
+                Some(SolidId(0)),
+                &kyrn_render::RenderConfig {
+                    width,
+                    height,
+                    camera,
+                    material,
+                    label: Some(out.part_name.clone()),
+                    ..Default::default()
+                },
+            )
+        };
+        let bytes = img.to_png_bytes();
+        fs::write(&out_path, &bytes).map_err(|e| e.to_string())?;
+        println!("Rendered {out_path} ({}x{}, {} bytes)", img.width, img.height, bytes.len());
+        Ok(())
+    }
+}
+
+fn cmd_inspect(args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err("Usage: kyrn inspect <file.kyrn> [--step-audit]".to_string());
+    }
+    let src = load_script(&args[0])?;
+    let out = eval_script(&src)?;
+    let fids = out.solid.solid_faces(SolidId(0));
+    println!("Part '{}' — {} faces, {} edges, {} vertices",
+        out.part_name, fids.len(), out.solid.edges.len(), out.solid.vertices.len());
+    for fid in fids {
+        let f = &out.solid.faces[fid.0];
+        let (u, v, pt) = out.solid.face_interior_sample(fid);
+        let n = out.solid.face_normal(fid, u, v);
+        println!(
+            "  F{:02}: {:10} role={:14} pt=({:6.2},{:6.2},{:6.2}) n=({:5.2},{:5.2},{:5.2}) loops=1+{}",
+            fid.0,
+            f.surface.kind().as_str(),
+            f.feature.role,
+            pt.x, pt.y, pt.z,
+            n.x, n.y, n.z,
+            f.inner_loops.len()
+        );
+    }
+    if args.iter().any(|a| a == "--step-audit") {
+        let step = export_step(&out.solid, Some(SolidId(0)), &out.part_name, StepSchema::Ap242);
+        let a = validate_step(&step);
+        println!("\nSTEP AP242 Audit: valid={} entities={} dangling={} FACETED_BREP={} surfaces={:?}",
+            a.valid_iso_10303_21, a.total_entities, a.dangling_refs, a.faceted_breps, a.surface_counts);
+    }
+    Ok(())
+}
+
+fn cmd_bench() -> Result<(), String> {
+    let cases = [
+        (
+            "Filleted Box (12-edge R5 exact spheres)",
+            r#"part b { box(w=40mm, d=40mm, h=40mm) | edges(sharp_only=true) | fillet(r=5mm) }"#,
+        ),
+        (
+            "Shelled Rounded Enclosure (3mm wall)",
+            r#"part e { box(w=100mm, d=70mm, h=30mm) | edges(parallel="z", outer=true) | fillet(r=10mm) | shell(t=3mm, open="top") }"#,
+        ),
+        (
+            "Servo Flange (Boss + Torus Fillet + 5 Holes)",
+            r#"part f { box(w=86mm, d=86mm, h=12mm) | edges(parallel="z", outer=true) | fillet(r=10mm) | union(cylinder(d=50mm, h=8mm, at=(0,0,6mm))) | edges(kind="circle", convex=false) | fillet(r=2.5mm) | hole(at=(0,0,14mm), d=24mm) | pattern_circular(count=4, axis="z") { hole(at=(31mm,31mm,6mm), d=6.6mm, cbore_d=11mm, cbore_depth=6mm) } }"#,
+        ),
+        (
+            "Multi-Section C2 NURBS Loft Transition",
+            r#"part l { loft(sections=[section(z=0mm, circle(r=18mm)), section(z=25mm, rounded_rect(w=44mm, h=28mm, r=6mm)), section(z=50mm, circle(r=14mm))]) }"#,
+        ),
+    ];
+    println!("=== Kyrn Built-in Benchmark Suite ===");
+    for (label, src) in cases {
+        let t0 = Instant::now();
+        let out = eval_script(src)?;
+        let build_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let t1 = Instant::now();
+        let step = export_step(&out.solid, Some(SolidId(0)), &out.part_name, StepSchema::Ap242);
+        let step_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        let t2 = Instant::now();
+        let mesh = out.solid.tessellate(Some(SolidId(0)), TessellationConfig::default());
+        let tess_ms = t2.elapsed().as_secs_f64() * 1000.0;
+        let topo = out.solid.validate(Some(SolidId(0)));
+        println!(
+            "{:46} | build {:6.1}ms | STEP {:4.1}ms ({:5}B) | tess {:5.1}ms ({:5} tris) | F={:2} G={} valid={}",
+            label, build_ms, step_ms, step.len(), tess_ms, mesh.indices.len(), topo.faces, topo.genus, topo.valid
+        );
+    }
+    Ok(())
+}
+
+#[cfg(feature = "render")]
+fn parse_material(s: &str) -> kyrn_render::MaterialPreset {
+    match s.to_ascii_lowercase().as_str() {
+        "steel" => kyrn_render::MaterialPreset::MachinedSteel,
+        "titanium" => kyrn_render::MaterialPreset::Titanium,
+        "blue" => kyrn_render::MaterialPreset::AnodizedBlue,
+        "brass" => kyrn_render::MaterialPreset::MachinedBrass,
+        _ => kyrn_render::MaterialPreset::Aluminum6061,
+    }
 }

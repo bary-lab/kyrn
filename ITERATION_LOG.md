@@ -78,3 +78,13 @@ Tracking every autonomous local milestone (`v0.1.0` → `v1.0.0` → `v2.0.0` �
 ## v0.12.0 — Compact AI-Native Parametric CAD DSL (`kyrn-dsl`)
 - **Deliverables:** Hand-written zero-dependency Lexer (`mm`/`cm`/`in`/`deg`/`rad` units), recursive-descent Parser, and Evaluator (`eval_script`) supporting `let`, `sketch` (both direct profiles and full Levenberg-Marquardt constrained 2D sketches), `part`, pipe operators (`|`), semantic queries (`edges(parallel=..., outer=..., on_face=..., kind=..., convex=...)`, `faces(...)`), analytic `fillet`/`chamfer`/`shell`/`hole`/`pattern_linear`/`pattern_circular`/`loft`/`pipe`/`sweep`/`revolve`/`extrude`, and binary `+`/`-`/`&` Booleans.
 - **Checks:** `RUSTFLAGS="-D warnings" cargo test -p kyrn-dsl` — full 5-hole filleted & counterbored servo flange (`genus = 5`, Euler-Poincaré valid & watertight) and constrained 2D sketch extrusion passed!
+
+## v0.13.0 — CLI, Engineering `eval` Audit, Slim 5-Tool MCP Server & Size Audit (`kyrn-cli`)
+- **Deliverables:**
+  - `audit.rs`: Complete Engineering DFM `eval` (exact volume/area/mass/centroid/principal inertia, Euler-Poincaré topology verification, live STEP AP242 conformance audit, inward-normal ray-cast minimum wall thickness check, 3-axis / 2-setup / 6-side CNC machining accessibility & undercut analysis).
+  - `mcp.rs`: Zero-dependency JSON-RPC 2.0 Slim 5-Tool MCP Server (`kyrn_build`, `kyrn_eval`, `kyrn_render`, `kyrn_inspect`, `kyrn_sketch_solve`).
+  - `main.rs`: Full CLI (`build`, `eval`, `render`, `inspect`, `mcp`, `bench`) with `lite` feature flag.
+- **Binary Size Audit:**
+  - Full `release-lite` (all features including PBR PNG renderer, 4-view SVG/DXF, STEP AP214/242, MCP): **735 KB (0.72 MB)** — well under the 2.5 MB limit!
+  - `lite` profile (`--no-default-features --features lite`): **702 KB (0.69 MB)** — well under the 1.2 MB limit!
+- **Checks:** `RUSTFLAGS="-D warnings" cargo test --workspace` — 32/32 passed, zero warnings.
