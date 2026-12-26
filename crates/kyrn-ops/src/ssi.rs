@@ -234,32 +234,23 @@ fn intersect_plane_cylinder(
         let foot = cf.origin - n_rad * dist;
         let tang = cf.z.cross(n_rad).normalize();
         let h_sq = radius * radius - dist * dist;
+        if h_sq <= 1e-6 * radius * radius {
+            // Pure grazing tangent contact has zero transverse overlap; avoid zero-width DCEL slits.
+            return SsiResult::Disjoint;
+        }
         let mut out = Vec::new();
-        if h_sq <= 1e-8 * radius * radius {
-            if let Some((t0, t1)) = clip_line_to_bbox(foot, cf.z, bb) {
+        let h = h_sq.sqrt();
+        for sign in [-1.0, 1.0] {
+            let o = foot + tang * (sign * h);
+            if let Some((t0, t1)) = clip_line_to_bbox(o, cf.z, bb) {
                 out.push(SsiCurve::new(
                     Curve3D::Line {
-                        origin: foot,
+                        origin: o,
                         dir: cf.z,
                     },
                     t0,
                     t1,
                 ));
-            }
-        } else {
-            let h = h_sq.sqrt();
-            for sign in [-1.0, 1.0] {
-                let o = foot + tang * (sign * h);
-                if let Some((t0, t1)) = clip_line_to_bbox(o, cf.z, bb) {
-                    out.push(SsiCurve::new(
-                        Curve3D::Line {
-                            origin: o,
-                            dir: cf.z,
-                        },
-                        t0,
-                        t1,
-                    ));
-                }
             }
         }
         return if out.is_empty() {
@@ -270,6 +261,8 @@ fn intersect_plane_cylinder(
     }
 
     // Oblique plane intersecting cylinder -> exact analytic Ellipse!
+    // Split the ellipse at the cylinder's `y_local == 0` seam generator angles so both half-cylinders
+    // receive exact bit-identical seam endpoints!
     let t_center = (pf.origin - cf.origin).dot(pf.z) / cos_a;
     let center = cf.origin + cf.z * t_center;
     let minor_dir = pf.z.cross(cf.z).normalize();
@@ -286,9 +279,18 @@ fn intersect_plane_cylinder(
         major,
         minor: radius,
     };
+    // Solve `cf.y . (major_dir * major * cos(t) + minor_dir * radius * sin(t)) = 0` for seam angle `t_seam`
+    let a_c = cf.y.dot(major_dir) * major;
+    let b_s = cf.y.dot(minor_dir) * radius;
+    let t_seam = if a_c.hypot(b_s) > 1e-9 {
+        kyrn_math::normalize_angle((-a_c).atan2(b_s))
+    } else {
+        0.0
+    };
+    let t0 = t_seam.rem_euclid(PI);
     SsiResult::Curves(vec![
-        SsiCurve::new(ell.clone(), 0.0, PI),
-        SsiCurve::new(ell, PI, TAU),
+        SsiCurve::new(ell.clone(), t0, t0 + PI),
+        SsiCurve::new(ell, t0 + PI, t0 + TAU),
     ])
 }
 
@@ -415,7 +417,8 @@ fn intersect_cylinder_cylinder(
         // Parallel axes: solve in f1's XY plane!
         let p2_loc = f1.world_to_local(f2.origin);
         let pts = circle_circle_2d(Vec2::ZERO, r1, Vec2::new(p2_loc.x, p2_loc.y), r2);
-        if pts.is_empty() {
+        if pts.len() < 2 {
+            // Disjoint or pure tangent kissing line (zero transverse overlap)
             return SsiResult::Disjoint;
         }
         let mut out = Vec::new();

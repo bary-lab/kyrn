@@ -147,3 +147,11 @@ Tracking every autonomous local milestone (`v0.1.0` → `v1.0.0` → `v2.0.0` �
   - `kyrn-cli/src/main.rs`: Upgraded `kyrn inspect` to accept `.step`/`.stp` files directly via `import_step` and compute live STEP round-trip volume error on `--step-audit`.
   - `crates/kyrn-cli/tests/step_roundtrip.rs`: Proved exact AP242 **and** AP214 STEP export → import round-trip invariance (`VALID & WATERTIGHT`, identical `V/E/F/G`, `< 1e-5` volume & surface area delta) across all 4 industrial parts!
 - **Checks:** `RUSTFLAGS="-D warnings" cargo test --workspace` — 41/41 passed, zero warnings.
+
+
+## v1.6.0 — Multi-Shell Internal Voids (`BREP_WITH_VOIDS`), Coaxial Stepped & Oblique Elliptic Booleans (`kyrn-ops`, `kyrn-io`)
+- **Deliverables:**
+  - `kyrn-ops/src/boolean.rs`: Added BFS edge-connected shell component partitioning in `compact_brep_faces` creating genuine multi-shell solids (`outer_shell` + `inner_shells`, $S \ge 2$) for enclosed hollow cavities (e.g., `Box - InnerBox`, `Box - InnerSphere` with exact $V - E + F = 2(S - G) = 4$).
+  - `kyrn-io/src/{step.rs, step_import.rs}`: Implemented true ISO-10303-42 `BREP_WITH_VOIDS` + `ORIENTED_CLOSED_SHELL` STEP AP214/AP242 export and round-trip import!
+  - `kyrn-ops/src/ssi.rs`: Hardened grazing tangent plane-cylinder and parallel cylinder-cylinder contacts (preventing zero-width DCEL slits), and upgraded oblique plane-cylinder `Ellipse` SSI to split cleanly at the cylinder's `y_local == 0` seam generator angle (`< 1e-4` volume accuracy on 30°-slanted elliptic bores!).
+- **Checks:** `RUSTFLAGS="-D warnings" cargo test --workspace --release` — 44/44 passed, zero warnings.

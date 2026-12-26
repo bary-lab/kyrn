@@ -370,83 +370,100 @@ pub fn export_step(
 
     let world_ax = w.axis2(Frame3::WORLD);
 
-    let face_ids = match solid_id {
-        Some(sid) if sid.0 < brep.solids.len() => brep.solid_faces(sid),
-        _ => (0..brep.faces.len()).map(FaceId).collect(),
+    // Partition shells: outer shell + optional internal void shells (ISO-10303-42 BREP_WITH_VOIDS!)
+    let (outer_fids, inner_shell_fids): (Vec<FaceId>, Vec<Vec<FaceId>>) = match solid_id {
+        Some(sid) if sid.0 < brep.solids.len() => {
+            let s = &brep.solids[sid.0];
+            let outer = brep.shells[s.outer_shell.0].faces.clone();
+            let inners = s
+                .inner_shells
+                .iter()
+                .map(|&ish| brep.shells[ish.0].faces.clone())
+                .collect();
+            (outer, inners)
+        }
+        _ => ((0..brep.faces.len()).map(FaceId).collect(), Vec::new()),
     };
 
-    // Emit shared VERTEX_POINT entities for all active vertices
+    // Emit shared VERTEX_POINT & EDGE_CURVE entities across all active shells
     let mut vp_map: HashMap<VertexId, usize> = HashMap::new();
     let mut ec_map: HashMap<EdgeId, usize> = HashMap::new();
 
-    let mut get_vp = |w: &mut StepWriter, vid: VertexId| -> usize {
-        if let Some(&id) = vp_map.get(&vid) {
-            return id;
-        }
-        let p_id = w.pt(brep.vertices[vid.0].point);
-        let vp_id = w.add(format!("VERTEX_POINT('',#{p_id})"));
-        vp_map.insert(vid, vp_id);
-        vp_id
-    };
-
-    let mut get_ec = |w: &mut StepWriter, eid: EdgeId| -> usize {
-        if let Some(&id) = ec_map.get(&eid) {
-            return id;
-        }
-        let e = &brep.edges[eid.0];
-        let vs = get_vp(w, e.start);
-        let ve = get_vp(w, e.end);
-        let c_id = w.write_curve(&e.curve);
-        let same = if e.t_end >= e.t_start { ".T." } else { ".F." };
-        let ec_id = w.add(format!("EDGE_CURVE('',#{vs},#{ve},#{c_id},{same})"));
-        ec_map.insert(eid, ec_id);
-        ec_id
-    };
-
-    // Emit ADVANCED_FACE entities
-    let mut step_faces = Vec::with_capacity(face_ids.len());
-    for fid in face_ids {
-        let f = &brep.faces[fid.0];
-        let (surf_id, flip_sense) = w.write_surface(&f.surface);
-        let effective_sense = if flip_sense {
-            !f.same_sense
-        } else {
-            f.same_sense
-        };
-
-        let mut emit_bound = |w: &mut StepWriter, lid: LoopId, is_outer: bool| -> usize {
-            let lp = &brep.loops[lid.0];
-            let mut oe_ids = Vec::with_capacity(lp.edges.len());
-            for &oe in &lp.edges {
-                let ec_id = get_ec(w, oe.edge);
-                let ori = if oe.forward { ".T." } else { ".F." };
-                oe_ids.push(w.add(format!("ORIENTED_EDGE('',*,*,#{ec_id},{ori})")));
-            }
-            let el_id = w.add(format!("EDGE_LOOP('',({}))", fmt_ref_list(&oe_ids)));
-            let kw = if is_outer {
-                "FACE_OUTER_BOUND"
+    let mut emit_shell_faces = |w: &mut StepWriter, fids: &[FaceId]| -> usize {
+        let mut step_faces = Vec::with_capacity(fids.len());
+        for &fid in fids {
+            let f = &brep.faces[fid.0];
+            let (surf_id, flip_sense) = w.write_surface(&f.surface);
+            let effective_sense = if flip_sense {
+                !f.same_sense
             } else {
-                "FACE_BOUND"
+                f.same_sense
             };
-            w.add(format!("{kw}('',#{el_id},.T.)"))
-        };
 
-        let mut bound_ids = vec![emit_bound(&mut w, f.outer_loop, true)];
-        for &il in &f.inner_loops {
-            bound_ids.push(emit_bound(&mut w, il, false));
+            let mut emit_bound = |w: &mut StepWriter, lid: LoopId, is_outer: bool| -> usize {
+                let lp = &brep.loops[lid.0];
+                let mut oe_ids = Vec::with_capacity(lp.edges.len());
+                for &oe in &lp.edges {
+                    let ec_id = if let Some(&id) = ec_map.get(&oe.edge) {
+                        id
+                    } else {
+                        let e = &brep.edges[oe.edge.0];
+                        let vs = *vp_map.entry(e.start).or_insert_with(|| {
+                            let p_id = w.pt(brep.vertices[e.start.0].point);
+                            w.add(format!("VERTEX_POINT('',#{p_id})"))
+                        });
+                        let ve = *vp_map.entry(e.end).or_insert_with(|| {
+                            let p_id = w.pt(brep.vertices[e.end.0].point);
+                            w.add(format!("VERTEX_POINT('',#{p_id})"))
+                        });
+                        let c_id = w.write_curve(&e.curve);
+                        let same = if e.t_end >= e.t_start { ".T." } else { ".F." };
+                        let id = w.add(format!("EDGE_CURVE('',#{vs},#{ve},#{c_id},{same})"));
+                        ec_map.insert(oe.edge, id);
+                        id
+                    };
+                    let ori = if oe.forward { ".T." } else { ".F." };
+                    oe_ids.push(w.add(format!("ORIENTED_EDGE('',*,*,#{ec_id},{ori})")));
+                }
+                let el_id = w.add(format!("EDGE_LOOP('',({}))", fmt_ref_list(&oe_ids)));
+                let kw = if is_outer {
+                    "FACE_OUTER_BOUND"
+                } else {
+                    "FACE_BOUND"
+                };
+                w.add(format!("{kw}('',#{el_id},.T.)"))
+            };
+
+            let mut bound_ids = vec![emit_bound(w, f.outer_loop, true)];
+            for &il in &f.inner_loops {
+                bound_ids.push(emit_bound(w, il, false));
+            }
+
+            let sense_str = if effective_sense { ".T." } else { ".F." };
+            let af_id = w.add(format!(
+                "ADVANCED_FACE('{}',({}),#{surf_id},{sense_str})",
+                f.feature.role,
+                fmt_ref_list(&bound_ids)
+            ));
+            step_faces.push(af_id);
         }
+        w.add(format!("CLOSED_SHELL('',({}))", fmt_ref_list(&step_faces)))
+    };
 
-        let sense_str = if effective_sense { ".T." } else { ".F." };
-        let af_id = w.add(format!(
-            "ADVANCED_FACE('{}',({}),#{surf_id},{sense_str})",
-            f.feature.role,
-            fmt_ref_list(&bound_ids)
-        ));
-        step_faces.push(af_id);
-    }
-
-    let cs_id = w.add(format!("CLOSED_SHELL('',({}))", fmt_ref_list(&step_faces)));
-    let msb_id = w.add(format!("MANIFOLD_SOLID_BREP('{part_name}',#{cs_id})"));
+    let cs_id = emit_shell_faces(&mut w, &outer_fids);
+    let msb_id = if inner_shell_fids.is_empty() {
+        w.add(format!("MANIFOLD_SOLID_BREP('{part_name}',#{cs_id})"))
+    } else {
+        let mut void_ids = Vec::with_capacity(inner_shell_fids.len());
+        for inner_fids in &inner_shell_fids {
+            let inner_cs = emit_shell_faces(&mut w, inner_fids);
+            void_ids.push(w.add(format!("ORIENTED_CLOSED_SHELL('',*,#{inner_cs},.T.)")));
+        }
+        w.add(format!(
+            "BREP_WITH_VOIDS('{part_name}',#{cs_id},({}))",
+            fmt_ref_list(&void_ids)
+        ))
+    };
     let abrep = w.add(format!(
         "ADVANCED_BREP_SHAPE_REPRESENTATION('{part_name}',(#{world_ax},#{msb_id}),#{geom_ctx})"
     ));
@@ -537,7 +554,7 @@ pub fn validate_step(content: &str) -> StepAudit {
                 let body = rhs.trim().trim_end_matches(';').to_string();
                 let upper = body.to_ascii_uppercase();
 
-                if upper.starts_with("MANIFOLD_SOLID_BREP") {
+                if upper.starts_with("MANIFOLD_SOLID_BREP") || upper.starts_with("BREP_WITH_VOIDS") {
                     manifold_solid_breps += 1;
                 } else if upper.starts_with("FACETED_BREP") {
                     faceted_breps += 1;

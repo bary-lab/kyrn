@@ -81,23 +81,26 @@ pub fn import_step(content: &str) -> Result<BRep, String> {
         edge_cache: HashMap::new(),
     };
 
-    // Find all `MANIFOLD_SOLID_BREP` entities (or fall back to `CLOSED_SHELL` / `ADVANCED_FACE`)
+    // Find all `MANIFOLD_SOLID_BREP` and `BREP_WITH_VOIDS` entities
     let mut msb_ids: Vec<usize> = entities
         .iter()
         .filter_map(|(&id, ent)| match ent {
-            StepEntity::Simple { name, .. } if name == "MANIFOLD_SOLID_BREP" => Some(id),
+            StepEntity::Simple { name, .. }
+                if name == "MANIFOLD_SOLID_BREP" || name == "BREP_WITH_VOIDS" =>
+            {
+                Some(id)
+            }
             _ => None,
         })
         .collect();
     msb_ids.sort_unstable();
 
     if msb_ids.is_empty() {
-        return Err("No MANIFOLD_SOLID_BREP entity found in STEP data".to_string());
+        return Err("No MANIFOLD_SOLID_BREP / BREP_WITH_VOIDS entity found in STEP data".to_string());
     }
 
     for msb_id in msb_ids {
         let (name, args) = loader.get_simple(msb_id)?;
-        debug_assert_eq!(name, "MANIFOLD_SOLID_BREP");
         let solid_name = args
             .first()
             .and_then(|v| v.as_str().ok())
@@ -105,11 +108,27 @@ pub fn import_step(content: &str) -> Result<BRep, String> {
             .to_string();
         let shell_id = args
             .get(1)
-            .ok_or("MANIFOLD_SOLID_BREP missing shell ref")?
+            .ok_or("Solid missing outer shell ref")?
             .as_ref()?;
         let faces = loader.load_closed_shell(shell_id)?;
         let sh = loader.brep.add_shell(faces, true);
-        loader.brep.add_solid(sh, solid_name);
+        let sid = loader.brep.add_solid(sh, solid_name);
+        if name == "BREP_WITH_VOIDS" {
+            if let Some(void_list) = args.get(2).and_then(|v| v.as_list().ok()) {
+                for vr in void_list {
+                    let ocs_id = vr.as_ref()?;
+                    let (ocs_name, ocs_args) = loader.get_simple(ocs_id)?;
+                    let inner_cs_id = if ocs_name == "ORIENTED_CLOSED_SHELL" {
+                        ocs_args.get(2).ok_or("ORIENTED_CLOSED_SHELL missing ref")?.as_ref()?
+                    } else {
+                        ocs_id
+                    };
+                    let ifaces = loader.load_closed_shell(inner_cs_id)?;
+                    let ish = loader.brep.add_shell(ifaces, true);
+                    loader.brep.solids[sid.0].inner_shells.push(ish);
+                }
+            }
+        }
     }
 
     Ok(loader.brep)

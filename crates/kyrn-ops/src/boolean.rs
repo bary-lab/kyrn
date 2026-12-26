@@ -1642,8 +1642,65 @@ fn compact_brep_faces(src: &BRep, kept_faces: &[FaceId], name: &str) -> BRep {
         );
         new_faces.push(nfid);
     }
-    let sh = dst.add_shell(new_faces, true);
-    dst.add_solid(sh, name);
+    // Partition active faces into edge-connected shell components so internal hollow cavities
+    // produce genuine multi-shell solids (`outer_shell` + `inner_shells`, S >= 2, BREP_WITH_VOIDS)!
+    let mut edge_faces: HashMap<kyrn_brep::EdgeId, Vec<FaceId>> = HashMap::new();
+    for &fid in &new_faces {
+        for oe in dst.face_oriented_edges(fid) {
+            edge_faces.entry(oe.edge).or_default().push(fid);
+        }
+    }
+    let mut visited: std::collections::HashSet<FaceId> = std::collections::HashSet::new();
+    let mut components: Vec<Vec<FaceId>> = Vec::new();
+    for &start_f in &new_faces {
+        if !visited.insert(start_f) {
+            continue;
+        }
+        let mut comp = Vec::new();
+        let mut q = std::collections::VecDeque::new();
+        q.push_back(start_f);
+        while let Some(cur) = q.pop_front() {
+            comp.push(cur);
+            for oe in dst.face_oriented_edges(cur) {
+                if let Some(nbrs) = edge_faces.get(&oe.edge) {
+                    for &nf in nbrs {
+                        if visited.insert(nf) {
+                            q.push_back(nf);
+                        }
+                    }
+                }
+            }
+        }
+        components.push(comp);
+    }
+
+    if components.len() <= 1 {
+        let sh = dst.add_shell(new_faces, true);
+        dst.add_solid(sh, name);
+    } else {
+        // Largest bounding-box component is the outer shell; remaining closed shells are internal voids!
+        let mut best_idx = 0usize;
+        let mut best_diag = -1.0_f64;
+        for (ci, comp) in components.iter().enumerate() {
+            let mut bb = BBox3::EMPTY;
+            for &fid in comp {
+                bb.expand_bbox(&dst.face_bbox(fid));
+            }
+            let d = bb.diagonal();
+            if d > best_diag {
+                best_diag = d;
+                best_idx = ci;
+            }
+        }
+        let outer_sh = dst.add_shell(components[best_idx].clone(), true);
+        let sid = dst.add_solid(outer_sh, name);
+        for (ci, comp) in components.into_iter().enumerate() {
+            if ci != best_idx {
+                let inner_sh = dst.add_shell(comp, true);
+                dst.solids[sid.0].inner_shells.push(inner_sh);
+            }
+        }
+    }
     dst
 }
 
@@ -1757,5 +1814,79 @@ mod tests {
         let mp = drilled.mass_properties(Some(SolidId(0)));
         let err = (mp.volume - exp).abs() / exp;
         assert!(err < 1e-3, "cross-drill vol err {}: got {}, exp {}", err, mp.volume, exp);
+    }
+
+    #[test]
+    fn test_boolean_multi_shell_internal_void_cavity() {
+        // 1. Box 50^3 minus strictly interior Box 24^3 -> genuine 2-shell hollow solid (S=2, G=0, chi=4)!
+        let outer = make_box(Frame3::WORLD, 50.0, 50.0, 50.0, true);
+        let cavity_box = make_box(Frame3::WORLD, 24.0, 24.0, 24.0, true);
+        let hollow_box = subtract(&outer, &cavity_box, "hollow_box");
+        let rep = hollow_box.validate(Some(SolidId(0)));
+        assert!(rep.valid, "Hollow multi-shell box invalid: {:?}", rep.issues);
+        assert_eq!(rep.shells, 2);
+        assert_eq!(rep.genus, 0);
+        assert_eq!(rep.euler_characteristic, 4);
+        let mp = hollow_box.mass_properties(Some(SolidId(0)));
+        let exp = 50.0_f64.powi(3) - 24.0_f64.powi(3);
+        assert!((mp.volume - exp).abs() / exp < 1e-6);
+
+        // 2. Box 50^3 minus strictly interior Sphere R=14 -> S=2, G=0!
+        let cavity_sph = crate::primitives::make_sphere(Frame3::WORLD, 14.0);
+        let hollow_sph = subtract(&outer, &cavity_sph, "hollow_sphere_void");
+        let rep2 = hollow_sph.validate(Some(SolidId(0)));
+        assert!(rep2.valid, "Hollow sphere void invalid: {:?}", rep2.issues);
+        assert_eq!(rep2.shells, 2);
+        let mp2 = hollow_sph.mass_properties(Some(SolidId(0)));
+        let exp2 = 50.0_f64.powi(3) - (4.0 / 3.0) * PI * 14.0_f64.powi(3);
+        assert!((mp2.volume - exp2).abs() / exp2 < 1e-4);
+    }
+
+    #[test]
+    fn test_boolean_coaxial_stepped_and_oblique_slanted_ellipse_bore() {
+        // 1. Coaxial stepped overlapping cylinders (R=25, z=0..20) U (R=15, z=10..35)
+        let c1 = make_cylinder(Frame3::WORLD, 25.0, 20.0, false);
+        let c2 = make_cylinder(
+            Frame3::from_origin_normal(Vec3::new(0.0, 0.0, 10.0), Vec3::Z),
+            15.0,
+            25.0,
+            false,
+        );
+        let stepped = union(&c1, &c2, "coaxial_stepped");
+        let r1 = stepped.validate(Some(SolidId(0)));
+        assert!(r1.valid, "Coaxial stepped union invalid: {:?}", r1.issues);
+        let exp1 = PI * 625.0 * 20.0 + PI * 225.0 * 15.0;
+        let mp1 = stepped.mass_properties(Some(SolidId(0)));
+        assert!((mp1.volume - exp1).abs() / exp1 < 1e-5);
+
+        // 2. Oblique 30-deg slanted cylindrical bore through a 60x60x20 block -> exact ELLIPSE curves!
+        let block = make_box(Frame3::WORLD, 60.0, 60.0, 20.0, true);
+        let ang = 30.0_f64.to_radians();
+        let dir = Vec3::new(ang.sin(), 0.0, ang.cos()).normalize();
+        let drill = make_cylinder(
+            Frame3::from_origin_normal(dir * -30.0, dir),
+            6.0,
+            60.0,
+            false,
+        );
+        let slanted = subtract(&block, &drill, "slanted_bore");
+        let r2 = slanted.validate(Some(SolidId(0)));
+        assert!(r2.valid, "Oblique slanted bore invalid: {:?}", r2.issues);
+        assert_eq!(r2.genus, 1);
+        let n_ell = slanted
+            .edges
+            .iter()
+            .filter(|e| matches!(e.curve, Curve3D::Ellipse { .. }))
+            .count();
+        assert!(n_ell >= 4, "Expected exact Ellipse edges on top & bottom planes, got {n_ell}");
+        // Exact analytical volume of box minus slanted cylinder: V = 60*60*20 - PI*r^2*(H / cos(30°))
+        let exp2 = 60.0 * 60.0 * 20.0 - PI * 36.0 * (20.0 / ang.cos());
+        let mp2 = slanted.mass_properties(Some(SolidId(0)));
+        assert!(
+            (mp2.volume - exp2).abs() / exp2 < 1e-4,
+            "Oblique bore vol mismatch: got {}, exp {}",
+            mp2.volume,
+            exp2
+        );
     }
 }

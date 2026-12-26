@@ -72,3 +72,31 @@ fn test_step_ap242_and_ap214_exact_roundtrip_all_4_industrial_parts() {
         }
     }
 }
+
+#[test]
+fn test_step_brep_with_voids_roundtrip() {
+    let src = r#"
+        part hollow_pressure_block {
+            box(w=50mm, d=50mm, h=50mm, centered=true)
+              | subtract(sphere(r=14mm))
+        }
+    "#;
+    let out = eval_script(src).expect("eval hollow void");
+    let topo = out.solid.validate(Some(SolidId(0)));
+    assert!(topo.valid, "Hollow void solid invalid: {:?}", topo.issues);
+    assert_eq!(topo.shells, 2);
+
+    let step = export_step(&out.solid, Some(SolidId(0)), &out.part_name, StepSchema::Ap242);
+    assert!(step.contains("BREP_WITH_VOIDS("), "Expected ISO-10303-42 BREP_WITH_VOIDS");
+    assert!(step.contains("ORIENTED_CLOSED_SHELL("));
+    let audit = validate_step(&step);
+    assert!(audit.valid_iso_10303_21, "BREP_WITH_VOIDS STEP invalid: {:?}", audit.issues);
+
+    let imp = import_step(&step).expect("import BREP_WITH_VOIDS");
+    let imp_topo = imp.validate(Some(SolidId(0)));
+    assert!(imp_topo.valid, "Imported BREP_WITH_VOIDS invalid: {:?}", imp_topo.issues);
+    assert_eq!(imp_topo.shells, 2);
+    let mp0 = out.solid.mass_properties(Some(SolidId(0)));
+    let mp1 = imp.mass_properties(Some(SolidId(0)));
+    assert!((mp1.volume - mp0.volume).abs() / mp0.volume < 1e-5);
+}
