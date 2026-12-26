@@ -340,3 +340,17 @@ Tracking every autonomous local milestone (`v0.1.0` → `v1.0.0` → `v2.0.0` �
     2. `kyrn-ops/src/ssi.rs`: Generalized `split_circle_at_seam_planes` and split `Sphere ∩ Sphere` circles at ALL 4 meridian + equator seam planes for arbitrary 3D sphere offsets.
     3. `kyrn-ops/src/boolean.rs` & `kyrn-brep/src/topology.rs`: Fixed Sphere pole-singularity DCEL node merging, tangent-plane azimuthal CCW edge sorting at poles, and circular-mean UV unwrapping (`atan2(Σ sin u, Σ cos u)`) eliminating the 180° `±π` pole branch cut.
 - **Checks:** `RUSTFLAGS="-D warnings" cargo test --workspace --release` — all 64 workspace tests (110+ stress cases) passed in `~2.4s`, zero warnings.
+
+
+## v3.5.0 — Final Benchmark Report, Expanded Gallery & Bilingual Documentation (`BENCHMARK_REPORT.md`, `README.md`, `README_ZH.md`, `docs/gallery/`)
+- **Deliverables:**
+  - Verified final `v3.5.0` binary footprints & dynamic linkage (`otool -L` → `/usr/lib/libSystem.B.dylib` only, zero third-party crates, `#![forbid(unsafe_code)]`):
+    - Full (`release-lite`): **930.1 KB (`0.91 MB`)** (`<= 2.50 MB` ceiling — **2.75× under**, still `< 1 MB`!)
+    - Lite (`--features lite`): **865.2 KB (`0.84 MB`)** (`<= 1.20 MB` ceiling — **1.42× under**)
+    - Cold-start median (`--version`): **1.66 ms** (min `1.50 ms`).
+  - Re-measured end-to-end `v3.5.0` multi-core timings across all 4 industrial parts + both multi-body mechanical assemblies (`01` SVG **30.4 ms**, `06` 7-body 406-face planetary gearbox assembly STEP **229.3 ms** / quad PNG **313.0 ms**, `07` 4-body helical spring valve assembly STEP **51.7 ms** / quad PNG **184.3 ms**).
+  - Updated `BENCHMARK_REPORT.md`, `README.md`, and `README_ZH.md` with all `v3.5.0` features, gallery embeds (`01..04` + `06` + `07`), and freshly verified metrics.
+- **Final Gate Checks:**
+  - `RUSTFLAGS="-D warnings" cargo test --workspace --release` (64/64 suites, 110+ stress/chaos cases — 100% pass, zero warnings).
+  - `git remote -v` empty (100% local-only).
+  - Clean `git status` with **39 local version tags (`v0.1.0` → `v3.5.0`)**.
