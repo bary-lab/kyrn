@@ -195,3 +195,9 @@ Tracking every autonomous local milestone (`v0.1.0` → `v1.0.0` → `v2.0.0` �
     4. `04_heatsink_fin_enclosure.kyrn`: Added 4× procedural (`fn` + `for`) internal cylindrical PCB mounting standoffs fused inside the 3mm shelled pocket + 2× opposing IP67 counterbored Ø12/Ø16mm cable gland ports + 11 cooling fins (`32.5 ms`, `V=168 E=252 F=108 G=2`, STEP round-trip `6.17e-12`).
 - **Visual QA:** Inspected every 1600×1200 studio quad PNG (including hatched Y=mid solid cutaways) and every rasterized 4-view ISO engineering SVG via `read_file` — zero broken faces, zero fillet tears, zero chord bridges, zero overlapping callouts!
 - **Checks:** `RUSTFLAGS="-D warnings" cargo test --workspace --release` — 44/44 passed, zero warnings.
+
+
+## v2.1.0 — Deterministic 50-Case Chaos, Accuracy & Degeneracy Fuzz Suite (`kyrn-ops`)
+- **Deliverables:**
+  - `crates/kyrn-ops/tests/chaos_fuzz.rs`: Added deterministic xorshift64-seeded 50-case stress suite covering 15 randomized filleted/chamfered bolt-circle flanges, 10 randomized coaxial stepped shafts with concave torus fillets & 25°–55° conical chamfers, 10 randomized shelled ported enclosures, 8 randomized oblique-elliptic & cross-drilled cylinders, and 7 boundary degeneracies (disjoint subtract, tangent grazing kiss, multi-shell internal spherical void `S=2`, coplanar T-bracket dual concave fillets, bored C2 NURBS loft, 3D out-of-plane torus pipe, and 12-edge spherical cuboid).
+- **Checks:** `RUSTFLAGS="-D warnings" cargo test --workspace --release` — 49/49 test suites (including all 50 chaos cases in `0.32s`!), zero warnings, `< 1e-4` volume accuracy on every closed-form benchmark.
