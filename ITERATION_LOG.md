@@ -174,3 +174,12 @@ Tracking every autonomous local milestone (`v0.1.0` → `v1.0.0` → `v2.0.0` �
 - **Deliverables:**
   - `kyrn-dsl/src/{parser.rs, eval.rs}`: Added reusable user-defined geometry functions (`fn name(p1, p2) { ... }` with positional & keyword arguments and lexical scoping), bounded procedural loops (`for i in start..end { ... }`), and variable reassignment (`body = body | ...`). Verified with a 4-standoff parametric PCB mounting plate (`< 1e-5` volume accuracy, Euler-Poincaré watertight).
 - **Checks:** `RUSTFLAGS="-D warnings" cargo test -p kyrn-dsl --release` — passed, zero warnings.
+
+
+## v1.9.0 — Engineering DFM Audit v2 (`kyrn-cli`)
+- **Deliverables:**
+  - `kyrn-cli/src/audit.rs`:
+    - Upgraded wall-thickness inspection from 1 sample/face to multi-point interior UV-grid sampling (242–430 samples per industrial part) with opposing-normal hit filtering to pinpoint localized thin walls accurately.
+    - Embedded live STEP AP242 export → `import_step` round-trip volume invariance measurement (`rt_vol_err`: `4.27e-13` to `1.37e-11` across all 4 industrial parts!) into both `kyrn eval` human summary and `--json` / MCP output.
+    - Added automatic CNC `recommended_max_tool_d_mm` endmill sizing from concave fillet radii & bore diameters.
+- **Checks:** `RUSTFLAGS="-D warnings" cargo test --workspace --release` — 44/44 passed, zero warnings.

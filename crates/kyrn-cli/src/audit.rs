@@ -7,7 +7,7 @@
 
 use kyrn_brep::{BRep, FaceId, MassProperties, SolidId, TopologyReport};
 use kyrn_geom::{Surface, SurfaceKind};
-use kyrn_io::{export_step, validate_step, StepAudit, StepSchema};
+use kyrn_io::{export_step, import_step, validate_step, StepAudit, StepSchema};
 use kyrn_math::Vec3;
 use std::collections::HashMap;
 
@@ -28,6 +28,7 @@ pub struct CncAccessibilityAudit {
     pub six_side_pct: f64,
     pub undercut_faces: usize,
     pub min_concave_fillet_r_mm: Option<f64>,
+    pub recommended_max_tool_d_mm: Option<f64>,
     pub grade: &'static str,
 }
 
@@ -44,6 +45,7 @@ pub struct EngineeringAudit {
     pub topology: TopologyReport,
     pub surface_breakdown: HashMap<String, usize>,
     pub step_audit: StepAudit,
+    pub step_roundtrip_vol_err: Option<f64>,
     pub wall_thickness: WallThicknessAudit,
     pub cnc: CncAccessibilityAudit,
 }
@@ -82,11 +84,15 @@ pub fn run_engineering_audit(
         *surface_breakdown.entry(key).or_insert(0) += 1;
     }
 
-    // Generate AP242 STEP in memory & validate every entity/reference!
+    // Generate AP242 STEP in memory, validate every entity/ref, AND verify live B-Rep import roundtrip!
     let step_txt = export_step(brep, solid_id, part_name, StepSchema::Ap242);
     let step_audit = validate_step(&step_txt);
+    let step_roundtrip_vol_err = import_step(&step_txt).ok().map(|imp| {
+        let mp_imp = imp.mass_properties(Some(SolidId(0)));
+        (mp_imp.volume - mass_props.volume).abs() / mass_props.volume.max(1e-9)
+    });
 
-    // Minimum wall thickness & CNC visibility using prebuilt RayIndex (100x faster!)
+    // Multi-point face-grid wall thickness & CNC visibility using prebuilt RayIndex!
     let ray_idx = brep.build_ray_index(solid_id);
     let mut thicknesses: Vec<(f64, Vec3)> = Vec::new();
     let mut total_face_samples = 0usize;
@@ -95,14 +101,18 @@ pub fn run_engineering_audit(
     let mut acc_6 = 0usize;
     let mut undercut_faces = 0usize;
     let mut min_concave_r: Option<f64> = None;
+    let mut min_hole_d: Option<f64> = None;
 
-    for &fid in &face_ids {
+    for fa in &ray_idx.faces {
+        let fid = fa.fid;
         let f = &brep.faces[fid.0];
         if !f.same_sense {
             match f.surface {
                 Surface::Cylinder { radius, .. } => {
                     if f.feature.role.contains("fillet") {
                         min_concave_r = Some(min_concave_r.map_or(radius, |m| m.min(radius)));
+                    } else {
+                        min_hole_d = Some(min_hole_d.map_or(radius * 2.0, |m| m.min(radius * 2.0)));
                     }
                 }
                 Surface::Torus { minor_radius, .. } => {
@@ -112,15 +122,50 @@ pub fn run_engineering_audit(
             }
         }
 
-        let (u, v, pt) = brep.face_interior_sample(fid);
-        let n = brep.face_normal(fid, u, v);
-
-        let origin_in = pt - n * 1e-3;
-        let hits = brep.raycast_indexed(&ray_idx, origin_in, -n);
-        if let Some(h) = hits.iter().find(|h| h.face != fid && h.t > 0.05) {
-            let wall_t = h.t + 1e-3;
-            thicknesses.push((wall_t, pt));
+        // Gather 1 canonical interior sample + up to 4 UV-grid interior samples to catch localized thin spots!
+        let (u0, v0, pt0) = brep.face_interior_sample(fid);
+        let mut wall_samples = vec![(u0, v0, pt0)];
+        if !fa.outer_uv.is_empty() {
+            let mut umin = f64::INFINITY;
+            let mut umax = f64::NEG_INFINITY;
+            let mut vmin = f64::INFINITY;
+            let mut vmax = f64::NEG_INFINITY;
+            for p in &fa.outer_uv {
+                umin = umin.min(p.x);
+                umax = umax.max(p.x);
+                vmin = vmin.min(p.y);
+                vmax = vmax.max(p.y);
+            }
+            for fu in [0.25, 0.75] {
+                for fv in [0.25, 0.75] {
+                    let u = umin + (umax - umin) * fu;
+                    let v = vmin + (vmax - vmin) * fv;
+                    if fa.uv_in_face(u, v, 1e-3) > 0 {
+                        let p = f.surface.point(u, v);
+                        if p.distance(pt0) > 0.5 {
+                            wall_samples.push((u, v, p));
+                        }
+                    }
+                }
+            }
         }
+
+        for &(su, sv, spt) in &wall_samples {
+            let sn = brep.face_normal(fid, su, sv);
+            let origin_in = spt - sn * 1e-3;
+            let hits = brep.raycast_indexed(&ray_idx, origin_in, -sn);
+            // Only count opposing solid-exit hits (reject near-grazing oblique hits on adjacent chamfers)
+            if let Some(h) = hits
+                .iter()
+                .find(|h| h.face != fid && h.t > 0.15 && h.normal.dot(-sn) > 0.35)
+            {
+                let wall_t = h.t + 1e-3;
+                thicknesses.push((wall_t, spt));
+            }
+        }
+
+        let n = brep.face_normal(fid, u0, v0);
+        let pt = pt0;
 
         total_face_samples += 1;
         let probe = pt + n * 0.05;
@@ -152,6 +197,13 @@ pub fn run_engineering_audit(
         }
     }
 
+    let recommended_max_tool_d_mm = match (min_concave_r, min_hole_d) {
+        (Some(r), Some(hd)) => Some((r * 2.0).min(hd)),
+        (Some(r), None) => Some(r * 2.0),
+        (None, Some(hd)) => Some(hd),
+        (None, None) => None,
+    };
+
     thicknesses.sort_by(|a, b| a.0.total_cmp(&b.0));
     let (min_wall_mm, min_wall_point) = thicknesses
         .first()
@@ -176,7 +228,6 @@ pub fn run_engineering_audit(
         "C (Undercuts / 5-Axis or EDM)"
     };
 
-    // Suppress unused warning on SurfaceKind if needed
     let _ = SurfaceKind::Plane;
 
     EngineeringAudit {
@@ -191,6 +242,7 @@ pub fn run_engineering_audit(
         topology,
         surface_breakdown,
         step_audit,
+        step_roundtrip_vol_err,
         wall_thickness: WallThicknessAudit {
             min_wall_mm,
             min_wall_point,
@@ -205,6 +257,7 @@ pub fn run_engineering_audit(
             six_side_pct,
             undercut_faces,
             min_concave_fillet_r_mm: min_concave_r,
+            recommended_max_tool_d_mm,
             grade,
         },
     }
@@ -226,6 +279,14 @@ impl EngineeringAudit {
             .collect();
         let min_r_json = match self.cnc.min_concave_fillet_r_mm {
             Some(r) => format!("{r:.4}"),
+            None => "null".to_string(),
+        };
+        let tool_d_json = match self.cnc.recommended_max_tool_d_mm {
+            Some(d) => format!("{d:.3}"),
+            None => "null".to_string(),
+        };
+        let rt_err_json = match self.step_roundtrip_vol_err {
+            Some(e) => format!("{e:.3e}"),
             None => "null".to_string(),
         };
         format!(
@@ -268,6 +329,7 @@ impl EngineeringAudit {
                 "    \"manifold_solid_breps\": {},\n",
                 "    \"faceted_breps\": {},\n",
                 "    \"advanced_faces\": {},\n",
+                "    \"roundtrip_vol_err\": {},\n",
                 "    \"analytic_surfaces\": {{{}}}\n",
                 "  }},\n",
                 "  \"wall_thickness\": {{\n",
@@ -284,6 +346,7 @@ impl EngineeringAudit {
                 "    \"six_side_pct\": {:.1},\n",
                 "    \"undercut_faces\": {},\n",
                 "    \"min_concave_fillet_r_mm\": {},\n",
+                "    \"recommended_max_tool_d_mm\": {},\n",
                 "    \"grade\": \"{}\"\n",
                 "  }}\n",
                 "}}"
@@ -332,6 +395,7 @@ impl EngineeringAudit {
             self.step_audit.manifold_solid_breps,
             self.step_audit.faceted_breps,
             self.step_audit.advanced_faces,
+            rt_err_json,
             surf_entries.join(", "),
             self.wall_thickness.min_wall_mm,
             self.wall_thickness.median_wall_mm,
@@ -346,6 +410,7 @@ impl EngineeringAudit {
             self.cnc.six_side_pct,
             self.cnc.undercut_faces,
             min_r_json,
+            tool_d_json,
             self.cnc.grade,
         )
     }
@@ -357,6 +422,14 @@ impl EngineeringAudit {
             .map(|(k, v)| format!("{k}:{v}"))
             .collect();
         surfs.sort();
+        let rt_str = match self.step_roundtrip_vol_err {
+            Some(e) => format!("rt_vol_err={e:.2e}"),
+            None => "rt=n/a".to_string(),
+        };
+        let tool_str = match self.cnc.recommended_max_tool_d_mm {
+            Some(d) => format!(" | max_endmill=Ø{d:.1}mm"),
+            None => String::new(),
+        };
         format!(
             "=== Kyrn Engineering Audit: {} ===\n\
              Material       : {} ({:.2} g/cm3)\n\
@@ -366,9 +439,9 @@ impl EngineeringAudit {
              Principal I    : [{:.1}, {:.1}, {:.1}] mm5\n\
              B-Rep Topology : V={} E={} F={} R={} S={} | chi={} genus={} | {}\n\
              Surface Gaps   : vert-edge={:.2e} mm | edge-surf={:.2e} mm\n\
-             STEP AP242     : {} (entities={}, FACETED_BREP={}, surfaces=[{}])\n\
-             Wall Thickness : min={:.2} mm | median={:.2} mm | threshold={:.2} mm -> {}\n\
-             CNC DFM Audit  : 3-axis={:.1}% | 2-setup={:.1}% | 6-side={:.1}% | undercuts={} | {}\n",
+             STEP AP242     : {} (entities={}, FACETED_BREP={}, {}, surfaces=[{}])\n\
+             Wall Thickness : min={:.2} mm | median={:.2} mm | samples={} | threshold={:.2} mm -> {}\n\
+             CNC DFM Audit  : 3-axis={:.1}% | 2-setup={:.1}% | 6-side={:.1}% | undercuts={}{} | {}\n",
             self.part_name,
             self.material_name,
             self.density_g_cm3,
@@ -397,15 +470,18 @@ impl EngineeringAudit {
             if self.step_audit.valid_iso_10303_21 { "VALID ISO-10303-21" } else { "INVALID" },
             self.step_audit.total_entities,
             self.step_audit.faceted_breps,
+            rt_str,
             surfs.join(", "),
             self.wall_thickness.min_wall_mm,
             self.wall_thickness.median_wall_mm,
+            self.wall_thickness.samples_checked,
             self.wall_thickness.threshold_mm,
             if self.wall_thickness.thin_wall_pass { "PASS" } else { "WARN" },
             self.cnc.top_3axis_pct,
             self.cnc.two_setup_z_pct,
             self.cnc.six_side_pct,
             self.cnc.undercut_faces,
+            tool_str,
             self.cnc.grade,
         )
     }
