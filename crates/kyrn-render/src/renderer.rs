@@ -276,6 +276,7 @@ fn render_assembly_meshes(
         }
     }
     if cam.view_dir.z.abs() > 0.08 {
+        let shadow_map = FloorShadowMap::build(meshes, bb, floor_z, clip_plane);
         let cx_w = bb.center().x;
         let cy_w = bb.center().y;
         let grid_step = ((bb.diagonal() / 12.0).max(5.0) / 5.0).round().max(1.0) * 5.0;
@@ -287,12 +288,12 @@ fn render_assembly_meshes(
                 let t = (floor_z - p_ray.z) / cam.view_dir.z;
                 let p_fl = p_ray + cam.view_dir * t;
                 let dist = ((p_fl.x - cx_w).powi(2) + (p_fl.y - cy_w).powi(2)).sqrt();
-                if dist < floor_r * 1.9 {
+                if dist < floor_r * 2.1 {
                     let gx = ((p_fl.x / grid_step).fract().abs() - 0.5).abs();
                     let gy = ((p_fl.y / grid_step).fract().abs() - 0.5).abs();
-                    let fade = (1.0 - dist / (floor_r * 1.9)).max(0.0);
-                    let shadow = (-((dist / (floor_r * 0.85)).powi(2)) * 2.2).exp() * 0.16;
-                    let grid_hit = if gx > 0.485 || gy > 0.485 { 0.055 * fade } else { 0.0 };
+                    let fade = (1.0 - dist / (floor_r * 2.1)).max(0.0);
+                    let shadow = shadow_map.sample(p_fl.x, p_fl.y);
+                    let grid_hit = if gx > 0.485 || gy > 0.485 { 0.048 * fade } else { 0.0 };
                     color_buf[y * sw + x] = color_buf[y * sw + x] * (1.0 - shadow - grid_hit);
                 }
             }
@@ -831,8 +832,9 @@ fn render_mesh_view(brep: &BRep, mesh: &TriMesh, cfg: &RenderConfig) -> RgbImage
             color_buf[y * sw + x] = bg;
         }
     }
-    // Render soft floor contact shadow ellipse on plane z = floor_z
+    // Render exact directional projected soft silhouette floor shadow on plane z = floor_z
     if cam.view_dir.z.abs() > 0.08 {
+        let shadow_map = FloorShadowMap::build(std::slice::from_ref(mesh), bb, floor_z, cfg.clip_plane);
         let cx_w = bb.center().x;
         let cy_w = bb.center().y;
         let grid_step = (bb.diagonal() / 12.0).max(5.0);
@@ -846,12 +848,12 @@ fn render_mesh_view(brep: &BRep, mesh: &TriMesh, cfg: &RenderConfig) -> RgbImage
                 let t = (floor_z - p_ray.z) / cam.view_dir.z;
                 let p_fl = p_ray + cam.view_dir * t;
                 let dist = ((p_fl.x - cx_w).powi(2) + (p_fl.y - cy_w).powi(2)).sqrt();
-                if dist < floor_r * 1.9 {
+                if dist < floor_r * 2.1 {
                     let gx = ((p_fl.x / grid_step).fract().abs() - 0.5).abs();
                     let gy = ((p_fl.y / grid_step).fract().abs() - 0.5).abs();
-                    let fade = (1.0 - dist / (floor_r * 1.9)).max(0.0);
-                    let shadow = (-((dist / (floor_r * 0.85)).powi(2)) * 2.2).exp() * 0.16;
-                    let grid_hit = if gx > 0.485 || gy > 0.485 { 0.055 * fade } else { 0.0 };
+                    let fade = (1.0 - dist / (floor_r * 2.1)).max(0.0);
+                    let shadow = shadow_map.sample(p_fl.x, p_fl.y);
+                    let grid_hit = if gx > 0.485 || gy > 0.485 { 0.048 * fade } else { 0.0 };
                     let c = &mut color_buf[y * sw + x];
                     *c = *c * (1.0 - shadow - grid_hit);
                 }
@@ -1273,6 +1275,13 @@ fn shade_pbr_ggx(
     metallic: f64,
     roughness: f64,
 ) -> Vec3 {
+    // Subtle CNC brushed/lathe-turned roughness anisotropy along curved vertical walls
+    let roughness = if metallic > 0.65 && n.z.abs() < 0.85 {
+        let az = n.y.atan2(n.x);
+        (roughness * (1.0 + 0.08 * (az * 4.0).sin())).clamp(0.08, 0.95)
+    } else {
+        roughness
+    };
     let ndv = n.dot(v).max(0.001);
     let f0 = Vec3::new(0.04, 0.04, 0.04).lerp(albedo, metallic);
     let a = roughness * roughness;
@@ -1363,6 +1372,159 @@ fn linear_to_srgb_u8(v: f64) -> u8 {
         1.055 * v.powf(1.0 / 2.4) - 0.055
     };
     (s.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+}
+
+/// Exact directional projected soft silhouette floor shadow map (256x256, zero external crates!).
+/// Combines a tight vertical contact AO projection with a tilted key-light overhang shadow
+/// smoothed via separable box blur so floor shadows faithfully trace fins, pipe loops, gears & cutaways!
+struct FloorShadowMap {
+    size: usize,
+    cx: f64,
+    cy: f64,
+    half_span: f64,
+    data: Vec<f32>,
+}
+
+impl FloorShadowMap {
+    fn build(
+        meshes: &[TriMesh],
+        bb: BBox3,
+        floor_z: f64,
+        clip_plane: Option<(Vec3, Vec3)>,
+    ) -> Self {
+        const N: usize = 256;
+        let cx = bb.center().x;
+        let cy = bb.center().y;
+        let half_span = (bb.diagonal() * 1.15).max(10.0);
+        let scale = (N as f64) / (2.0 * half_span);
+        let h_scale = 1.0 / bb.size().z.max(10.0);
+
+        let project_pass = |light_dir: Vec3, blur_r: usize| -> Vec<f32> {
+            let mut buf = vec![0.0_f32; N * N];
+            let inv_lz = 1.0 / light_dir.z.max(0.2);
+            let proj = |p: Vec3| -> (f64, f64, f32) {
+                let dz = (p.z - floor_z).max(0.0);
+                let qx = p.x - light_dir.x * dz * inv_lz;
+                let qy = p.y - light_dir.y * dz * inv_lz;
+                let gx = (qx - (cx - half_span)) * scale;
+                let gy = (qy - (cy - half_span)) * scale;
+                // Closer geometry casts sharper/stronger contact shadow; higher overhangs soften naturally
+                let atten = (1.0 / (1.0 + 0.55 * dz * h_scale)) as f32;
+                (gx, gy, atten)
+            };
+
+            for mesh in meshes {
+                for &[i0, i1, i2] in &mesh.indices {
+                    let p0 = mesh.positions[i0 as usize];
+                    let p1 = mesh.positions[i1 as usize];
+                    let p2 = mesh.positions[i2 as usize];
+                    let clipped = if let Some((cp, cn)) = clip_plane {
+                        clip_triangle_plane([(p0, Vec3::Z), (p1, Vec3::Z), (p2, Vec3::Z)], cp, cn)
+                    } else {
+                        vec![[(p0, Vec3::Z), (p1, Vec3::Z), (p2, Vec3::Z)]]
+                    };
+                    for ctri in clipped {
+                        let (x0, y0, a0) = proj(ctri[0].0);
+                        let (x1, y1, a1) = proj(ctri[1].0);
+                        let (x2, y2, a2) = proj(ctri[2].0);
+                        let min_x = (x0.min(x1).min(x2).floor() as isize).clamp(0, (N - 1) as isize) as usize;
+                        let max_x = (x0.max(x1).max(x2).ceil() as isize).clamp(0, (N - 1) as isize) as usize;
+                        let min_y = (y0.min(y1).min(y2).floor() as isize).clamp(0, (N - 1) as isize) as usize;
+                        let max_y = (y0.max(y1).max(y2).ceil() as isize).clamp(0, (N - 1) as isize) as usize;
+                        let area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+                        if area.abs() < 1e-6 {
+                            continue;
+                        }
+                        let inv_a = 1.0 / area;
+                        let val = a0.max(a1).max(a2);
+                        for py in min_y..=max_y {
+                            let fy = py as f64 + 0.5;
+                            let row = py * N;
+                            for px in min_x..=max_x {
+                                let fx = px as f64 + 0.5;
+                                let w0 = ((x1 - fx) * (y2 - fy) - (y1 - fy) * (x2 - fx)) * inv_a;
+                                let w1 = ((x2 - fx) * (y0 - fy) - (y2 - fy) * (x0 - fx)) * inv_a;
+                                let w2 = 1.0 - w0 - w1;
+                                if w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 {
+                                    let cell = &mut buf[row + px];
+                                    if val > *cell {
+                                        *cell = val;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Fast 2-pass separable box blur for soft studio penumbra
+            let mut tmp = vec![0.0_f32; N * N];
+            let mut out = vec![0.0_f32; N * N];
+            let r = blur_r as isize;
+            let denom = (2 * blur_r + 1) as f32;
+            for y in 0..N {
+                let row = y * N;
+                for x in 0..N {
+                    let mut sum = 0.0_f32;
+                    for d in -r..=r {
+                        let sx = (x as isize + d).clamp(0, (N - 1) as isize) as usize;
+                        sum += buf[row + sx];
+                    }
+                    tmp[row + x] = sum / denom;
+                }
+            }
+            for y in 0..N {
+                for x in 0..N {
+                    let mut sum = 0.0_f32;
+                    for d in -r..=r {
+                        let sy = (y as isize + d).clamp(0, (N - 1) as isize) as usize;
+                        sum += tmp[sy * N + x];
+                    }
+                    out[y * N + x] = sum / denom;
+                }
+            }
+            out
+        };
+
+        let contact = project_pass(Vec3::Z, 3);
+        let key_dir = Vec3::new(0.32, -0.26, 0.91).normalize();
+        let directional = project_pass(key_dir, 6);
+
+        let mut data = vec![0.0_f32; N * N];
+        for i in 0..(N * N) {
+            // Subtle crisp studio shadow: strong near-base contact + soft directional silhouette
+            data[i] = (contact[i] * 0.13 + directional[i] * 0.12).min(0.24);
+        }
+
+        Self {
+            size: N,
+            cx,
+            cy,
+            half_span,
+            data,
+        }
+    }
+
+    #[inline]
+    fn sample(&self, wx: f64, wy: f64) -> f64 {
+        let u = (wx - (self.cx - self.half_span)) / (2.0 * self.half_span) * (self.size as f64) - 0.5;
+        let v = (wy - (self.cy - self.half_span)) / (2.0 * self.half_span) * (self.size as f64) - 0.5;
+        if u < 0.0 || v < 0.0 || u >= (self.size - 1) as f64 || v >= (self.size - 1) as f64 {
+            return 0.0;
+        }
+        let x0 = u.floor() as usize;
+        let y0 = v.floor() as usize;
+        let fx = (u - x0 as f64) as f32;
+        let fy = (v - y0 as f64) as f32;
+        let n = self.size;
+        let s00 = self.data[y0 * n + x0];
+        let s10 = self.data[y0 * n + x0 + 1];
+        let s01 = self.data[(y0 + 1) * n + x0];
+        let s11 = self.data[(y0 + 1) * n + x0 + 1];
+        let top = s00 + (s10 - s00) * fx;
+        let bot = s01 + (s11 - s01) * fx;
+        (top + (bot - top) * fy) as f64
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

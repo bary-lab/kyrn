@@ -316,3 +316,12 @@ Tracking every autonomous local milestone (`v0.1.0` → `v1.0.0` → `v2.0.0` �
     - Added automatic `heal_brep` fallback in `import_step` + explicit `import_step_healed(content, tol)` API.
     - Verified noisy external STEP file with `SURFACE_CURVE` + perturbed duplicate vertices & unshared edges auto-heals into `V=8, E=12, F=6` `VALID & WATERTIGHT` (`vol = 1000.00 mm³`).
 - **Checks:** `RUSTFLAGS="-D warnings" cargo test --workspace --release` — all 59 tests passed, zero warnings.
+
+
+## v3.3.0 — Exact Directional Projected Silhouette Floor Shadows & CNC Anisotropic Studio Materiality (`kyrn-render`)
+- **Deliverables:**
+  - `kyrn-render/src/renderer.rs`:
+    - Replaced generic radial floor ellipse with `FloorShadowMap` — a pure-Rust zero-dep 256×256 dual-pass directional projected silhouette shadow map combining tight vertical contact AO (`blur_r=3`) and tilted key-light overhang projection (`light_dir=(0.32,-0.26,0.91)`, `blur_r=6`) with height-dependent penumbra attenuation and bilinear sampling, applied consistently to both single-part (`render_mesh_view`) and multi-body assembly (`render_assembly_meshes`) views including section cutaways!
+    - Added subtle CNC lathe azimuthal roughness modulation on metallic curved surfaces in `shade_pbr_ggx`.
+  - **Visual QA (`read_file`):** Re-rendered and personally inspected all 6 1600×1200 studio quad PNGs (`01..04`, `06`, `07`) — verified accurate silhouette shadows tracing Part 3's overhanging 3D Torus pipe loop, Part 4's internal PCB standoffs & fins, Part 1's rounded flange & through-bore, and cutaway half-shells with zero defects.
+- **Checks:** `RUSTFLAGS="-D warnings" cargo test -p kyrn-render --release` — passed, zero warnings.
