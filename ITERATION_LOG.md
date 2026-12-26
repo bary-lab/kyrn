@@ -64,3 +64,7 @@ Tracking every autonomous local milestone (`v0.1.0` → `v1.0.0` → `v2.0.0` �
   - `deflate_zip.rs`: Pure-Rust zero-dependency IEEE CRC32, Adler32, LZ77 + Fixed Huffman RFC-1951 DEFLATE / RFC-1950 zlib compressor, and OPC ZIP builder.
   - `mesh_io.rs`: Binary & ASCII STL, valid OPC 3MF (mm units), and binary glTF 2.0 (`.glb`) with smooth analytic B-Rep normals and PBR material.
 - **Checks:** `RUSTFLAGS="-D warnings" cargo test -p kyrn-io` — STEP AP214/AP242 roundtrip, STL, 3MF, and GLB tests all passed.
+
+## v0.10.0 — Analytic HLR 2D DXF & 4-View ISO Engineering Drawing SVG (`kyrn-io`)
+- **Deliverables:** `drawing.rs` implementing exact B-Rep edge projection + analytic cylinder/cone silhouette generators + analytic B-Rep ray-cast Hidden-Line Removal (`project_brep_hlr`), true 2D AutoCAD DXF (`export_dxf` emitting real `LINE`, `CIRCLE`, `ARC`, `CENTER` crosshairs, `VISIBLE`/`HIDDEN`/`DIM` layers, real `Ø` & tolerance callouts), and publication-grade 4-View ISO Engineering Drawing SVG (`export_svg_4view`: Third-Angle Top/Front/Right + Shaded Isometric + ISO Title Block + overall/hole dimensions & ISO 2768-mK tolerances).
+- **Checks:** `RUSTFLAGS="-D warnings" cargo test -p kyrn-io` — all STEP, STL, 3MF, GLB, DXF, and 4-View SVG tests passed.
