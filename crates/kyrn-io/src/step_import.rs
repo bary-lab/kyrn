@@ -7,7 +7,7 @@
 //! `EDGE_CURVE` (`LINE`, `CIRCLE`, `ELLIPSE`, `B_SPLINE_CURVE_WITH_KNOTS`,
 //! `RATIONAL_B_SPLINE_CURVE`) back into a live watertight `BRep` solid!
 
-use kyrn_brep::{BRep, EdgeId, FaceId, FeatureTag, OrientedEdge as OE, VertexId};
+use kyrn_brep::{heal_brep, BRep, EdgeId, FaceId, FeatureTag, OrientedEdge as OE, SolidId, VertexId};
 use kyrn_geom::{Curve3D, NurbsCurve, NurbsSurface, Surface};
 use kyrn_math::{Frame3, Vec3};
 use std::collections::HashMap;
@@ -131,7 +131,23 @@ pub fn import_step(content: &str) -> Result<BRep, String> {
         }
     }
 
+    // Auto-heal external STEP files that emit unshared duplicate vertices/edges or flipped shells!
+    let all_valid = (0..loader.brep.solids.len())
+        .all(|i| loader.brep.validate(Some(SolidId(i))).valid);
+    if !all_valid {
+        let (healed, rep) = heal_brep(&loader.brep, 1e-3);
+        if rep.valid_after {
+            return Ok(healed);
+        }
+    }
+
     Ok(loader.brep)
+}
+
+/// Import a STEP file and unconditionally apply topological healing with custom tolerance `tol`.
+pub fn import_step_healed(content: &str, tol: f64) -> Result<(BRep, kyrn_brep::HealReport), String> {
+    let raw = import_step(content)?;
+    Ok(heal_brep(&raw, tol))
 }
 
 struct StepLoader<'a> {
@@ -403,6 +419,14 @@ impl<'a> StepLoader<'a> {
     fn load_curve(&self, id: usize) -> Result<Curve3D, String> {
         match self.get_entity(id)? {
             StepEntity::Simple { name, args } => match name.as_str() {
+                "SURFACE_CURVE" | "SEAM_CURVE" | "INTERSECTION_CURVE" | "TRIMMED_CURVE" => {
+                    // Unwrap ISO-10303-42 wrapper curves to their underlying 3D basis curve!
+                    let basis_ref = args
+                        .get(1)
+                        .ok_or_else(|| format!("{name} missing basis curve ref at #{id}"))?
+                        .as_ref()?;
+                    self.load_curve(basis_ref)
+                }
                 "LINE" => {
                     let origin = self.load_cartesian_point(args[1].as_ref()?)?;
                     let dir = self.load_vector(args[2].as_ref()?)?.normalize();
@@ -472,6 +496,9 @@ impl<'a> StepLoader<'a> {
                 if weights.is_empty() {
                     weights = vec![1.0; ctrl_pts.len()];
                 }
+                if knots.is_empty() && !ctrl_pts.is_empty() {
+                    knots = uniform_clamped_knots(ctrl_pts.len(), degree);
+                }
                 Ok(Curve3D::Nurbs(Box::new(NurbsCurve {
                     degree,
                     ctrl_pts,
@@ -509,7 +536,7 @@ impl<'a> StepLoader<'a> {
                     let radius = args[2].as_num()?;
                     Ok(Surface::Sphere { frame, radius })
                 }
-                "TOROIDAL_SURFACE" => {
+                "TOROIDAL_SURFACE" | "DEGENERATE_TOROIDAL_SURFACE" => {
                     let frame = self.load_axis2(args[1].as_ref()?)?;
                     let major_radius = args[2].as_num()?;
                     let minor_radius = args[3].as_num()?;
@@ -518,6 +545,13 @@ impl<'a> StepLoader<'a> {
                         major_radius,
                         minor_radius,
                     })
+                }
+                "RECTANGULAR_TRIMMED_SURFACE" | "CURVE_BOUNDED_SURFACE" => {
+                    let basis_ref = args
+                        .get(1)
+                        .ok_or_else(|| format!("{name} missing basis surface at #{id}"))?
+                        .as_ref()?;
+                    self.load_surface(basis_ref)
                 }
                 "SURFACE_OF_LINEAR_EXTRUSION" => {
                     let profile = Box::new(self.load_curve(args[1].as_ref()?)?);
@@ -610,6 +644,12 @@ impl<'a> StepLoader<'a> {
                 if weights.is_empty() {
                     weights = ctrl_pts.iter().map(|r| vec![1.0; r.len()]).collect();
                 }
+                if u_knots.is_empty() && !ctrl_pts.is_empty() {
+                    u_knots = uniform_clamped_knots(ctrl_pts.len(), u_degree);
+                }
+                if v_knots.is_empty() && !ctrl_pts.is_empty() && !ctrl_pts[0].is_empty() {
+                    v_knots = uniform_clamped_knots(ctrl_pts[0].len(), v_degree);
+                }
                 Ok(Surface::Nurbs(Box::new(NurbsSurface {
                     u_degree,
                     v_degree,
@@ -639,6 +679,19 @@ fn expand_knots(mults: &[usize], uknots: &[f64]) -> Vec<f64> {
         }
     }
     out
+}
+
+fn uniform_clamped_knots(n_ctrl: usize, degree: usize) -> Vec<f64> {
+    let m = n_ctrl + degree + 1;
+    let mut k = vec![0.0; m];
+    let n_int = n_ctrl.saturating_sub(degree + 1);
+    for i in 0..n_int {
+        k[degree + 1 + i] = ((i + 1) as f64) / ((n_int + 1) as f64);
+    }
+    for slot in k.iter_mut().skip(n_ctrl) {
+        *slot = 1.0;
+    }
+    k
 }
 
 // =============================================================================
@@ -1030,5 +1083,143 @@ mod tests {
             Vec3::new(0.0, 10.0, 0.0),
             Vec3::new(10.0, 10.0, 2.0),
         );
+    }
+
+    #[test]
+    fn test_external_step_surface_curve_and_auto_heal_unshared_edges() {
+        // Simulate an external SolidWorks/OCCT STEP file where:
+        // - EDGE_CURVE wraps its 3D LINE inside a `SURFACE_CURVE`
+        // - Top and bottom faces have separate unshared duplicate VERTEX_POINT & EDGE_CURVE IDs
+        //   (with 1e-4 mm perturbation) AND inverted outer shell orientation!
+        // `import_step` must unwrap `SURFACE_CURVE`, auto-invoke `heal_brep`, weld vertices,
+        // sew duplicate edges, reorient the shell outward, and return a VALID & WATERTIGHT solid!
+        let step_src = r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('External Noisy CAD STEP'),'2;1');
+FILE_NAME('noisy_box.step','2026-12-27T00:00:00',('ext'),('ext'),'ext','ext','');
+FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));
+ENDSEC;
+DATA;
+#1=DIRECTION('',(0.,0.,1.));
+#2=DIRECTION('',(1.,0.,0.));
+#3=DIRECTION('',(0.,1.,0.));
+#4=CARTESIAN_POINT('',(0.,0.,0.));
+#5=CARTESIAN_POINT('',(10.,0.,0.));
+#6=CARTESIAN_POINT('',(10.,10.,0.));
+#7=CARTESIAN_POINT('',(0.,10.,0.));
+#8=CARTESIAN_POINT('',(0.,0.,10.));
+#9=CARTESIAN_POINT('',(10.,0.,10.));
+#10=CARTESIAN_POINT('',(10.,10.,10.));
+#11=CARTESIAN_POINT('',(0.,10.,10.));
+/* Perturbed duplicate corner copies simulating unshared external STEP face vertices */
+#12=CARTESIAN_POINT('',(0.0001,0.,0.));
+#13=CARTESIAN_POINT('',(10.0001,0.,0.));
+#14=VERTEX_POINT('',#4);
+#15=VERTEX_POINT('',#5);
+#16=VERTEX_POINT('',#6);
+#17=VERTEX_POINT('',#7);
+#18=VERTEX_POINT('',#8);
+#19=VERTEX_POINT('',#9);
+#20=VERTEX_POINT('',#10);
+#21=VERTEX_POINT('',#11);
+#22=VERTEX_POINT('',#12);
+#23=VERTEX_POINT('',#13);
+#30=VECTOR('',#2,1.);
+#31=VECTOR('',#3,1.);
+#32=VECTOR('',#1,1.);
+#40=LINE('',#4,#30);
+#41=SURFACE_CURVE('sc_bot_x',#40,(),.PCURVE_S1.);
+#42=LINE('',#5,#31);
+#43=LINE('',#7,#30);
+#44=LINE('',#4,#31);
+#45=LINE('',#8,#30);
+#46=LINE('',#9,#31);
+#47=LINE('',#11,#30);
+#48=LINE('',#8,#31);
+#49=LINE('',#4,#32);
+#50=LINE('',#5,#32);
+#51=LINE('',#6,#32);
+#52=LINE('',#7,#32);
+/* Edge #60 uses SURFACE_CURVE #41; duplicate unshared #72 connects perturbed #22->#23 */
+#60=EDGE_CURVE('',#14,#15,#41,.T.);
+#61=EDGE_CURVE('',#15,#16,#42,.T.);
+#62=EDGE_CURVE('',#17,#16,#43,.T.);
+#63=EDGE_CURVE('',#14,#17,#44,.T.);
+#64=EDGE_CURVE('',#18,#19,#45,.T.);
+#65=EDGE_CURVE('',#19,#20,#46,.T.);
+#66=EDGE_CURVE('',#21,#20,#47,.T.);
+#67=EDGE_CURVE('',#18,#21,#48,.T.);
+#68=EDGE_CURVE('',#14,#18,#49,.T.);
+#69=EDGE_CURVE('',#15,#19,#50,.T.);
+#70=EDGE_CURVE('',#16,#20,#51,.T.);
+#71=EDGE_CURVE('',#17,#21,#52,.T.);
+#72=EDGE_CURVE('',#22,#23,#40,.T.);
+#80=AXIS2_PLACEMENT_3D('',#4,#1,#2);
+#81=AXIS2_PLACEMENT_3D('',#8,#1,#2);
+#82=AXIS2_PLACEMENT_3D('',#4,#3,#2);
+#83=AXIS2_PLACEMENT_3D('',#7,#3,#2);
+#84=AXIS2_PLACEMENT_3D('',#4,#2,#3);
+#85=AXIS2_PLACEMENT_3D('',#5,#2,#3);
+#90=PLANE('',#80);
+#91=PLANE('',#81);
+#92=PLANE('',#82);
+#93=PLANE('',#83);
+#94=PLANE('',#84);
+#95=PLANE('',#85);
+#100=ORIENTED_EDGE('',*,*,#63,.T.);
+#101=ORIENTED_EDGE('',*,*,#62,.T.);
+#102=ORIENTED_EDGE('',*,*,#61,.F.);
+#103=ORIENTED_EDGE('',*,*,#60,.F.);
+#104=EDGE_LOOP('',(#100,#101,#102,#103));
+#105=FACE_OUTER_BOUND('',#104,.T.);
+#106=ADVANCED_FACE('bot',(#105),#90,.F.);
+#110=ORIENTED_EDGE('',*,*,#64,.T.);
+#111=ORIENTED_EDGE('',*,*,#65,.T.);
+#112=ORIENTED_EDGE('',*,*,#66,.F.);
+#113=ORIENTED_EDGE('',*,*,#67,.F.);
+#114=EDGE_LOOP('',(#110,#111,#112,#113));
+#115=FACE_OUTER_BOUND('',#114,.T.);
+#116=ADVANCED_FACE('top',(#115),#91,.T.);
+#120=ORIENTED_EDGE('',*,*,#72,.T.);
+#121=ORIENTED_EDGE('',*,*,#69,.T.);
+#122=ORIENTED_EDGE('',*,*,#64,.F.);
+#123=ORIENTED_EDGE('',*,*,#68,.F.);
+#124=EDGE_LOOP('',(#120,#121,#122,#123));
+#125=FACE_OUTER_BOUND('',#124,.T.);
+#126=ADVANCED_FACE('front',(#125),#92,.F.);
+#130=ORIENTED_EDGE('',*,*,#62,.F.);
+#131=ORIENTED_EDGE('',*,*,#71,.T.);
+#132=ORIENTED_EDGE('',*,*,#66,.T.);
+#133=ORIENTED_EDGE('',*,*,#70,.F.);
+#134=EDGE_LOOP('',(#130,#131,#132,#133));
+#135=FACE_OUTER_BOUND('',#134,.T.);
+#136=ADVANCED_FACE('back',(#135),#93,.T.);
+#140=ORIENTED_EDGE('',*,*,#63,.F.);
+#141=ORIENTED_EDGE('',*,*,#68,.T.);
+#142=ORIENTED_EDGE('',*,*,#67,.T.);
+#143=ORIENTED_EDGE('',*,*,#71,.F.);
+#144=EDGE_LOOP('',(#140,#141,#142,#143));
+#145=FACE_OUTER_BOUND('',#144,.T.);
+#146=ADVANCED_FACE('left',(#145),#94,.F.);
+#150=ORIENTED_EDGE('',*,*,#61,.T.);
+#151=ORIENTED_EDGE('',*,*,#70,.T.);
+#152=ORIENTED_EDGE('',*,*,#65,.F.);
+#153=ORIENTED_EDGE('',*,*,#69,.F.);
+#154=EDGE_LOOP('',(#150,#151,#152,#153));
+#155=FACE_OUTER_BOUND('',#154,.T.);
+#156=ADVANCED_FACE('right',(#155),#95,.T.);
+#200=CLOSED_SHELL('',(#106,#116,#126,#136,#146,#156));
+#201=MANIFOLD_SOLID_BREP('noisy_ext_cube',#200);
+ENDSEC;
+END-ISO-10303-21;
+"#;
+        let imp = import_step(step_src).expect("external noisy STEP import failed");
+        let rep = imp.validate(Some(SolidId(0)));
+        assert!(rep.valid, "Auto-healed external STEP must be valid & watertight: {:?}", rep.issues);
+        assert_eq!(rep.vertices, 8);
+        assert_eq!(rep.edges, 12);
+        assert_eq!(rep.faces, 6);
+        let mp = imp.mass_properties(Some(SolidId(0)));
+        assert!((mp.volume - 1000.0).abs() < 0.05, "Expected vol ~1000, got {}", mp.volume);
     }
 }

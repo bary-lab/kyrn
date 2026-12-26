@@ -10,4 +10,4 @@ pub mod step_import;
 pub use drawing::{export_dxf, export_svg_4view, project_brep_hlr, OrthoView, ProjectedView};
 pub use mesh_io::{export_3mf, export_glb, export_stl_ascii, export_stl_binary};
 pub use step::{export_step, export_step_assembly, validate_step, StepAudit, StepSchema};
-pub use step_import::import_step;
+pub use step_import::{import_step, import_step_healed};

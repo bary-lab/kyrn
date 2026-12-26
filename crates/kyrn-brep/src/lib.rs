@@ -4,12 +4,14 @@
 //! properties, and curvature-adaptive watertight tessellation.
 
 pub mod classify;
+pub mod heal;
 pub mod mass;
 pub mod tessellate;
 pub mod topology;
 pub mod validate;
 
 pub use classify::{FaceAccel, PointClass, RayHit, RayIndex};
+pub use heal::{heal_brep, HealReport};
 pub use mass::MassProperties;
 pub use tessellate::{TessellationConfig, TriMesh};
 pub use topology::{

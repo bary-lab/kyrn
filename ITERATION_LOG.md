@@ -300,3 +300,19 @@ Tracking every autonomous local milestone (`v0.1.0` → `v1.0.0` → `v2.0.0` �
     - **Pure-Vector GD&T Feature Control Frames & Datum Triangle**: Auto-emits ISO 5459 Datum `[A]` base indicator on `FRONT VIEW (-Y)` and vector-drawn ISO 1101 / ASME Y14.5 control frames (`[▱ | 0.02 | A]` Flatness, `[◎ | Ø0.05 | A]` Concentricity for coaxial bores, `[⌖ | Ø0.08 | A | B]` True Position for bolt patterns).
   - **Visual QA (`read_file`):** Re-rasterized and personally inspected ALL 4 industrial A3 4-view engineering drawings (`docs/gallery/01..04_*_drawing.png`) — confirmed zero text collisions, crisp vector GD&T symbols, exact PCD circles only on circular flanges, and accurate CBORE callouts across all 4 parts.
 - **Checks:** `RUSTFLAGS="-D warnings" cargo test -p kyrn-io --release` — passed, zero warnings.
+
+
+## v3.2.0 — B-Rep Topological Healer (`heal_brep`) & Hardened External STEP Importer (`kyrn-brep`, `kyrn-io`)
+- **Deliverables:**
+  - `kyrn-brep/src/heal.rs`: Implemented `heal_brep(src, tol)` with `HealReport`:
+    - Welds near-coincident duplicate vertices within `tol`.
+    - Prunes degenerate micro-edges (`length < tol * 0.5`) while preserving closed periodic full-circle seams.
+    - Sews/merges geometrically matching unshared duplicate edges (both forward & reversed curve senses via 25%/50%/75% 3D verification).
+    - Chains/repairs scrambled loop edge ordering head-to-tail.
+    - Automatically flips inverted closed shells when signed volume `< 0`.
+  - `kyrn-io/src/step_import.rs`: Hardened external STEP compatibility:
+    - Added `SURFACE_CURVE`, `SEAM_CURVE`, `INTERSECTION_CURVE`, `TRIMMED_CURVE` unwrapping.
+    - Added `DEGENERATE_TOROIDAL_SURFACE`, `RECTANGULAR_TRIMMED_SURFACE`, `CURVE_BOUNDED_SURFACE`, and auto-synthesized clamped uniform knots for `QUASI_UNIFORM` B-splines.
+    - Added automatic `heal_brep` fallback in `import_step` + explicit `import_step_healed(content, tol)` API.
+    - Verified noisy external STEP file with `SURFACE_CURVE` + perturbed duplicate vertices & unshared edges auto-heals into `V=8, E=12, F=6` `VALID & WATERTIGHT` (`vol = 1000.00 mm³`).
+- **Checks:** `RUSTFLAGS="-D warnings" cargo test --workspace --release` — all 59 tests passed, zero warnings.
