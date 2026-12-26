@@ -1,10 +1,12 @@
 // Industrial Part 3: Multi-Section Swept Hydraulic Fluid Valve Block
 // Features:
-// - CNC hydraulic manifold block (96x60x38mm) with R6mm vertical fillets & 1.5mm top chamfer
+// - CNC hydraulic manifold block (96x60x38mm) with R6mm vertical fillets, 1.5mm top & 1.0mm bottom chamfers
 // - Multi-section C2 NURBS Lofted Flow Diffuser Tower (circle Ø30 -> rounded_rect 36x24 R6 -> circle Ø20)
-//   mounted cleanly coplanar on the top deck
 // - 3D Multi-Bend External Hydraulic Return Bypass Conduit (CYLINDRICAL_SURFACE + TOROIDAL_SURFACE elbows)
-// - Orthogonal hydraulic spool bore (Ø14mm along X) + vertical supply/diffuser bores (Ø12mm & Ø10mm counterbored)
+// - 3-axis intersecting internal hydraulic galleries:
+//   * Main X-axis spool bore (Ø14mm with Ø20x3mm SAE O-ring counterbore)
+//   * Vertical Z-axis diffuser supply bore (Ø12mm) + counterbored pilot valve port (Ø10/Ø16mm)
+//   * Front Y-axis pressure-gauge cross-bore (Ø8mm with Ø13x2.5mm gauge boss counterbore)
 // - 4x M5 corner mounting through-holes
 
 let bx = 96mm
@@ -15,6 +17,7 @@ part swept_fluid_valve_block {
     let block = box(w=bx, d=by, h=bz, centered=true)
       | edges(parallel="z", outer=true) | fillet(r=6mm)
       | edges(on_face="top", outer=true) | chamfer(d=1.5mm)
+      | edges(on_face="bottom", outer=true) | chamfer(d=1.0mm)
 
     // Multi-section C2 NURBS lofted diffuser nozzle rising coplanar from top deck (z = bz/2)
     let diffuser = loft(sections=[
@@ -24,7 +27,6 @@ part swept_fluid_valve_block {
     ])
 
     // 3D swept external hydraulic return bypass loop (CYLINDER + TORUS analytic elbows!)
-    // Exits right face (+X), rises cleanly above deck, returns vertically into top deck at x = +30mm
     let conduit = pipe(
         points=[
             (bx/2 - 3mm, 0, 2mm),
@@ -41,8 +43,9 @@ part swept_fluid_valve_block {
       | union(diffuser)
       | union(conduit)
       | hole(at=(0, 0, bz/2 + 24mm), axis="-z", d=12mm, depth=bz + 24mm)
-      | hole(at=(-bx/2, 0, 0), axis="+x", d=14mm, depth=bx - 12mm)
+      | hole(at=(-bx/2, 0, 0), axis="+x", d=14mm, depth=bx - 12mm, cbore_d=20mm, cbore_depth=3mm)
       | hole(at=(-28mm, 0, bz/2), axis="-z", d=10mm, depth=bz/2 + 4mm, cbore_d=16mm, cbore_depth=4mm)
+      | hole(at=(-16mm, -by/2, 0), axis="+y", d=8mm, depth=by/2, cbore_d=13mm, cbore_depth=2.5mm)
       | pattern_circular(count=2, axis="z", angle=180deg) {
             hole(at=(39mm, 21mm, bz/2), axis="-z", d=5.5mm, depth="through")
         }

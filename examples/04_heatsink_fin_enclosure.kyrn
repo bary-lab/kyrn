@@ -2,8 +2,10 @@
 // Features:
 // - Rounded electronics housing (116x76x24mm, R9mm CYLINDRICAL_SURFACE corners)
 // - Uniform 3.0mm wall-thickness CNC pocket hollowed via analytic shell(t=3mm, open="bottom")
-// - Parametric linear array of 11 cooling fins (3.0mm fin, 6.0mm channel, 13mm tall) on top thermal deck
-// - 4x M4 corner mounting standoffs / thru-holes + 2x side cable-gland ports (Ø12mm along X)
+// - Procedural `fn` + `for` loop placing 4x internal cylindrical PCB mounting standoffs (Ø9mm OD, Ø3.4mm M3 bore)
+//   integrally fused to the inner ceiling of the shelled cavity!
+// - Parametric linear array of 11 chamfered cooling fins (3.0mm fin, 6.0mm channel, 13mm tall) on top thermal deck
+// - 2x opposing side IP67 cable-gland ports (Ø12mm thru-wall with Ø16x1.5mm O-ring seal seat)
 
 let len = 116mm
 let wid = 76mm
@@ -14,6 +16,11 @@ let fin_t = 3mm
 let fin_h = 13mm
 let fin_pitch = 9mm
 let fin_start_x = -((fin_count - 1) * fin_pitch) / 2
+
+fn pcb_standoff(cx, cy, top_z, h) {
+    cylinder(r=4.5mm, h=h, at=(cx, cy, top_z - h))
+      | hole(at=(cx, cy, top_z - h), axis="+z", d=3.4mm, depth=h - 2mm)
+}
 
 part heatsink_fin_enclosure {
     let chassis = box(w=len, d=wid, h=body_h, centered=true)
@@ -28,8 +35,20 @@ part heatsink_fin_enclosure {
         at=(fin_start_x - fin_t/2, -(wid - 10mm)/2, body_h/2)
     )
 
-    chassis
+    let inner_ceil = body_h/2 - wall_t
+    let body = chassis
       | pattern_linear(count=fin_count, dir="x", spacing=fin_pitch) { fin }
-      | hole(at=(-len/2, 0, -2mm), axis="+x", d=12mm, depth=12mm)
-      | hole(at=(len/2, 0, -2mm), axis="-x", d=12mm, depth=12mm)
+
+    // 4x internal PCB standoffs placed via procedural `for` loop + user `fn`!
+    for ix in 0..2 {
+        for iy in 0..2 {
+            let sx = (ix * 2 - 1) * 38mm
+            let sy = (iy * 2 - 1) * 16mm
+            body = body | union(pcb_standoff(sx, sy, inner_ceil, 15mm))
+        }
+    }
+
+    body
+      | hole(at=(-len/2, 0, -2mm), axis="+x", d=12mm, depth=10mm, cbore_d=16mm, cbore_depth=1.5mm)
+      | hole(at=(len/2, 0, -2mm), axis="-x", d=12mm, depth=10mm, cbore_d=16mm, cbore_depth=1.5mm)
 }

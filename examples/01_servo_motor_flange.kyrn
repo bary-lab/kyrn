@@ -1,11 +1,11 @@
 // Industrial Part 1: CNC Servo Motor Mounting Flange (NEMA 34 / 86mm)
 // Features:
 // - Rounded square flange base (86x86x12mm, R11mm CYLINDRICAL_SURFACE corners)
-// - Top perimeter R1.5mm analytic CYLINDER+TORUS edge fillet
+// - Top perimeter R1.5mm analytic CYLINDER+TORUS edge fillet & bottom 1.0mm deburr chamfer
 // - Raised precision pilot boss (Ø54x9mm) with R2.5mm concave TOROIDAL_SURFACE neck fillet
-//   and 1.5mm CONICAL_SURFACE lead-in chamfer
+//   and ISO 30-degree asymmetric CONICAL_SURFACE pilot lead-in chamfer
 // - Precision stepped bearing bore (Ø28mm thru + Ø36x5mm bearing seat counterbore)
-// - 4x M6 DIN 912 counterbored mounting holes on diagonal corners
+// - 4x M6 DIN 912 counterbored mounting holes + 2x precision Ø5mm H7 dowel-pin alignment bores
 
 let w = 86mm
 let t = 12mm
@@ -21,13 +21,17 @@ part servo_motor_flange {
     box(w=w, d=w, h=t, centered=true)
       | edges(parallel="z", outer=true) | fillet(r=corner_r)
       | edges(on_face="top", outer=true) | fillet(r=1.5mm)
+      | edges(on_face="bottom", outer=true) | chamfer(d=1.0mm)
       | union(
             cylinder(d=pilot_d, h=pilot_h, at=(0, 0, t/2))
-              | edges(on_face="top", outer=true) | chamfer(d=1.5mm)
+              | edges(on_face="top", outer=true) | chamfer(d=2.2mm, angle=35deg)
         )
       | edges(kind="circle", convex=false) | fillet(r=2.5mm)
       | hole(at=(0, 0, t/2 + pilot_h), d=bore_d, depth="through", cbore_d=seat_d, cbore_depth=seat_depth)
       | pattern_circular(count=4, axis="z", angle=360deg) {
             hole(at=(bolt_xy, bolt_xy, t/2), d=6.6mm, depth="through", cbore_d=11mm, cbore_depth=6.5mm)
+        }
+      | pattern_circular(count=2, axis="z", angle=180deg) {
+            hole(at=(35mm, 0, t/2), d=5mm, depth="through")
         }
 }

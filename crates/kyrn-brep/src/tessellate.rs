@@ -276,7 +276,15 @@ pub(crate) fn tessellate_face_uv(
         let v_metric = sv.norm().max(1e-3);
 
         let nu = (((max_u - min_u) / u_step).ceil() as usize).clamp(1, 32);
-        let nv = (((max_v - min_v) / v_step).ceil() as usize).clamp(1, 32);
+        let nv_raw = (((max_v - min_v) / v_step).ceil() as usize).clamp(1, 32);
+        // For cylinders/cones (`nv_raw == 1` when `nu > 1`), always insert interior UV rows
+        // when the face has boundary notches/holes (like dual opposing cross-drilled bores!) so
+        // ear-clipping + Delaunay flipping NEVER spans a chord across the curved wall!
+        let nv = if nu > 2 && nv_raw == 1 && (outer.len() > 16 || !holes.is_empty()) {
+            4
+        } else {
+            nv_raw
+        };
 
         if nu > 1 && nv > 1 {
             let margin = 1e-4 * ((max_u - min_u).min(max_v - min_v)).max(1e-6);

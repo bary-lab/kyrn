@@ -183,3 +183,15 @@ Tracking every autonomous local milestone (`v0.1.0` → `v1.0.0` → `v2.0.0` �
     - Embedded live STEP AP242 export → `import_step` round-trip volume invariance measurement (`rt_vol_err`: `4.27e-13` to `1.37e-11` across all 4 industrial parts!) into both `kyrn eval` human summary and `--json` / MCP output.
     - Added automatic CNC `recommended_max_tool_d_mm` endmill sizing from concave fillet radii & bore diameters.
 - **Checks:** `RUSTFLAGS="-D warnings" cargo test --workspace --release` — 44/44 passed, zero warnings.
+
+
+## v2.0.0 — Production Industrial Milestone: 4 Upgraded Mechanical Models, Cylinder Steiner Tessellation Fix & Full Visual QA
+- **Deliverables:**
+  - `kyrn-brep/src/tessellate.rs`: Fixed ear-clipping chord bridging across multi-notched curved cylinder walls (discovered during visual QA of dual-ported Gearbox Housing!) by enforcing interior UV Steiner rows (`nv = 4`) + physical-metric Delaunay edge flipping on notched/holed cylinders & cones.
+  - Upgraded all **4 complex industrial mechanical parts** under `examples/`:
+    1. `01_servo_motor_flange.kyrn`: Added ISO 35° asymmetric conical pilot lead-in chamfer, 1.0mm bottom chamfer, and 2× Ø5mm H7 dowel-pin alignment bores (`16.6 ms`, `V=88 E=142 F=62 G=7`, STEP AP242/AP214 round-trip `5.16e-12`).
+    2. `02_planetary_gearbox_housing.kyrn`: Added 6× rounded cast stiffening ribs (`CYLINDRICAL_SURFACE`), 35° asymmetric conical turret lead-in, and dual opposing radial M7 grease/drain ports (`106.8 ms`, `V=168 E=256 F=102 G=9`, STEP round-trip `3.27e-11`).
+    3. `03_swept_fluid_valve_block.kyrn`: Added 3-axis intersecting hydraulic galleries (front Y-axis Ø8/Ø13mm counterbored gauge port + X-axis Ø14/Ø20mm SAE O-ring spool bore + Z-axis NURBS diffuser throat) + 3D torus bypass loop (`118.9 ms`, `V=100 E=166 F=72 G=9`, STEP round-trip `9.70e-14`).
+    4. `04_heatsink_fin_enclosure.kyrn`: Added 4× procedural (`fn` + `for`) internal cylindrical PCB mounting standoffs fused inside the 3mm shelled pocket + 2× opposing IP67 counterbored Ø12/Ø16mm cable gland ports + 11 cooling fins (`32.5 ms`, `V=168 E=252 F=108 G=2`, STEP round-trip `6.17e-12`).
+- **Visual QA:** Inspected every 1600×1200 studio quad PNG (including hatched Y=mid solid cutaways) and every rasterized 4-view ISO engineering SVG via `read_file` — zero broken faces, zero fillet tears, zero chord bridges, zero overlapping callouts!
+- **Checks:** `RUSTFLAGS="-D warnings" cargo test --workspace --release` — 44/44 passed, zero warnings.

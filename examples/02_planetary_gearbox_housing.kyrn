@@ -2,11 +2,11 @@
 // Features:
 // - Heavy circular mounting flange (Ø118x12mm) with 1.5mm CONICAL_SURFACE outer top chamfer
 // - Ring-gear barrel (Ø76x34mm) with R3mm concave TOROIDAL_SURFACE flange-to-barrel fillet
-// - Output bearing turret (Ø56x10mm) with R2mm concave neck fillet & 1.5mm conical top chamfer
-// - 6x radial structural stiffening ribs around barrel (pattern_circular, offset 30 deg from ports)
+// - Output bearing turret (Ø56x10mm) with R2mm concave neck fillet & 35-deg lead-in conical chamfer
+// - 6x radial chamfered structural stiffening ribs around barrel (pattern_circular, offset 30 deg)
 // - Stepped precision internal bearing & ring-gear cavity (Ø62mm + Ø40mm + Ø26mm thru)
-// - 6x M6 counterbored flange mounting holes (clear shelf between R41 torus toe & R57.5 chamfer!)
-// - Radial M7 lubrication/grease gallery port cross-drilled cleanly into barrel wall (NURBS SSI!)
+// - 6x M6 counterbored flange mounting holes (clear shelf between R41 torus toe & R57.5 chamfer)
+// - Dual opposing radial M7 lubrication/drain gallery ports cross-drilled into barrel wall (NURBS SSI!)
 
 let flange_d = 118mm
 let flange_t = 12mm
@@ -23,9 +23,10 @@ part planetary_gearbox_housing {
     let barrel = cylinder(d=barrel_d, h=barrel_h, at=(0, 0, flange_t))
 
     let turret = cylinder(d=turret_d, h=turret_h, at=(0, 0, flange_t + barrel_h))
-      | edges(on_face="top", outer=true) | chamfer(d=1.5mm)
+      | edges(on_face="top", outer=true) | chamfer(d=2.0mm, angle=35deg)
 
     let rib = box(w=8mm, d=6mm, h=barrel_h - 8mm, centered=false, at=(barrel_d/2 - 3mm, -3mm, flange_t + 4mm))
+      | edges(parallel="z", outer=true) | fillet(r=1.5mm)
       | rotate(axis="z", angle=30deg)
 
     base
@@ -40,4 +41,5 @@ part planetary_gearbox_housing {
             hole(at=(bolt_r, 0, flange_t), axis="-z", d=6.2mm, depth="through", cbore_d=10.5mm, cbore_depth=5.5mm)
         }
       | hole(at=(barrel_d/2 + 4mm, 0, flange_t + barrel_h/2), axis="-x", d=7mm, depth=14mm)
+      | hole(at=(-(barrel_d/2 + 4mm), 0, flange_t + barrel_h/2), axis="+x", d=7mm, depth=14mm)
 }
