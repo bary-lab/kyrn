@@ -100,3 +100,36 @@ fn test_step_brep_with_voids_roundtrip() {
     let mp1 = imp.mass_properties(Some(SolidId(0)));
     assert!((mp1.volume - mp0.volume).abs() / mp0.volume < 1e-5);
 }
+
+#[test]
+fn test_involute_spur_gear_nurbs_flanks_step_roundtrip() {
+    let src = r#"
+        part sun_gear_z12 {
+            involute_gear(m=2mm, z=12, alpha=20deg)
+              | extrude(h=12mm)
+              | hole(at=(0, 0, 12mm), axis="-z", d=8mm, depth="through")
+        }
+    "#;
+    let out = eval_script(src).expect("eval involute gear");
+    let topo = out.solid.validate(Some(SolidId(0)));
+    assert!(topo.valid, "Involute spur gear invalid: {:?}", topo.issues);
+    assert_eq!(topo.genus, 1);
+
+    let step = export_step(&out.solid, Some(SolidId(0)), &out.part_name, StepSchema::Ap242);
+    let audit = validate_step(&step);
+    assert!(audit.valid_iso_10303_21, "Gear STEP invalid: {:?}", audit.issues);
+    assert_eq!(audit.faceted_breps, 0);
+    assert_eq!(
+        *audit.surface_counts.get("B_SPLINE_SURFACE_WITH_KNOTS").unwrap_or(&0),
+        24,
+        "Expected 24 exact NURBS involute tooth flanks (2 per tooth x 12 teeth)!"
+    );
+
+    let imp = import_step(&step).expect("import gear STEP");
+    let imp_topo = imp.validate(Some(SolidId(0)));
+    assert!(imp_topo.valid, "Imported gear invalid: {:?}", imp_topo.issues);
+    let mp0 = out.solid.mass_properties(Some(SolidId(0)));
+    let mp1 = imp.mass_properties(Some(SolidId(0)));
+    let err = (mp1.volume - mp0.volume).abs() / mp0.volume;
+    assert!(err < 1e-5, "Gear STEP roundtrip vol err {err:.2e}");
+}

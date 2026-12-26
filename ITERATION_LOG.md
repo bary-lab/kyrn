@@ -247,3 +247,11 @@ Tracking every autonomous local milestone (`v0.1.0` → `v1.0.0` → `v2.0.0` �
     - `sweep_helix` & `make_helical_spring`: Exact 3D NURBS helical sweep with zero-twist radial-locked cross-section frames (local `+X` strictly radially outward, `+Z` strictly helix-tangent) for compression springs and helical ISO threads (verified 3.5-turn compression spring exact Pappus helix volume & watertight B-Rep).
   - `kyrn-dsl/src/eval.rs`: Exposed `solid | draft(angle=..., axis=..., neutral_z=...)` and `helix(r=..., pitch=..., turns=..., wire_r=..., profile=..., right_handed=...)`.
 - **Checks:** `RUSTFLAGS="-D warnings" cargo test -p kyrn-ops --lib --release` (24/24) and `kyrn-dsl` — passed, zero warnings.
+
+
+## v2.7.0 — Exact ISO 21771 Mathematical NURBS Involute Spur Gear Engine (`kyrn-sketch`, `kyrn-dsl`)
+- **Deliverables:**
+  - `kyrn-sketch/src/gears.rs`: Implemented `GearSpec` and `involute_gear_loop` generating exact closed CCW external involute gear profiles with cubic NURBS involute flanks ($x(t)=r_b(\cos t + t\sin t), y(t)=r_b(\sin t - t\cos t)$), exact circular tip & root arcs, optional radial dedendum lines, profile shift $x$, and pitch-circle backlash allowance.
+  - `kyrn-dsl/src/eval.rs`: Exposed `involute_gear(m=..., z=..., alpha=..., shift=..., backlash=...)`.
+  - `crates/kyrn-cli/tests/step_roundtrip.rs`: Verified 12-tooth extruded & bored involute spur gear with **24 exact `B_SPLINE_SURFACE_WITH_KNOTS` flanks**, `VALID & WATERTIGHT`, `genus = 1`, `FACETED_BREP = 0`, and `< 1e-5` STEP AP242 export → import round-trip volume invariance.
+- **Checks:** `RUSTFLAGS="-D warnings" cargo test -p kyrn-sketch -p kyrn-cli --test step_roundtrip --release` — all passed, zero warnings.

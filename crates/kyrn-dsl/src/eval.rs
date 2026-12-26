@@ -11,7 +11,7 @@ use kyrn_ops::{
     sweep_pipe_polyline, sweep_profile, union, EdgeQuery, EdgeSelector, ExtrudeOptions, FaceQuery,
     FaceSelector, HoleSpec, RevolveOptions,
 };
-use kyrn_sketch::{Constraint, Loop2D, Profile2D, Sketch};
+use kyrn_sketch::{involute_gear_loop, Constraint, GearSpec, Loop2D, Profile2D, Sketch};
 use std::collections::HashMap;
 use std::f64::consts::{PI, TAU};
 
@@ -268,6 +268,21 @@ impl Env {
                 let r = get_num(&pos, &kw, "r", 2)?;
                 let centered = get_bool(&kw, "centered", true);
                 Ok(Value::Loop(Loop2D::rounded_rect(w, h, r, centered)))
+            }
+            "involute_gear" | "gear_profile" => {
+                let m = get_num(&pos, &kw, "m", 0)?;
+                let z = get_num(&pos, &kw, "z", 1)?.round() as usize;
+                let mut spec = GearSpec::standard(m, z);
+                if let Some(a) = kw.get("alpha").and_then(|v| v.as_num().ok()) {
+                    spec.pressure_angle = a;
+                }
+                if let Some(x) = kw.get("shift").and_then(|v| v.as_num().ok()) {
+                    spec.profile_shift = x;
+                }
+                if let Some(b) = kw.get("backlash").and_then(|v| v.as_num().ok()) {
+                    spec.backlash = b;
+                }
+                Ok(Value::Loop(involute_gear_loop(&spec)))
             }
             "circle" => {
                 let r = if let Some(d) = kw.get("d") {
