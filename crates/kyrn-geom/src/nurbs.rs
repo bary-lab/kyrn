@@ -25,6 +25,124 @@ pub fn find_span(n_ctrl: usize, degree: usize, u: f64, knots: &[f64]) -> usize {
     mid
 }
 
+/// Stack-allocated zero-heap Piegl & Tiller Algorithm A2.2 for `degree <= 7`.
+#[inline]
+pub fn basis_funs_stack(span: usize, u: f64, degree: usize, knots: &[f64]) -> [f64; 8] {
+    let mut n = [0.0; 8];
+    let mut left = [0.0; 8];
+    let mut right = [0.0; 8];
+    n[0] = 1.0;
+    for j in 1..=degree {
+        left[j] = u - knots[span + 1 - j];
+        right[j] = knots[span + j] - u;
+        let mut saved = 0.0;
+        for r in 0..j {
+            let denom = right[r + 1] + left[j - r];
+            let temp = if denom.abs() > 1e-15 { n[r] / denom } else { 0.0 };
+            n[r] = saved + right[r + 1] * temp;
+            saved = left[j - r] * temp;
+        }
+        n[j] = saved;
+    }
+    n
+}
+
+/// Stack-allocated zero-heap Piegl & Tiller Algorithm A2.3 for `degree <= 7`, `n_ders <= 2`.
+#[inline]
+pub fn ders_basis_funs_stack(
+    span: usize,
+    u: f64,
+    degree: usize,
+    n_ders: usize,
+    knots: &[f64],
+) -> [[f64; 8]; 3] {
+    let p = degree;
+    let nd = n_ders.min(p).min(2);
+    let mut ndu = [[0.0; 8]; 8];
+    let mut left = [0.0; 8];
+    let mut right = [0.0; 8];
+    ndu[0][0] = 1.0;
+
+    for j in 1..=p {
+        left[j] = u - knots[span + 1 - j];
+        right[j] = knots[span + j] - u;
+        let mut saved = 0.0;
+        for r in 0..j {
+            ndu[j][r] = right[r + 1] + left[j - r];
+            let denom = ndu[j][r];
+            let temp = if denom.abs() > 1e-15 {
+                ndu[r][j - 1] / denom
+            } else {
+                0.0
+            };
+            ndu[r][j] = saved + right[r + 1] * temp;
+            saved = left[j - r] * temp;
+        }
+        ndu[j][j] = saved;
+    }
+
+    let mut ders = [[0.0; 8]; 3];
+    for j in 0..=p {
+        ders[0][j] = ndu[j][p];
+    }
+
+    let mut a = [[0.0; 8]; 2];
+    for r in 0..=p {
+        let mut s1 = 0usize;
+        let mut s2 = 1usize;
+        a[0][0] = 1.0;
+        for k in 1..=nd {
+            let mut d = 0.0;
+            let rk = r as isize - k as isize;
+            let pk = (p - k) as isize;
+            if r >= k {
+                let denom = ndu[(pk + 1) as usize][rk as usize];
+                a[s2][0] = if denom.abs() > 1e-15 {
+                    a[s1][0] / denom
+                } else {
+                    0.0
+                };
+                d = a[s2][0] * ndu[rk as usize][pk as usize];
+            }
+            let j1 = if rk >= -1 { 1 } else { (-rk) as usize };
+            let j2 = if (r as isize - 1) <= pk {
+                k - 1
+            } else {
+                p - r
+            };
+            for j in j1..=j2 {
+                let denom = ndu[(pk + 1) as usize][(rk + j as isize) as usize];
+                a[s2][j] = if denom.abs() > 1e-15 {
+                    (a[s1][j] - a[s1][j - 1]) / denom
+                } else {
+                    0.0
+                };
+                d += a[s2][j] * ndu[(rk + j as isize) as usize][pk as usize];
+            }
+            if r <= pk as usize {
+                let denom = ndu[(pk + 1) as usize][r];
+                a[s2][k] = if denom.abs() > 1e-15 {
+                    -a[s1][k - 1] / denom
+                } else {
+                    0.0
+                };
+                d += a[s2][k] * ndu[r][pk as usize];
+            }
+            ders[k][r] = d;
+            std::mem::swap(&mut s1, &mut s2);
+        }
+    }
+
+    let mut r_fac = p as f64;
+    for k in 1..=nd {
+        for j in 0..=p {
+            ders[k][j] *= r_fac;
+        }
+        r_fac *= (p - k) as f64;
+    }
+    ders
+}
+
 /// Piegl & Tiller Algorithm A2.2: compute non-vanishing B-spline basis functions `N_{i-p,p}..N_{i,p}`.
 pub fn basis_funs(span: usize, u: f64, degree: usize, knots: &[f64]) -> Vec<f64> {
     let mut n = vec![0.0; degree + 1];
@@ -328,37 +446,63 @@ impl NurbsCurve {
         self.weights.iter().any(|&w| (w - 1.0).abs() > 1e-10)
     }
 
-    /// Evaluate curve point `C(u)`.
+    /// Evaluate curve point `C(u)` (zero heap allocations for degree <= 7!).
+    #[inline]
     pub fn point(&self, u: f64) -> Vec3 {
         let (u0, u1) = self.domain();
         let uc = u.clamp(u0, u1);
         let span = find_span(self.ctrl_pts.len(), self.degree, uc, &self.knots);
-        let basis = basis_funs(span, uc, self.degree, &self.knots);
-        let mut cw = Vec4::ZERO;
-        for j in 0..=self.degree {
-            let idx = span - self.degree + j;
-            let pw = Vec4::from_weighted(self.ctrl_pts[idx], self.weights[idx]);
-            cw = cw + pw * basis[j];
+        if self.degree <= 7 {
+            let basis = basis_funs_stack(span, uc, self.degree, &self.knots);
+            let mut cw = Vec4::ZERO;
+            for j in 0..=self.degree {
+                let idx = span - self.degree + j;
+                let pw = Vec4::from_weighted(self.ctrl_pts[idx], self.weights[idx]);
+                cw = cw + pw * basis[j];
+            }
+            cw.project()
+        } else {
+            let basis = basis_funs(span, uc, self.degree, &self.knots);
+            let mut cw = Vec4::ZERO;
+            for j in 0..=self.degree {
+                let idx = span - self.degree + j;
+                let pw = Vec4::from_weighted(self.ctrl_pts[idx], self.weights[idx]);
+                cw = cw + pw * basis[j];
+            }
+            cw.project()
         }
-        cw.project()
     }
 
-    /// Evaluate `(C(u), C'(u), C''(u))` via exact rational quotient rule.
+    /// Evaluate `(C(u), C'(u), C''(u))` via exact rational quotient rule (zero heap allocs for deg <= 7!).
+    #[inline]
     pub fn derivs2(&self, u: f64) -> (Vec3, Vec3, Vec3) {
         let (u0, u1) = self.domain();
         let uc = u.clamp(u0, u1);
         let span = find_span(self.ctrl_pts.len(), self.degree, uc, &self.knots);
-        let ders = ders_basis_funs(span, uc, self.degree, 2, &self.knots);
 
         let mut ad = [Vec3::ZERO; 3];
         let mut wd = [0.0; 3];
-        for k in 0..=2 {
-            for j in 0..=self.degree {
-                let idx = span - self.degree + j;
-                let w = self.weights[idx];
-                let d = ders[k][j];
-                ad[k] += self.ctrl_pts[idx] * (w * d);
-                wd[k] += w * d;
+        if self.degree <= 7 {
+            let ders = ders_basis_funs_stack(span, uc, self.degree, 2, &self.knots);
+            for k in 0..=2 {
+                for j in 0..=self.degree {
+                    let idx = span - self.degree + j;
+                    let w = self.weights[idx];
+                    let d = ders[k][j];
+                    ad[k] += self.ctrl_pts[idx] * (w * d);
+                    wd[k] += w * d;
+                }
+            }
+        } else {
+            let ders = ders_basis_funs(span, uc, self.degree, 2, &self.knots);
+            for k in 0..=2 {
+                for j in 0..=self.degree {
+                    let idx = span - self.degree + j;
+                    let w = self.weights[idx];
+                    let d = ders[k][j];
+                    ad[k] += self.ctrl_pts[idx] * (w * d);
+                    wd[k] += w * d;
+                }
             }
         }
         let inv_w0 = if wd[0].abs() > EPS { 1.0 / wd[0] } else { 1.0 };
@@ -625,7 +769,8 @@ impl NurbsSurface {
             .any(|row| row.iter().any(|&w| (w - 1.0).abs() > 1e-10))
     }
 
-    /// Evaluate surface point `S(u, v)`.
+    /// Evaluate surface point `S(u, v)` (zero heap allocations for degree <= 7!).
+    #[inline]
     pub fn point(&self, u: f64, v: f64) -> Vec3 {
         let (u0, u1) = self.u_domain();
         let (v0, v1) = self.v_domain();
@@ -636,24 +781,40 @@ impl NurbsSurface {
         let nv = self.ctrl_pts[0].len();
         let uspan = find_span(nu, self.u_degree, uc, &self.u_knots);
         let vspan = find_span(nv, self.v_degree, vc, &self.v_knots);
-        let bu = basis_funs(uspan, uc, self.u_degree, &self.u_knots);
-        let bv = basis_funs(vspan, vc, self.v_degree, &self.v_knots);
 
         let mut sw = Vec4::ZERO;
-        for i in 0..=self.u_degree {
-            let iu = uspan - self.u_degree + i;
-            let mut tmp = Vec4::ZERO;
-            for j in 0..=self.v_degree {
-                let iv = vspan - self.v_degree + j;
-                let pw = Vec4::from_weighted(self.ctrl_pts[iu][iv], self.weights[iu][iv]);
-                tmp = tmp + pw * bv[j];
+        if self.u_degree <= 7 && self.v_degree <= 7 {
+            let bu = basis_funs_stack(uspan, uc, self.u_degree, &self.u_knots);
+            let bv = basis_funs_stack(vspan, vc, self.v_degree, &self.v_knots);
+            for i in 0..=self.u_degree {
+                let iu = uspan - self.u_degree + i;
+                let mut tmp = Vec4::ZERO;
+                for j in 0..=self.v_degree {
+                    let iv = vspan - self.v_degree + j;
+                    let pw = Vec4::from_weighted(self.ctrl_pts[iu][iv], self.weights[iu][iv]);
+                    tmp = tmp + pw * bv[j];
+                }
+                sw = sw + tmp * bu[i];
             }
-            sw = sw + tmp * bu[i];
+        } else {
+            let bu = basis_funs(uspan, uc, self.u_degree, &self.u_knots);
+            let bv = basis_funs(vspan, vc, self.v_degree, &self.v_knots);
+            for i in 0..=self.u_degree {
+                let iu = uspan - self.u_degree + i;
+                let mut tmp = Vec4::ZERO;
+                for j in 0..=self.v_degree {
+                    let iv = vspan - self.v_degree + j;
+                    let pw = Vec4::from_weighted(self.ctrl_pts[iu][iv], self.weights[iu][iv]);
+                    tmp = tmp + pw * bv[j];
+                }
+                sw = sw + tmp * bu[i];
+            }
         }
         sw.project()
     }
 
-    /// Evaluate `(S(u, v), Su(u, v), Sv(u, v))` via exact rational partial derivatives.
+    /// Evaluate `(S(u, v), Su(u, v), Sv(u, v))` via exact rational partial derivatives (zero heap allocs for deg <= 7!).
+    #[inline]
     pub fn derivs(&self, u: f64, v: f64) -> (Vec3, Vec3, Vec3) {
         let (u0, u1) = self.u_domain();
         let (v0, v1) = self.v_domain();
@@ -664,8 +825,6 @@ impl NurbsSurface {
         let nv = self.ctrl_pts[0].len();
         let uspan = find_span(nu, self.u_degree, uc, &self.u_knots);
         let vspan = find_span(nv, self.v_degree, vc, &self.v_knots);
-        let du = ders_basis_funs(uspan, uc, self.u_degree, 1, &self.u_knots);
-        let dv = ders_basis_funs(vspan, vc, self.v_degree, 1, &self.v_knots);
 
         let mut a00 = Vec3::ZERO;
         let mut a10 = Vec3::ZERO;
@@ -674,23 +833,51 @@ impl NurbsSurface {
         let mut w10 = 0.0;
         let mut w01 = 0.0;
 
-        for i in 0..=self.u_degree {
-            let iu = uspan - self.u_degree + i;
-            for j in 0..=self.v_degree {
-                let iv = vspan - self.v_degree + j;
-                let w = self.weights[iu][iv];
-                let pw = self.ctrl_pts[iu][iv] * w;
+        if self.u_degree <= 7 && self.v_degree <= 7 {
+            let du = ders_basis_funs_stack(uspan, uc, self.u_degree, 1, &self.u_knots);
+            let dv = ders_basis_funs_stack(vspan, vc, self.v_degree, 1, &self.v_knots);
+            for i in 0..=self.u_degree {
+                let iu = uspan - self.u_degree + i;
+                let du0 = du[0][i];
+                let du1 = du[1][i];
+                for j in 0..=self.v_degree {
+                    let iv = vspan - self.v_degree + j;
+                    let w = self.weights[iu][iv];
+                    let pw = self.ctrl_pts[iu][iv] * w;
 
-                let b00 = du[0][i] * dv[0][j];
-                let b10 = du[1][i] * dv[0][j];
-                let b01 = du[0][i] * dv[1][j];
+                    let b00 = du0 * dv[0][j];
+                    let b10 = du1 * dv[0][j];
+                    let b01 = du0 * dv[1][j];
 
-                a00 += pw * b00;
-                a10 += pw * b10;
-                a01 += pw * b01;
-                w00 += w * b00;
-                w10 += w * b10;
-                w01 += w * b01;
+                    a00 += pw * b00;
+                    a10 += pw * b10;
+                    a01 += pw * b01;
+                    w00 += w * b00;
+                    w10 += w * b10;
+                    w01 += w * b01;
+                }
+            }
+        } else {
+            let du = ders_basis_funs(uspan, uc, self.u_degree, 1, &self.u_knots);
+            let dv = ders_basis_funs(vspan, vc, self.v_degree, 1, &self.v_knots);
+            for i in 0..=self.u_degree {
+                let iu = uspan - self.u_degree + i;
+                for j in 0..=self.v_degree {
+                    let iv = vspan - self.v_degree + j;
+                    let w = self.weights[iu][iv];
+                    let pw = self.ctrl_pts[iu][iv] * w;
+
+                    let b00 = du[0][i] * dv[0][j];
+                    let b10 = du[1][i] * dv[0][j];
+                    let b01 = du[0][i] * dv[1][j];
+
+                    a00 += pw * b00;
+                    a10 += pw * b10;
+                    a01 += pw * b01;
+                    w00 += w * b00;
+                    w10 += w * b10;
+                    w01 += w * b01;
+                }
             }
         }
 

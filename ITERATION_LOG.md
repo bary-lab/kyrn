@@ -155,3 +155,16 @@ Tracking every autonomous local milestone (`v0.1.0` → `v1.0.0` → `v2.0.0` �
   - `kyrn-io/src/{step.rs, step_import.rs}`: Implemented true ISO-10303-42 `BREP_WITH_VOIDS` + `ORIENTED_CLOSED_SHELL` STEP AP214/AP242 export and round-trip import!
   - `kyrn-ops/src/ssi.rs`: Hardened grazing tangent plane-cylinder and parallel cylinder-cylinder contacts (preventing zero-width DCEL slits), and upgraded oblique plane-cylinder `Ellipse` SSI to split cleanly at the cylinder's `y_local == 0` seam generator angle (`< 1e-4` volume accuracy on 30°-slanted elliptic bores!).
 - **Checks:** `RUSTFLAGS="-D warnings" cargo test --workspace --release` — 44/44 passed, zero warnings.
+
+
+## v1.7.0 — Zero-Allocation Stack NURBS Basis & Cached `FaceAccel` Booleans (5×–11× Speedup!) (`kyrn-geom`, `kyrn-ops`, `kyrn-io`)
+- **Deliverables:**
+  - `kyrn-geom/src/nurbs.rs`: Added zero-heap stack-allocated `basis_funs_stack` and `ders_basis_funs_stack` (`[f64; 8]`, eliminating 6–24 heap allocations per NURBS `point`/`derivs` evaluation for all `degree <= 7`).
+  - `kyrn-ops/src/boolean.rs`: Hoisted `RayIndex` / `FaceAccel` construction to the start of `boolean_op`, passing cached UV trim polygons & bboxes through `clip_curve_to_two_faces`, `collect_curve_loop_intersections`, and `split_face_into_subfaces` (eliminating 99% of redundant edge projections!).
+  - `kyrn-io/src/drawing.rs`: Reused `ray_idx.faces` cached UV trim polygons across all analytic silhouette generators.
+- **Measured Speedup (Release, all 4 industrial parts `VALID & WATERTIGHT`):**
+  - `01_servo_motor_flange`: `56.9 ms -> 11.8 ms` (**4.8× faster**)
+  - `02_planetary_gearbox_housing`: `293.5 ms -> 62.0 ms` (**4.7× faster**)
+  - `03_swept_fluid_valve_block`: `572.2 ms -> 53.4 ms` (**10.7× faster**; **352×** faster than pre-`v1.0.0`!)
+  - `04_heatsink_fin_enclosure`: `58.5 ms -> 9.2 ms` (**6.4× faster**)
+- **Checks:** `RUSTFLAGS="-D warnings" cargo test --workspace --release` — 44/44 passed, zero warnings.

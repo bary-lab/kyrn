@@ -230,9 +230,10 @@ pub fn project_brep_hlr_indexed(
     }
 
     // 2. Analytic Silhouette Generators for Cylinders, Cones, Tori, Spheres, and Freeform NURBS!
-    for &fid in &face_ids {
+    for f_acc in &ray_idx.faces {
+        let fid = f_acc.fid;
         let f = &brep.faces[fid.0];
-        let (outer_uv, _) = brep.face_uv_polygons(fid, 0.04, 0.16);
+        let outer_uv = &f_acc.outer_uv;
         if outer_uv.is_empty() {
             continue;
         }
@@ -240,7 +241,7 @@ pub fn project_brep_hlr_indexed(
         let mut umax = f64::NEG_INFINITY;
         let mut vmin = f64::INFINITY;
         let mut vmax = f64::NEG_INFINITY;
-        for p in &outer_uv {
+        for p in outer_uv {
             umin = umin.min(p.x);
             umax = umax.max(p.x);
             vmin = vmin.min(p.y);
@@ -263,7 +264,6 @@ pub fn project_brep_hlr_indexed(
 
         match &f.surface {
             Surface::Cylinder { frame, .. } => {
-                // Silhouette occurs where radial normal `cos u * x + sin u * y` is perpendicular to `view_dir`!
                 let v_loc = frame.vector_to_local(view.view_dir);
                 if (v_loc.x * v_loc.x + v_loc.y * v_loc.y).sqrt() > 1e-4 {
                     let base_u = v_loc.y.atan2(v_loc.x);
@@ -274,7 +274,7 @@ pub fn project_brep_hlr_indexed(
                             let va = vmin + (vmax - vmin) * (k as f64) / (n_steps as f64);
                             let vb = vmin + (vmax - vmin) * ((k + 1) as f64) / (n_steps as f64);
                             let vm = 0.5 * (va + vb);
-                            if brep.uv_in_face(fid, u_sil, vm, 1e-3) >= 0 {
+                            if f_acc.uv_in_face(u_sil, vm, 1e-3) >= 0 {
                                 emit_sil_seg(f.surface.point(u_sil, va), f.surface.point(u_sil, vb));
                             }
                         }
@@ -288,18 +288,16 @@ pub fn project_brep_hlr_indexed(
                     for offset in [-FRAC_PI_2, FRAC_PI_2] {
                         let u_sil = kyrn_math::normalize_angle(base_u + offset);
                         let vm = 0.5 * (vmin + vmax);
-                        if brep.uv_in_face(fid, u_sil, vm, 1e-3) >= 0 {
+                        if f_acc.uv_in_face(u_sil, vm, 1e-3) >= 0 {
                             emit_sil_seg(f.surface.point(u_sil, vmin), f.surface.point(u_sil, vmax));
                         }
                     }
                 }
             }
             Surface::Torus { frame, .. } => {
-                // Exact torus silhouette: (vx*cos u + vy*sin u)*cos v + vz*sin v = 0
                 let v_loc = frame.vector_to_local(view.view_dir);
                 let xy_norm = (v_loc.x * v_loc.x + v_loc.y * v_loc.y).sqrt();
                 if v_loc.z.abs() < 1e-4 && xy_norm > 1e-4 {
-                    // Case A: View perpendicular to torus axis -> meridian arcs A(u)=0 AND equator/pole arcs cos(v)=0!
                     let base_u = (-v_loc.x).atan2(v_loc.y);
                     for offset in [0.0, std::f64::consts::PI] {
                         let u_sil = kyrn_math::normalize_angle(base_u + offset);
@@ -308,7 +306,7 @@ pub fn project_brep_hlr_indexed(
                             let va = vmin + (vmax - vmin) * (k as f64) / (n_v as f64);
                             let vb = vmin + (vmax - vmin) * ((k + 1) as f64) / (n_v as f64);
                             let vm = 0.5 * (va + vb);
-                            if brep.uv_in_face(fid, u_sil, vm, 2e-3) >= 0 {
+                            if f_acc.uv_in_face(u_sil, vm, 2e-3) >= 0 {
                                 emit_sil_seg(f.surface.point(u_sil, va), f.surface.point(u_sil, vb));
                             }
                         }
@@ -319,27 +317,24 @@ pub fn project_brep_hlr_indexed(
                             let ua = umin + (umax - umin) * (k as f64) / (n_u as f64);
                             let ub = umin + (umax - umin) * ((k + 1) as f64) / (n_u as f64);
                             let um = 0.5 * (ua + ub);
-                            if brep.uv_in_face(fid, um, v_sil, 2e-3) >= 0 {
+                            if f_acc.uv_in_face(um, v_sil, 2e-3) >= 0 {
                                 emit_sil_seg(f.surface.point(ua, v_sil), f.surface.point(ub, v_sil));
                             }
                         }
                     }
                 } else if xy_norm < 1e-4 {
-                    // Case B: View parallel to torus axis (e.g. top view on Z-axis torus OR side view on elbow!)
-                    // Silhouette is sin(v) = 0 -> v = 0 (outermost) and v = PI (innermost)!
                     for v_sil in [0.0, std::f64::consts::PI] {
                         let n_u = 28usize;
                         for k in 0..n_u {
                             let ua = umin + (umax - umin) * (k as f64) / (n_u as f64);
                             let ub = umin + (umax - umin) * ((k + 1) as f64) / (n_u as f64);
                             let um = 0.5 * (ua + ub);
-                            if brep.uv_in_face(fid, um, v_sil, 2e-3) >= 0 {
+                            if f_acc.uv_in_face(um, v_sil, 2e-3) >= 0 {
                                 emit_sil_seg(f.surface.point(ua, v_sil), f.surface.point(ub, v_sil));
                             }
                         }
                     }
                 } else {
-                    // Case C: General oblique view -> exact closed-form v(u) = atan2(-A(u), vz) (+ PI)
                     let n_u = 36usize;
                     for branch in [0.0, std::f64::consts::PI] {
                         let mut prev_pt: Option<Vec3> = None;
@@ -347,7 +342,7 @@ pub fn project_brep_hlr_indexed(
                             let u = umin + (umax - umin) * (k as f64) / (n_u as f64);
                             let a_u = v_loc.x * u.cos() + v_loc.y * u.sin();
                             let v = kyrn_math::normalize_angle((-a_u).atan2(v_loc.z) + branch);
-                            if brep.uv_in_face(fid, u, v, 3e-3) >= 0 {
+                            if f_acc.uv_in_face(u, v, 3e-3) >= 0 {
                                 let p = f.surface.point(u, v);
                                 if let Some(pp) = prev_pt {
                                     if pp.distance(p) < 15.0 {
@@ -363,7 +358,6 @@ pub fn project_brep_hlr_indexed(
                 }
             }
             Surface::Sphere { frame, radius } => {
-                // Great circle orthogonal to `view.view_dir`
                 let n_th = 48usize;
                 let mut prev_pt: Option<Vec3> = None;
                 for k in 0..=n_th {
@@ -371,7 +365,7 @@ pub fn project_brep_hlr_indexed(
                     let p = frame.origin
                         + (view.right * th.cos() + view.up * th.sin()) * *radius;
                     let (u, v, _) = f.surface.project(p);
-                    if brep.uv_in_face(fid, u, v, 3e-3) >= 0 {
+                    if f_acc.uv_in_face(u, v, 3e-3) >= 0 {
                         if let Some(pp) = prev_pt {
                             emit_sil_seg(pp, p);
                         }
@@ -382,7 +376,6 @@ pub fn project_brep_hlr_indexed(
                 }
             }
             Surface::Nurbs(_) | Surface::Revolved { .. } | Surface::Extruded { .. } => {
-                // Exact marching-squares zero-contour extraction of N(u,v) · view_dir = 0!
                 let nu = 24usize;
                 let nv = 16usize;
                 let mut vals = vec![vec![0.0_f64; nv + 1]; nu + 1];
@@ -419,7 +412,7 @@ pub fn project_brep_hlr_indexed(
                             let (ub, vb) = hits[1];
                             let um = 0.5 * (ua + ub);
                             let vm = 0.5 * (va + vb);
-                            if brep.uv_in_face(fid, um, vm, 3e-3) >= 0 {
+                            if f_acc.uv_in_face(um, vm, 3e-3) >= 0 {
                                 emit_sil_seg(f.surface.point(ua, va), f.surface.point(ub, vb));
                             }
                         }

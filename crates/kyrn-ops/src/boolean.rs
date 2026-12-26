@@ -9,7 +9,7 @@
 //! 5. Global vertex & oriented-edge deduplication stitching into a watertight manifold `BRep`.
 
 use crate::ssi::{intersect_surfaces, SsiCurve, SsiResult};
-use kyrn_brep::{BRep, FaceId, FeatureTag, OrientedEdge as OE, PointClass, RayIndex, SolidId, VertexId};
+use kyrn_brep::{BRep, FaceAccel, FaceId, FeatureTag, OrientedEdge as OE, PointClass, RayIndex, SolidId, VertexId};
 use kyrn_geom::{Curve3D, Surface};
 use kyrn_math::predicates::{
     circle_circle_2d, line_circle_2d, point_in_polygon_2d, polygon_area_2d, segments_intersect_2d,
@@ -27,32 +27,25 @@ pub enum BoolOp {
 /// Perform an exact analytic B-Rep Boolean operation (`Union`, `Subtract`, or `Intersect`)
 /// between two manifold B-Rep solids `a` and `b`.
 pub fn boolean_op(a: &BRep, b: &BRep, op: BoolOp, name: &str) -> BRep {
-    let faces_a = if !a.solids.is_empty() {
-        a.solid_faces(SolidId(0))
-    } else {
-        (0..a.faces.len()).map(FaceId).collect()
-    };
-    let faces_b = if !b.solids.is_empty() {
-        b.solid_faces(SolidId(0))
-    } else {
-        (0..b.faces.len()).map(FaceId).collect()
-    };
-
-    let bbs_a: Vec<BBox3> = faces_a.iter().map(|&f| a.face_bbox(f)).collect();
-    let bbs_b: Vec<BBox3> = faces_b.iter().map(|&f| b.face_bbox(f)).collect();
+    // Build cached RayIndex upfront: gives O(1) BBox3, pre-unwrapped UV trim polygons,
+    // fast `FaceAccel::uv_in_face`, and NURBS triangle acceleration across the ENTIRE Boolean!
+    let idx_a = a.build_ray_index(if !a.solids.is_empty() { Some(SolidId(0)) } else { None });
+    let idx_b = b.build_ray_index(if !b.solids.is_empty() { Some(SolidId(0)) } else { None });
 
     // Collect cutting curves per face of A and per face of B
-    let mut cuts_a: Vec<Vec<SsiCurve>> = vec![Vec::new(); faces_a.len()];
-    let mut cuts_b: Vec<Vec<SsiCurve>> = vec![Vec::new(); faces_b.len()];
+    let mut cuts_a: Vec<Vec<SsiCurve>> = vec![Vec::new(); idx_a.faces.len()];
+    let mut cuts_b: Vec<Vec<SsiCurve>> = vec![Vec::new(); idx_b.faces.len()];
 
-    for (ia, &fa) in faces_a.iter().enumerate() {
-        for (ib, &fb) in faces_b.iter().enumerate() {
-            if !bbs_a[ia].intersects_tol(&bbs_b[ib], 1e-3) {
+    for (ia, fa_acc) in idx_a.faces.iter().enumerate() {
+        let fa = fa_acc.fid;
+        for (ib, fb_acc) in idx_b.faces.iter().enumerate() {
+            let fb = fb_acc.fid;
+            if !fa_acc.bbox.intersects_tol(&fb_acc.bbox, 1e-3) {
                 continue;
             }
             let overlap = BBox3::new(
-                bbs_a[ia].min.max(bbs_b[ib].min),
-                bbs_a[ia].max.min(bbs_b[ib].max),
+                fa_acc.bbox.min.max(fb_acc.bbox.min),
+                fa_acc.bbox.max.min(fb_acc.bbox.max),
             );
             let sa = &a.faces[fa.0].surface;
             let sb = &b.faces[fb.0].surface;
@@ -60,7 +53,6 @@ pub fn boolean_op(a: &BRep, b: &BRep, op: BoolOp, name: &str) -> BRep {
             match intersect_surfaces(sa, sb, &overlap) {
                 SsiResult::Disjoint => {}
                 SsiResult::Coincident { .. } => {
-                    // Project B's boundary edges onto A and A's boundary edges onto B
                     for oe in b.face_oriented_edges(fb) {
                         let e = &b.edges[oe.edge.0];
                         cuts_a[ia].push(SsiCurve::new(e.curve.clone(), e.t_start, e.t_end));
@@ -72,9 +64,7 @@ pub fn boolean_op(a: &BRep, b: &BRep, op: BoolOp, name: &str) -> BRep {
                 }
                 SsiResult::Curves(curves) => {
                     for sc in curves {
-                        // Clip `sc` against BOTH faces' trimmed domains so only the actual
-                        // mutual intersection segments enter the face arrangements!
-                        let pieces_ab = clip_curve_to_two_faces(&sc, a, fa, b, fb);
+                        let pieces_ab = clip_curve_to_two_faces(&sc, a, fa_acc, b, fb_acc);
                         for piece in pieces_ab {
                             cuts_a[ia].push(piece.clone());
                             cuts_b[ib].push(piece);
@@ -85,16 +75,13 @@ pub fn boolean_op(a: &BRep, b: &BRep, op: BoolOp, name: &str) -> BRep {
         }
     }
 
-    let idx_a = a.build_ray_index(Some(SolidId(0)));
-    let idx_b = b.build_ray_index(Some(SolidId(0)));
-
     // Split each face of A and B into exact trimmed sub-faces
     let mut out = BRep::new();
     let mut kept_faces: Vec<FaceId> = Vec::new();
 
     // Process solid A's faces
-    for (ia, &fa) in faces_a.iter().enumerate() {
-        let subfaces = split_face_into_subfaces(a, fa, &cuts_a[ia]);
+    for (ia, fa_acc) in idx_a.faces.iter().enumerate() {
+        let subfaces = split_face_into_subfaces(a, fa_acc, &cuts_a[ia]);
         for sf in subfaces {
             let class = classify_subface(&sf, b, &idx_b);
             let keep = match (op, class) {
@@ -114,8 +101,8 @@ pub fn boolean_op(a: &BRep, b: &BRep, op: BoolOp, name: &str) -> BRep {
     }
 
     // Process solid B's faces
-    for (ib, &fb) in faces_b.iter().enumerate() {
-        let subfaces = split_face_into_subfaces(b, fb, &cuts_b[ib]);
+    for (ib, fb_acc) in idx_b.faces.iter().enumerate() {
+        let subfaces = split_face_into_subfaces(b, fb_acc, &cuts_b[ib]);
         for sf in subfaces {
             let class = classify_subface(&sf, a, &idx_a);
             let (keep, flip) = match (op, class) {
@@ -162,15 +149,17 @@ pub fn intersect(a: &BRep, b: &BRep, name: &str) -> BRep {
 fn clip_curve_to_two_faces(
     sc: &SsiCurve,
     a: &BRep,
-    fa: FaceId,
+    fa_acc: &FaceAccel,
     b: &BRep,
-    fb: FaceId,
+    fb_acc: &FaceAccel,
 ) -> Vec<SsiCurve> {
+    let fa = fa_acc.fid;
+    let fb = fb_acc.fid;
     let mut split_ts: Vec<f64> = vec![sc.t0, sc.t1];
 
     // Collect exact parameter values where `sc` intersects boundary edges of `fa` or `fb`
-    collect_curve_loop_intersections(&sc.curve, sc.t0, sc.t1, a, fa, &mut split_ts);
-    collect_curve_loop_intersections(&sc.curve, sc.t0, sc.t1, b, fb, &mut split_ts);
+    collect_curve_loop_intersections(&sc.curve, sc.t0, sc.t1, a, fa_acc, &mut split_ts);
+    collect_curve_loop_intersections(&sc.curve, sc.t0, sc.t1, b, fb_acc, &mut split_ts);
 
     let (lo, hi) = if sc.t0 <= sc.t1 {
         (sc.t0, sc.t1)
@@ -202,8 +191,8 @@ fn clip_curve_to_two_faces(
         if da > 2e-3 || db > 2e-3 {
             continue;
         }
-        let in_a = a.uv_in_face(fa, ua, va, 5e-5) >= 0;
-        let in_b = b.uv_in_face(fb, ub, vb, 5e-5) >= 0;
+        let in_a = fa_acc.uv_in_face(ua, va, 5e-5) >= 0;
+        let in_b = fb_acc.uv_in_face(ub, vb, 5e-5) >= 0;
         if in_a && in_b {
             // Merge adjacent kept intervals
             if let Some(last) = kept_intervals.last_mut() {
@@ -227,13 +216,11 @@ fn collect_curve_loop_intersections(
     t0: f64,
     t1: f64,
     brep: &BRep,
-    fid: FaceId,
+    f_acc: &FaceAccel,
     out_ts: &mut Vec<f64>,
 ) {
+    let fid = f_acc.fid;
     let surf = &brep.faces[fid.0].surface;
-    let (outer_uv, inners_uv) = brep.face_uv_polygons(fid, 0.02, 0.1);
-    let mut loops = vec![outer_uv];
-    loops.extend(inners_uv);
 
     // Also add parameter projections of all vertices of `fid` that lie close to `curve`
     for oe in brep.face_oriented_edges(fid) {
@@ -268,7 +255,6 @@ fn collect_curve_loop_intersections(
                 },
                 Curve3D::Circle { frame: cf, radius },
             ) => {
-                // Intersect line with circle in cf's XY plane
                 let ol = cf.world_to_local(*o1);
                 let dl = cf.vector_to_local(*d1);
                 if dl.z.abs() < 1e-6 && ol.z.abs() < 2e-3 {
@@ -341,26 +327,25 @@ fn collect_curve_loop_intersections(
         }
     }
 
-    // Also sample-bracket transitions across `uv_in_face` boundary (catches NURBS/Ellipse/Cylinder edge hits!)
-    let n_samp = 48usize;
+    // Also sample-bracket transitions across cached `f_acc.uv_in_face` boundary (zero polygon recomputation!)
+    let n_samp = 32usize;
     let mut prev_t = t0;
     let mut prev_in = {
         let (u, v, d) = surf.project(curve.point(prev_t));
-        d < 2e-3 && brep.uv_in_face(fid, u, v, 1e-10) >= 0
+        d < 2e-3 && f_acc.uv_in_face(u, v, 1e-10) >= 0
     };
     for i in 1..=n_samp {
         let cur_t = t0 + (t1 - t0) * (i as f64) / (n_samp as f64);
         let (u, v, d) = surf.project(curve.point(cur_t));
-        let cur_in = d < 2e-3 && brep.uv_in_face(fid, u, v, 1e-10) >= 0;
+        let cur_in = d < 2e-3 && f_acc.uv_in_face(u, v, 1e-10) >= 0;
         if cur_in != prev_in {
-            // Bisect boundary crossing to 1e-10!
             let mut a_t = prev_t;
             let mut b_t = cur_t;
             let a_in = prev_in;
-            for _ in 0..32 {
+            for _ in 0..28 {
                 let m = 0.5 * (a_t + b_t);
                 let (um, vm, dm) = surf.project(curve.point(m));
-                let m_in = dm < 2e-3 && brep.uv_in_face(fid, um, vm, 1e-10) >= 0;
+                let m_in = dm < 2e-3 && f_acc.uv_in_face(um, vm, 1e-10) >= 0;
                 if m_in == a_in {
                     a_t = m;
                 } else {
@@ -372,7 +357,6 @@ fn collect_curve_loop_intersections(
         prev_t = cur_t;
         prev_in = cur_in;
     }
-    let _ = loops;
 }
 
 fn closest_line_line(o1: Vec3, d1: Vec3, o2: Vec3, d2: Vec3, tol: f64) -> Option<(f64, f64)> {
@@ -426,8 +410,9 @@ struct SubFace {
     interior_normal: Vec3,
 }
 
-/// Split face `fid` of `brep` by `cuts` into minimal trimmed `SubFace`s using a UV DCEL arrangement.
-fn split_face_into_subfaces(brep: &BRep, fid: FaceId, cuts: &[SsiCurve]) -> Vec<SubFace> {
+/// Split face `f_acc` of `brep` by `cuts` into minimal trimmed `SubFace`s using a UV DCEL arrangement.
+fn split_face_into_subfaces(brep: &BRep, f_acc: &FaceAccel, cuts: &[SsiCurve]) -> Vec<SubFace> {
+    let fid = f_acc.fid;
     let f = &brep.faces[fid.0];
     let surf = &f.surface;
 
@@ -458,8 +443,9 @@ fn split_face_into_subfaces(brep: &BRep, fid: FaceId, cuts: &[SsiCurve]) -> Vec<
         }];
     }
 
-    // Canonical UV sheet anchor from the face's outer loop
-    let (outer_uv_ref, inners_uv_ref) = brep.face_uv_polygons(fid, 0.03, 0.15);
+    // Reuse pre-unwrapped UV polygons from `f_acc` (zero redundant edge projection!)
+    let outer_uv_ref = &f_acc.outer_uv;
+    let inners_uv_ref = &f_acc.inners_uv;
     let uv_ref_center = if outer_uv_ref.is_empty() {
         Vec2::ZERO
     } else {
@@ -559,7 +545,7 @@ fn split_face_into_subfaces(brep: &BRep, fid: FaceId, cuts: &[SsiCurve]) -> Vec<
             // only filter new cutting curves against `uv_in_face`!
             if ci >= n_orig_curves {
                 let (um, vm, dm) = surf.project(pm);
-                if dm > 2e-3 || brep.uv_in_face(fid, um, vm, 5e-3) < 0 {
+                if dm > 2e-3 || f_acc.uv_in_face(um, vm, 5e-3) < 0 {
                     continue;
                 }
             }
