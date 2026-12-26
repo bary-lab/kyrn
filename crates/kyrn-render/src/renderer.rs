@@ -339,6 +339,17 @@ fn render_mesh_view(brep: &BRep, mesh: &TriMesh, cfg: &RenderConfig) -> RgbImage
     let rim_dir = (-cam.right * 0.72 + cam.up * 0.42 - cam.view_dir * 0.25).normalize();
     let fill_dir = (-cam.right * 0.35 - cam.up * 0.30 + cam.view_dir * 0.85).normalize();
 
+    // Collect exact 3D/2D intersection segments with the clip plane (if any) for solid hatched section cap!
+    let clip_basis = cfg.clip_plane.map(|(cp, cn)| {
+        let n = cn.normalize();
+        let hint = if n.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
+        let u_ax = hint.cross(n).normalize();
+        let v_ax = n.cross(u_ax).normalize();
+        (cp, n, u_ax, v_ax)
+    });
+    let mut cut_segs_3d: Vec<(Vec3, Vec3)> = Vec::new();
+    let mut cut_segs_2d: Vec<((f64, f64), (f64, f64))> = Vec::new();
+
     for (ti, &[i0, i1, i2]) in mesh.indices.iter().enumerate() {
         let p0 = mesh.positions[i0 as usize];
         let p1 = mesh.positions[i1 as usize];
@@ -346,6 +357,16 @@ fn render_mesh_view(brep: &BRep, mesh: &TriMesh, cfg: &RenderConfig) -> RgbImage
         let n0 = mesh.normals[i0 as usize];
         let n1 = mesh.normals[i1 as usize];
         let n2 = mesh.normals[i2 as usize];
+
+        if let Some((cp, cn, u_ax, v_ax)) = clip_basis {
+            // Simulation-of-Simplicity slight offset guarantees exact even-odd parity even on coplanar faces!
+            if let Some((qa, qb)) = triangle_plane_segment([p0, p1, p2], cp, cn) {
+                let da = qa - cp;
+                let db = qb - cp;
+                cut_segs_3d.push((qa, qb));
+                cut_segs_2d.push(((da.dot(u_ax), da.dot(v_ax)), (db.dot(u_ax), db.dot(v_ax))));
+            }
+        }
 
         let clipped_tris = if let Some((cp, cn)) = cfg.clip_plane {
             clip_triangle_plane([(p0, n0), (p1, n1), (p2, n2)], cp, cn)
@@ -432,6 +453,108 @@ fn render_mesh_view(brep: &BRep, mesh: &TriMesh, cfg: &RenderConfig) -> RgbImage
                         )
                     };
                     color_buf[idx] = col;
+                }
+            }
+        }
+    }
+
+    // 2b. Solid Cross-Section Cap with ISO 45-degree Technical Hatching (Cutaway Mode!)
+    if let Some((cp, cn, u_ax, v_ax)) = clip_basis {
+        let denom = cam.view_dir.dot(cn);
+        if denom.abs() > 1e-5 && !cut_segs_2d.is_empty() {
+            // Compute screen & 2D cut-plane bounds + v-strip spatial index for O(1) parity checks!
+            let mut vmin = f64::INFINITY;
+            let mut vmax = f64::NEG_INFINITY;
+            let mut sx_min = sw as f64;
+            let mut sx_max = 0.0_f64;
+            let mut sy_min = sh as f64;
+            let mut sy_max = 0.0_f64;
+            for &((_ua, va), (_ub, vb)) in &cut_segs_2d {
+                vmin = vmin.min(va).min(vb);
+                vmax = vmax.max(va).max(vb);
+            }
+            for &(qa, qb) in &cut_segs_3d {
+                for q in [qa, qb] {
+                    let (sx, sy, _) = cam.project(q);
+                    sx_min = sx_min.min(sx);
+                    sx_max = sx_max.max(sx);
+                    sy_min = sy_min.min(sy);
+                    sy_max = sy_max.max(sy);
+                }
+            }
+            let n_bins = 128usize;
+            let v_span = (vmax - vmin).max(1e-6);
+            let mut bins: Vec<Vec<usize>> = vec![Vec::new(); n_bins];
+            for (si, &((_, va), (_, vb))) in cut_segs_2d.iter().enumerate() {
+                let lo = va.min(vb);
+                let hi = va.max(vb);
+                if (hi - lo).abs() < 1e-12 {
+                    continue;
+                }
+                let b0 = (((lo - vmin) / v_span) * n_bins as f64).floor().clamp(0.0, (n_bins - 1) as f64) as usize;
+                let b1 = (((hi - vmin) / v_span) * n_bins as f64).floor().clamp(0.0, (n_bins - 1) as f64) as usize;
+                for bin in bins.iter_mut().take(b1 + 1).skip(b0) {
+                    bin.push(si);
+                }
+            }
+
+            let px0 = (sx_min.floor() as isize - 1).clamp(0, (sw - 1) as isize) as usize;
+            let px1 = (sx_max.ceil() as isize + 1).clamp(0, (sw - 1) as isize) as usize;
+            let py0 = (sy_min.floor() as isize - 1).clamp(0, (sh - 1) as isize) as usize;
+            let py1 = (sy_max.ceil() as isize + 1).clamp(0, (sh - 1) as isize) as usize;
+
+            let cap_n = if (-cn).dot(cam.view_dir) >= 0.0 { -cn } else { cn };
+            let hatch_pitch = (bb.diagonal() / 36.0).clamp(1.6, 5.5);
+            // Warm engineered section-cut base + crisp dark 45-degree ISO hatch lines
+            let base_cap = shade_pbr_ggx(
+                cap_n,
+                cam.view_dir,
+                key_dir,
+                rim_dir,
+                fill_dir,
+                Vec3::new(0.74, 0.44, 0.36),
+                0.22,
+                0.52,
+            );
+            let hatch_col = base_cap * 0.48;
+
+            for py in py0..=py1 {
+                let ry = (cam.cy - (py as f64 + 0.5)) / cam.scale;
+                for px in px0..=px1 {
+                    let rx = ((px as f64 + 0.5) - cam.cx) / cam.scale;
+                    let p_ray = cam.origin + cam.right * rx + cam.up * ry;
+                    let t = (cp - p_ray).dot(cn) / denom;
+                    let p_cap = p_ray + cam.view_dir * t;
+                    let depth_cap = (p_cap - cam.origin).dot(cam.view_dir);
+                    let idx = py * sw + px;
+                    if depth_cap <= depth_buf[idx] - 1e-4 {
+                        continue;
+                    }
+                    let d_cap = p_cap - cp;
+                    let u = d_cap.dot(u_ax);
+                    let v = d_cap.dot(v_ax);
+                    if v < vmin || v > vmax {
+                        continue;
+                    }
+                    let b_idx = (((v - vmin) / v_span) * n_bins as f64)
+                        .floor()
+                        .clamp(0.0, (n_bins - 1) as f64) as usize;
+                    let mut inside = false;
+                    for &si in &bins[b_idx] {
+                        let ((ua, va), (ub, vb)) = cut_segs_2d[si];
+                        if (va > v) != (vb > v) {
+                            let u_cross = ua + (v - va) * (ub - ua) / (vb - va);
+                            if u_cross > u {
+                                inside = !inside;
+                            }
+                        }
+                    }
+                    if inside {
+                        depth_buf[idx] = depth_cap;
+                        normal_buf[idx] = cap_n;
+                        let h_phase = ((u + v) / hatch_pitch).rem_euclid(1.0);
+                        color_buf[idx] = if h_phase < 0.16 { hatch_col } else { base_cap };
+                    }
                 }
             }
         }
@@ -558,6 +681,30 @@ fn render_mesh_view(brep: &BRep, mesh: &TriMesh, cfg: &RenderConfig) -> RgbImage
                     depth_bias,
                     edge_col,
                     edge_alpha,
+                );
+            }
+        }
+
+        // Crisp dark section-cut perimeter contour lines!
+        if !cut_segs_3d.is_empty() {
+            let cut_col = Vec3::new(0.16, 0.07, 0.06);
+            for &(qa, qb) in &cut_segs_3d {
+                let (x0, y0, z0) = cam.project(qa);
+                let (x1, y1, z1) = cam.project(qb);
+                draw_depth_line(
+                    &mut color_buf,
+                    &depth_buf,
+                    sw,
+                    sh,
+                    x0,
+                    y0,
+                    z0,
+                    x1,
+                    y1,
+                    z1,
+                    depth_bias * 1.4,
+                    cut_col,
+                    0.92,
                 );
             }
         }
@@ -730,6 +877,33 @@ fn draw_depth_line(
                 }
             }
         }
+    }
+}
+
+fn triangle_plane_segment(tri: [Vec3; 3], cp: Vec3, cn: Vec3) -> Option<(Vec3, Vec3)> {
+    // Tiny deterministic offset avoids exact-on-plane vertex double-counting (Simulation of Simplicity)
+    let eps = 1.37e-6;
+    let d = [
+        (tri[0] - cp).dot(cn) + eps,
+        (tri[1] - cp).dot(cn) + eps,
+        (tri[2] - cp).dot(cn) + eps,
+    ];
+    let mut hits = [Vec3::ZERO; 2];
+    let mut n_hits = 0usize;
+    for i in 0..3 {
+        let j = (i + 1) % 3;
+        if (d[i] > 0.0) != (d[j] > 0.0) {
+            let t = d[i] / (d[i] - d[j]);
+            if n_hits < 2 {
+                hits[n_hits] = tri[i].lerp(tri[j], t);
+                n_hits += 1;
+            }
+        }
+    }
+    if n_hits == 2 {
+        Some((hits[0], hits[1]))
+    } else {
+        None
     }
 }
 

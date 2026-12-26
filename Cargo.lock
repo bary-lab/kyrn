@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "kyrn-brep"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "kyrn-geom",
  "kyrn-math",
@@ -12,7 +12,7 @@ dependencies = [
 
 [[package]]
 name = "kyrn-cli"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "kyrn-brep",
  "kyrn-dsl",
@@ -25,7 +25,7 @@ dependencies = [
 
 [[package]]
 name = "kyrn-dsl"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "kyrn-brep",
  "kyrn-geom",
@@ -36,14 +36,14 @@ dependencies = [
 
 [[package]]
 name = "kyrn-geom"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "kyrn-math",
 ]
 
 [[package]]
 name = "kyrn-io"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "kyrn-brep",
  "kyrn-geom",
@@ -52,11 +52,11 @@ dependencies = [
 
 [[package]]
 name = "kyrn-math"
-version = "1.0.0"
+version = "1.1.0"
 
 [[package]]
 name = "kyrn-ops"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "kyrn-brep",
  "kyrn-geom",
@@ -66,7 +66,7 @@ dependencies = [
 
 [[package]]
 name = "kyrn-render"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "kyrn-brep",
  "kyrn-geom",
@@ -76,7 +76,7 @@ dependencies = [
 
 [[package]]
 name = "kyrn-sketch"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "kyrn-math",
 ]

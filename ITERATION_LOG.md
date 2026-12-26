@@ -114,3 +114,10 @@ Tracking every autonomous local milestone (`v0.1.0` → `v1.0.0` → `v2.0.0` �
     - Upgraded 4-view ISO SVG engineering drawing layout: anchored `RIGHT VIEW (+X)` inside its quadrant, upgraded Top-Right Isometric shading to `TessellationConfig::default()`, and implemented smart collision-avoidance `Ø` callout placement cleanly clearing both part silhouettes and overall dimension bars.
 - **Visual QA:** Re-rasterized and visually inspected all 4 engineering drawings (`01`..`04_svg.png`) via `read_file` — continuous 3D torus pipe elbows, NURBS diffuser outlines, zero label overlaps.
 - **Checks:** `RUSTFLAGS="-D warnings" cargo test -p kyrn-io` — passed, zero warnings.
+
+
+## v1.2.0 — Exact Solid Hatched Cross-Section Cutaway Cap (`kyrn-render`)
+- **Deliverables:**
+  - `kyrn-render/src/renderer.rs`: Added exact Simulation-of-Simplicity mesh-plane intersection (`triangle_plane_segment`), 128-strip scanline even-odd parity solid-cap rasterizer with PBR-lit ISO 128 45° technical hatching, and crisp depth-tested section-perimeter contour lines for cutaway views.
+- **Visual QA:** Re-rendered and inspected all 4 1600×1200 studio quad PNGs (`01`..`04_quad.png` in Aluminum, Steel, Brass, Anodized Blue) via `read_file` — zero parity artifacts across multi-genus cavities, fluid channels, counterbores, and 11-fin shelled walls.
+- **Checks:** `RUSTFLAGS="-D warnings" cargo test -p kyrn-render` — passed, zero warnings.
