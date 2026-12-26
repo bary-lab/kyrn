@@ -78,6 +78,5 @@ dependencies = [
 name = "kyrn-sketch"
 version = "0.1.0"
 dependencies = [
- "kyrn-geom",
  "kyrn-math",
 ]

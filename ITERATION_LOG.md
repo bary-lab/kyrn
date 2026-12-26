@@ -34,3 +34,7 @@ Tracking every autonomous local milestone (`v0.1.0` → `v1.0.0` → `v2.0.0` �
 ## v0.3.0 — Canonical B-Rep Topology, Validator, Exact Mass Properties & Watertight Tessellator (`kyrn-brep`)
 - **Deliverables:** Arena-backed `Vertex / Edge / Wire / Loop / Face / Shell / Solid` with persistent `FeatureTag` provenance, generalized Euler-Poincaré ($V - E + F - R = 2(S - G)$) & manifold orientation validator, multi-ray analytic B-Rep point-in-solid & raycaster, 6-point Dunavant surface-quadrature exact mass/centroid/inertia calculator, curvature-adaptive shared-edge watertight tessellator (visibility-bridge hole merging + ear-clipping + interior Steiner UV refinement + Delaunay edge flipping).
 - **Checks:** `RUSTFLAGS="-D warnings" cargo test -p kyrn-math -p kyrn-geom -p kyrn-brep` — cylinder volume & surface area relative error `< 1e-6`, Euler $\chi = 2$, genus 0, watertight.
+
+## v0.4.0 — 2D Parametric Sketch & Constraint Solver (`kyrn-sketch`)
+- **Deliverables:** Full 2D sketcher (`Point`, `Line`, `Circle`, `Arc`, `Spline`), Levenberg-Marquardt geometric constraint solver (Coincident, Fix, H/V, Parallel, Perpendicular, Tangent line-circle/line-arc/circle-circle, Distance, H/V Dist, PointOnLine/Circle, Radius, Angle, EqualLength/Radius, Midpoint, Symmetry) with DOF & status reporting, automatic closed-loop wire/hole nesting (`Profile2D`), exact 2D corner fillets, and SVG preview generator.
+- **Checks:** `RUSTFLAGS="-D warnings" cargo test -p kyrn-math -p kyrn-geom -p kyrn-brep -p kyrn-sketch` — all tests passed, max residual `< 1e-10`.
