@@ -727,51 +727,48 @@ fn split_face_into_subfaces(brep: &BRep, fid: FaceId, cuts: &[SsiCurve]) -> Vec<
         }
     }
 
-    // Keep only CCW cycles whose interior lies inside original face `fid`
-    let mut valid_outers: Vec<(f64, Vec<Vec2>, Vec<CurveSeg>, Vec<Vec<CurveSeg>>)> = Vec::new();
-    for (area, poly, cyc_segs) in ccw_cycles {
-        let probe = interior_point_of_uv_poly(&poly, &[]);
-        // Verify probe lies inside original face's UV outer loop and outside original holes
-        if !outer_uv_ref.is_empty()
-            && point_in_polygon_2d(probe, &outer_uv_ref, 1e-5) >= 0
-            && inners_uv_ref
-                .iter()
-                .all(|h| point_in_polygon_2d(probe, h, 1e-5) <= 0)
-        {
-            valid_outers.push((area, poly, cyc_segs, Vec::new()));
-        }
-    }
-
-    // Nest CW hole cycles inside the smallest enclosing valid outer CCW cycle!
-    // Sort outers ascending by area so first enclosing outer is the tightest container!
-    valid_outers.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // Nest CW hole cycles inside the tightest enclosing CCW cycle FIRST so that
+    // interior probing of a face with existing holes never lands inside an existing hole!
+    ccw_cycles.sort_by(|a, b| a.0.total_cmp(&b.0)); // smallest area first -> tightest enclosing container!
+    let mut nested_outers: Vec<(f64, Vec<Vec2>, Vec<CurveSeg>, Vec<(Vec<Vec2>, Vec<CurveSeg>)>)> =
+        ccw_cycles
+            .into_iter()
+            .map(|(a, p, s)| (a, p, s, Vec::new()))
+            .collect();
 
     for (h_area, h_poly, h_segs) in cw_cycles {
+        if h_poly.is_empty() {
+            continue;
+        }
         let h_probe = h_poly[0];
-        // Also check a second point slightly offset inside the hole or midpoint of edge
-        for (o_area, o_poly, _, o_holes) in &mut valid_outers {
+        for (o_area, o_poly, _, o_holes) in &mut nested_outers {
             if *o_area > h_area + 1e-6 && point_in_polygon_2d(h_probe, o_poly, 1e-5) > 0 {
-                o_holes.push(h_segs);
+                o_holes.push((h_poly, h_segs));
                 break;
             }
         }
     }
 
-    // Convert each `(outer, holes)` into a `SubFace` oriented according to `f.same_sense`
-    let mut result = Vec::with_capacity(valid_outers.len());
-    for (_, o_poly, mut o_segs, mut h_list) in valid_outers {
-        // Compute a strictly interior sample point avoiding all inner holes!
-        let hole_polys: Vec<Vec<Vec2>> = h_list
-            .iter()
-            .map(|hs| sample_curve_segs_uv(hs, surf, &project_on_sheet))
-            .collect();
+    // Keep only CCW cycles whose true interior (avoiding all nested CW holes!) lies inside original face `fid`
+    let mut result = Vec::with_capacity(nested_outers.len());
+    for (_, o_poly, mut o_segs, h_pairs) in nested_outers {
+        let hole_polys: Vec<Vec<Vec2>> = h_pairs.iter().map(|(hp, _)| hp.clone()).collect();
+        let mut h_list: Vec<Vec<CurveSeg>> = h_pairs.into_iter().map(|(_, hs)| hs).collect();
         let probe_uv = interior_point_of_uv_poly(&o_poly, &hole_polys);
+
+        if !outer_uv_ref.is_empty()
+            && (point_in_polygon_2d(probe_uv, &outer_uv_ref, 1e-4) < 0
+                || inners_uv_ref
+                    .iter()
+                    .any(|h| point_in_polygon_2d(probe_uv, h, 1e-4) > 0))
+        {
+            continue;
+        }
+
         let pt = surf.point(probe_uv.x, probe_uv.y);
         let mut n = surf.normal(probe_uv.x, probe_uv.y);
         if !f.same_sense {
             n = -n;
-            // Outer loop is CCW in UV (aligned with +surf.normal). For `!same_sense`,
-            // outward normal is `-surf.normal`, so reverse outer and holes!
             reverse_curve_seg_loop(&mut o_segs);
             for h in &mut h_list {
                 reverse_curve_seg_loop(h);
@@ -845,24 +842,6 @@ fn uv_tangent_angle<F: Fn(Vec3, Option<Vec2>) -> Vec2>(
     let uv_eps = project_on_sheet(p_eps, Some(uv_base));
     let d = uv_eps - uv_base;
     d.y.atan2(d.x)
-}
-
-fn sample_curve_segs_uv<F: Fn(Vec3, Option<Vec2>) -> Vec2>(
-    segs: &[CurveSeg],
-    _surf: &Surface,
-    project_on_sheet: &F,
-) -> Vec<Vec2> {
-    let mut out = Vec::new();
-    for s in segs {
-        let pts = s.curve.sample_adaptive(s.t0, s.t1, 0.04, 0.2);
-        let mut prev = s.uv0;
-        for (_, p3) in &pts[..pts.len().saturating_sub(1)] {
-            let uv = project_on_sheet(*p3, Some(prev));
-            out.push(uv);
-            prev = uv;
-        }
-    }
-    out
 }
 
 fn interior_point_of_uv_poly(outer: &[Vec2], holes: &[Vec<Vec2>]) -> Vec2 {

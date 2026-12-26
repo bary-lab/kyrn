@@ -1,1 +1,9 @@
-//! Kyrn DSL: compact parametric mechanical CAD language and semantic selector evaluator.
+//! Kyrn DSL: Compact AI-Native Parametric Mechanical CAD Language with units,
+//! 2D constrained sketches, semantic face/edge selectors, pipe chains, and patterns.
+
+pub mod eval;
+pub mod lexer;
+pub mod parser;
+
+pub use eval::{eval_script, EvalOutput, FeatureRecord};
+pub use parser::{parse_program, Program};

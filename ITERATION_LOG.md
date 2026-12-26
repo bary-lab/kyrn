@@ -74,3 +74,7 @@ Tracking every autonomous local milestone (`v0.1.0` → `v1.0.0` → `v2.0.0` �
   - `png.rs`: Zero-dependency RFC-2083 8-bit RGB PNG encoder using Sub scanline filtering + RFC-1950 zlib DEFLATE.
   - `renderer.rs`: 2×2 SSAA software PBR renderer (Cook-Torrance GGX microfacet specular, 3-point softbox lighting, machined Aluminum/Steel/Titanium/AnodizedBlue/Brass presets, screen-space cavity AO, floor contact shadow & mm grid, depth-tested B-Rep feature-edge overlay distinguishing sharp creases from $G^1$ fillet tangent boundaries, arbitrary cutaway section planes, and 2×2 1600×1200 inspection quad-sheets with bitmap HUD labels).
 - **Checks:** `RUSTFLAGS="-D warnings" cargo test -p kyrn-render` — valid PNG rendering test passed.
+
+## v0.12.0 — Compact AI-Native Parametric CAD DSL (`kyrn-dsl`)
+- **Deliverables:** Hand-written zero-dependency Lexer (`mm`/`cm`/`in`/`deg`/`rad` units), recursive-descent Parser, and Evaluator (`eval_script`) supporting `let`, `sketch` (both direct profiles and full Levenberg-Marquardt constrained 2D sketches), `part`, pipe operators (`|`), semantic queries (`edges(parallel=..., outer=..., on_face=..., kind=..., convex=...)`, `faces(...)`), analytic `fillet`/`chamfer`/`shell`/`hole`/`pattern_linear`/`pattern_circular`/`loft`/`pipe`/`sweep`/`revolve`/`extrude`, and binary `+`/`-`/`&` Booleans.
+- **Checks:** `RUSTFLAGS="-D warnings" cargo test -p kyrn-dsl` — full 5-hole filleted & counterbored servo flange (`genus = 5`, Euler-Poincaré valid & watertight) and constrained 2D sketch extrusion passed!

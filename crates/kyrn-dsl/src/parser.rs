@@ -1,0 +1,363 @@
+use crate::lexer::{tokenize, Token, TokenKind};
+
+#[derive(Debug, Clone)]
+pub struct Program {
+    pub stmts: Vec<Stmt>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Stmt {
+    Let {
+        name: String,
+        value: Expr,
+    },
+    Sketch {
+        name: String,
+        body: Vec<CallExpr>,
+    },
+    Part {
+        name: String,
+        body: Vec<Stmt>,
+    },
+    Expr(Expr),
+}
+
+#[derive(Debug, Clone)]
+pub struct Arg {
+    pub name: Option<String>,
+    pub value: Expr,
+}
+
+#[derive(Debug, Clone)]
+pub struct CallExpr {
+    pub name: String,
+    pub args: Vec<Arg>,
+    pub block: Option<Vec<Stmt>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Intersect,
+    Pipe,
+}
+
+#[derive(Debug, Clone)]
+pub enum Expr {
+    Number(f64),
+    Bool(bool),
+    Str(String),
+    Ident(String),
+    Tuple(Vec<Expr>),
+    List(Vec<Expr>),
+    UnaryNeg(Box<Expr>),
+    Binary {
+        op: BinOp,
+        lhs: Box<Expr>,
+        rhs: Box<Expr>,
+    },
+    Call(CallExpr),
+}
+
+struct Parser {
+    tokens: Vec<Token>,
+    pos: usize,
+}
+
+impl Parser {
+    fn new(tokens: Vec<Token>) -> Self {
+        Self { tokens, pos: 0 }
+    }
+
+    fn peek(&self) -> &Token {
+        &self.tokens[self.pos.min(self.tokens.len() - 1)]
+    }
+
+    fn peek_next(&self) -> &Token {
+        &self.tokens[(self.pos + 1).min(self.tokens.len() - 1)]
+    }
+
+    fn bump(&mut self) -> Token {
+        let t = self.peek().clone();
+        if self.pos + 1 < self.tokens.len() {
+            self.pos += 1;
+        }
+        t
+    }
+
+    fn expect(&mut self, expected: TokenKind) -> Result<(), String> {
+        let t = self.bump();
+        if t.kind == expected {
+            Ok(())
+        } else {
+            Err(format!(
+                "Line {}: expected {:?}, got {:?}",
+                t.line, expected, t.kind
+            ))
+        }
+    }
+
+    fn parse_program(&mut self) -> Result<Program, String> {
+        let mut stmts = Vec::new();
+        while self.peek().kind != TokenKind::Eof {
+            while self.peek().kind == TokenKind::Semi {
+                self.bump();
+            }
+            if self.peek().kind == TokenKind::Eof {
+                break;
+            }
+            stmts.push(self.parse_stmt()?);
+        }
+        Ok(Program { stmts })
+    }
+
+    fn parse_stmt(&mut self) -> Result<Stmt, String> {
+        match &self.peek().kind {
+            TokenKind::Ident(s) if s == "let" => {
+                self.bump();
+                let name = match self.bump().kind {
+                    TokenKind::Ident(n) => n,
+                    other => return Err(format!("Expected variable name after `let`, got {:?}", other)),
+                };
+                self.expect(TokenKind::Eq)?;
+                let value = self.parse_expr()?;
+                if self.peek().kind == TokenKind::Semi {
+                    self.bump();
+                }
+                Ok(Stmt::Let { name, value })
+            }
+            TokenKind::Ident(s) if s == "sketch" => {
+                self.bump();
+                let name = match self.bump().kind {
+                    TokenKind::Ident(n) => n,
+                    other => return Err(format!("Expected sketch name, got {:?}", other)),
+                };
+                self.expect(TokenKind::LBrace)?;
+                let mut calls = Vec::new();
+                while self.peek().kind != TokenKind::RBrace && self.peek().kind != TokenKind::Eof {
+                    while self.peek().kind == TokenKind::Semi {
+                        self.bump();
+                    }
+                    if self.peek().kind == TokenKind::RBrace {
+                        break;
+                    }
+                    let expr = self.parse_expr()?;
+                    match expr {
+                        Expr::Call(c) => calls.push(c),
+                        _ => return Err("Sketch body entries must be entity/constraint calls".to_string()),
+                    }
+                    if self.peek().kind == TokenKind::Semi {
+                        self.bump();
+                    }
+                }
+                self.expect(TokenKind::RBrace)?;
+                Ok(Stmt::Sketch { name, body: calls })
+            }
+            TokenKind::Ident(s) if s == "part" => {
+                self.bump();
+                let name = match self.bump().kind {
+                    TokenKind::Ident(n) => n,
+                    other => return Err(format!("Expected part name, got {:?}", other)),
+                };
+                self.expect(TokenKind::LBrace)?;
+                let body = self.parse_block_stmts()?;
+                self.expect(TokenKind::RBrace)?;
+                Ok(Stmt::Part { name, body })
+            }
+            _ => {
+                let e = self.parse_expr()?;
+                if self.peek().kind == TokenKind::Semi {
+                    self.bump();
+                }
+                Ok(Stmt::Expr(e))
+            }
+        }
+    }
+
+    fn parse_block_stmts(&mut self) -> Result<Vec<Stmt>, String> {
+        let mut stmts = Vec::new();
+        while self.peek().kind != TokenKind::RBrace && self.peek().kind != TokenKind::Eof {
+            while self.peek().kind == TokenKind::Semi {
+                self.bump();
+            }
+            if self.peek().kind == TokenKind::RBrace {
+                break;
+            }
+            stmts.push(self.parse_stmt()?);
+        }
+        Ok(stmts)
+    }
+
+    fn parse_expr(&mut self) -> Result<Expr, String> {
+        self.parse_pipe()
+    }
+
+    fn parse_pipe(&mut self) -> Result<Expr, String> {
+        let mut lhs = self.parse_add_sub()?;
+        while self.peek().kind == TokenKind::Pipe {
+            self.bump();
+            let rhs = self.parse_add_sub()?;
+            lhs = Expr::Binary {
+                op: BinOp::Pipe,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_add_sub(&mut self) -> Result<Expr, String> {
+        let mut lhs = self.parse_mul_div()?;
+        loop {
+            let op = match self.peek().kind {
+                TokenKind::Plus => BinOp::Add,
+                TokenKind::Minus => BinOp::Sub,
+                TokenKind::Amp => BinOp::Intersect,
+                _ => break,
+            };
+            self.bump();
+            let rhs = self.parse_mul_div()?;
+            lhs = Expr::Binary {
+                op,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_mul_div(&mut self) -> Result<Expr, String> {
+        let mut lhs = self.parse_unary()?;
+        loop {
+            let op = match self.peek().kind {
+                TokenKind::Star => BinOp::Mul,
+                TokenKind::Slash => BinOp::Div,
+                _ => break,
+            };
+            self.bump();
+            let rhs = self.parse_unary()?;
+            lhs = Expr::Binary {
+                op,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_unary(&mut self) -> Result<Expr, String> {
+        if self.peek().kind == TokenKind::Minus {
+            self.bump();
+            let e = self.parse_unary()?;
+            return Ok(Expr::UnaryNeg(Box::new(e)));
+        }
+        self.parse_primary()
+    }
+
+    fn parse_primary(&mut self) -> Result<Expr, String> {
+        let t = self.bump();
+        match t.kind {
+            TokenKind::Number(v) => Ok(Expr::Number(v)),
+            TokenKind::Str(s) => Ok(Expr::Str(s)),
+            TokenKind::Ident(s) => {
+                if s == "true" {
+                    return Ok(Expr::Bool(true));
+                }
+                if s == "false" {
+                    return Ok(Expr::Bool(false));
+                }
+                if self.peek().kind == TokenKind::LParen {
+                    self.bump(); // '('
+                    let mut args = Vec::new();
+                    while self.peek().kind != TokenKind::RParen
+                        && self.peek().kind != TokenKind::Eof
+                    {
+                        // Check named argument `ident = expr`
+                        let arg_name = if let TokenKind::Ident(k) = &self.peek().kind {
+                            if self.peek_next().kind == TokenKind::Eq {
+                                let key = k.clone();
+                                self.bump();
+                                self.bump();
+                                Some(key)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        let val = self.parse_expr()?;
+                        args.push(Arg {
+                            name: arg_name,
+                            value: val,
+                        });
+                        if self.peek().kind == TokenKind::Comma {
+                            self.bump();
+                        } else {
+                            break;
+                        }
+                    }
+                    self.expect(TokenKind::RParen)?;
+                    let block = if self.peek().kind == TokenKind::LBrace {
+                        self.bump();
+                        let stmts = self.parse_block_stmts()?;
+                        self.expect(TokenKind::RBrace)?;
+                        Some(stmts)
+                    } else {
+                        None
+                    };
+                    Ok(Expr::Call(CallExpr {
+                        name: s,
+                        args,
+                        block,
+                    }))
+                } else {
+                    Ok(Expr::Ident(s))
+                }
+            }
+            TokenKind::LParen => {
+                let first = self.parse_expr()?;
+                if self.peek().kind == TokenKind::Comma {
+                    let mut items = vec![first];
+                    while self.peek().kind == TokenKind::Comma {
+                        self.bump();
+                        if self.peek().kind == TokenKind::RParen {
+                            break;
+                        }
+                        items.push(self.parse_expr()?);
+                    }
+                    self.expect(TokenKind::RParen)?;
+                    Ok(Expr::Tuple(items))
+                } else {
+                    self.expect(TokenKind::RParen)?;
+                    Ok(first)
+                }
+            }
+            TokenKind::LBracket => {
+                let mut items = Vec::new();
+                while self.peek().kind != TokenKind::RBracket && self.peek().kind != TokenKind::Eof {
+                    items.push(self.parse_expr()?);
+                    if self.peek().kind == TokenKind::Comma {
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+                self.expect(TokenKind::RBracket)?;
+                Ok(Expr::List(items))
+            }
+            other => Err(format!(
+                "Line {}: unexpected token {:?} in expression",
+                t.line, other
+            )),
+        }
+    }
+}
+
+pub fn parse_program(src: &str) -> Result<Program, String> {
+    let tokens = tokenize(src)?;
+    let mut p = Parser::new(tokens);
+    p.parse_program()
+}

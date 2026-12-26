@@ -1,0 +1,1231 @@
+use crate::parser::{parse_program, Arg, BinOp, CallExpr, Expr, Stmt};
+use kyrn_brep::{BRep, EdgeId, FaceId, SolidId};
+use kyrn_geom::{Curve3D, NurbsCurve, SurfaceKind};
+use kyrn_math::{Frame3, Transform, Vec2, Vec3};
+use kyrn_ops::{
+    add_hole, chamfer_edges, extrude_profile, fillet_edges, intersect, loft_profiles, make_box,
+    make_cone, make_cylinder, make_hole_tool, make_sphere, make_torus, mirror_solid,
+    pattern_circular_subtract, pattern_circular_union, pattern_linear_subtract,
+    pattern_linear_union, revolve_profile, shell_solid, subtract, sweep_pipe_polyline,
+    sweep_profile, union, EdgeQuery, EdgeSelector, ExtrudeOptions, FaceQuery, FaceSelector,
+    HoleSpec, RevolveOptions,
+};
+use kyrn_sketch::{Constraint, Loop2D, Profile2D, Sketch};
+use std::collections::HashMap;
+use std::f64::consts::{PI, TAU};
+
+#[derive(Debug, Clone)]
+pub struct FeatureRecord {
+    pub op: String,
+    pub faces: usize,
+    pub edges: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct EvalOutput {
+    pub part_name: String,
+    pub solid: BRep,
+    pub features: Vec<FeatureRecord>,
+    pub sketch_reports: Vec<(String, kyrn_sketch::SolveReport)>,
+}
+
+#[derive(Debug, Clone)]
+enum Value {
+    Num(f64),
+    Bool(bool),
+    Str(String),
+    Vec2(Vec2),
+    Vec3(Vec3),
+    List(Vec<Value>),
+    Profile(Profile2D),
+    Loop(Loop2D),
+    Section(Frame3, Loop2D),
+    Solid(BRep),
+    EdgeSelection(BRep, Vec<EdgeId>),
+    FaceSelection(BRep, Vec<FaceId>),
+    HoleTool(BRep),
+}
+
+struct Env {
+    vars: HashMap<String, Value>,
+    features: Vec<FeatureRecord>,
+    sketch_reports: Vec<(String, kyrn_sketch::SolveReport)>,
+    part_name: String,
+}
+
+impl Env {
+    fn new() -> Self {
+        let mut vars = HashMap::new();
+        vars.insert("pi".to_string(), Value::Num(PI));
+        vars.insert("PI".to_string(), Value::Num(PI));
+        vars.insert("tau".to_string(), Value::Num(TAU));
+        vars.insert("TAU".to_string(), Value::Num(TAU));
+        Self {
+            vars,
+            features: Vec::new(),
+            sketch_reports: Vec::new(),
+            part_name: "kyrn_part".to_string(),
+        }
+    }
+
+    fn record(&mut self, op: &str, solid: &BRep) {
+        self.features.push(FeatureRecord {
+            op: op.to_string(),
+            faces: solid.faces.len(),
+            edges: solid.edges.len(),
+        });
+    }
+
+    fn eval_stmts(&mut self, stmts: &[Stmt]) -> Result<Option<Value>, String> {
+        let mut last = None;
+        for st in stmts {
+            match st {
+                Stmt::Let { name, value } => {
+                    let v = self.eval_expr(value)?;
+                    self.vars.insert(name.clone(), v);
+                }
+                Stmt::Sketch { name, body } => {
+                    let (prof, rep) = self.eval_sketch(name, body)?;
+                    if let Some(r) = rep {
+                        self.sketch_reports.push((name.clone(), r));
+                    }
+                    self.vars.insert(name.clone(), Value::Profile(prof));
+                }
+                Stmt::Part { name, body } => {
+                    self.part_name = name.clone();
+                    let res = self.eval_stmts(body)?;
+                    if let Some(v) = res {
+                        self.vars.insert(name.clone(), v.clone());
+                        last = Some(v);
+                    }
+                }
+                Stmt::Expr(e) => {
+                    last = Some(self.eval_expr(e)?);
+                }
+            }
+        }
+        Ok(last)
+    }
+
+    fn eval_expr(&mut self, expr: &Expr) -> Result<Value, String> {
+        match expr {
+            Expr::Number(n) => Ok(Value::Num(*n)),
+            Expr::Bool(b) => Ok(Value::Bool(*b)),
+            Expr::Str(s) => Ok(Value::Str(s.clone())),
+            Expr::Ident(id) => self
+                .vars
+                .get(id)
+                .cloned()
+                .ok_or_else(|| format!("Undefined identifier '{id}'")),
+            Expr::Tuple(items) => {
+                let vals: Result<Vec<Value>, String> =
+                    items.iter().map(|e| self.eval_expr(e)).collect();
+                let vals = vals?;
+                if vals.len() == 2 && vals.iter().all(|v| matches!(v, Value::Num(_))) {
+                    Ok(Value::Vec2(Vec2::new(vals[0].as_num()?, vals[1].as_num()?)))
+                } else if vals.len() == 3 && vals.iter().all(|v| matches!(v, Value::Num(_))) {
+                    Ok(Value::Vec3(Vec3::new(
+                        vals[0].as_num()?,
+                        vals[1].as_num()?,
+                        vals[2].as_num()?,
+                    )))
+                } else {
+                    Ok(Value::List(vals))
+                }
+            }
+            Expr::List(items) => {
+                let vals: Result<Vec<Value>, String> =
+                    items.iter().map(|e| self.eval_expr(e)).collect();
+                Ok(Value::List(vals?))
+            }
+            Expr::UnaryNeg(inner) => match self.eval_expr(inner)? {
+                Value::Num(n) => Ok(Value::Num(-n)),
+                Value::Vec2(v) => Ok(Value::Vec2(-v)),
+                Value::Vec3(v) => Ok(Value::Vec3(-v)),
+                _ => Err("Cannot negate non-numeric value".to_string()),
+            },
+            Expr::Binary { op, lhs, rhs } => {
+                if *op == BinOp::Pipe {
+                    let left_val = self.eval_expr(lhs)?;
+                    if let Expr::Call(call) = rhs.as_ref() {
+                        return self.eval_pipe(left_val, call);
+                    }
+                    return Err("Right-hand side of `|` must be a call expression".to_string());
+                }
+                let lv = self.eval_expr(lhs)?;
+                let rv = self.eval_expr(rhs)?;
+                match (*op, lv, rv) {
+                    (BinOp::Add, Value::Num(a), Value::Num(b)) => Ok(Value::Num(a + b)),
+                    (BinOp::Sub, Value::Num(a), Value::Num(b)) => Ok(Value::Num(a - b)),
+                    (BinOp::Mul, Value::Num(a), Value::Num(b)) => Ok(Value::Num(a * b)),
+                    (BinOp::Div, Value::Num(a), Value::Num(b)) => Ok(Value::Num(a / b)),
+                    (BinOp::Add, Value::Solid(a), Value::Solid(b)) => {
+                        let s = union(&a, &b, "union");
+                        self.record("union", &s);
+                        Ok(Value::Solid(s))
+                    }
+                    (BinOp::Sub, Value::Solid(a), Value::Solid(b)) => {
+                        let s = subtract(&a, &b, "subtract");
+                        self.record("subtract", &s);
+                        Ok(Value::Solid(s))
+                    }
+                    (BinOp::Intersect, Value::Solid(a), Value::Solid(b)) => {
+                        let s = intersect(&a, &b, "intersect");
+                        self.record("intersect", &s);
+                        Ok(Value::Solid(s))
+                    }
+                    (op, l, r) => Err(format!("Unsupported binary op {:?} on {:?} and {:?}", op, l.kind_str(), r.kind_str())),
+                }
+            }
+            Expr::Call(c) => self.eval_call(c),
+        }
+    }
+
+    fn eval_args(&mut self, args: &[Arg]) -> Result<(Vec<Value>, HashMap<String, Value>), String> {
+        let mut pos = Vec::new();
+        let mut kw = HashMap::new();
+        for a in args {
+            let v = self.eval_expr(&a.value)?;
+            if let Some(ref k) = a.name {
+                kw.insert(k.clone(), v);
+            } else {
+                pos.push(v);
+            }
+        }
+        Ok((pos, kw))
+    }
+
+    fn eval_call(&mut self, call: &CallExpr) -> Result<Value, String> {
+        let (pos, kw) = self.eval_args(&call.args)?;
+        match call.name.as_str() {
+            // Math functions
+            "sin" => Ok(Value::Num(pos[0].as_num()?.sin())),
+            "cos" => Ok(Value::Num(pos[0].as_num()?.cos())),
+            "tan" => Ok(Value::Num(pos[0].as_num()?.tan())),
+            "sqrt" => Ok(Value::Num(pos[0].as_num()?.sqrt())),
+            "abs" => Ok(Value::Num(pos[0].as_num()?.abs())),
+            "min" => Ok(Value::Num(pos[0].as_num()?.min(pos[1].as_num()?))),
+            "max" => Ok(Value::Num(pos[0].as_num()?.max(pos[1].as_num()?))),
+
+            // 2D Profiles / Loops / Loft Sections
+            "rect" => {
+                let w = get_num(&pos, &kw, "w", 0)?;
+                let h = get_num(&pos, &kw, "h", 1).or_else(|_| get_num(&pos, &kw, "d", 1))?;
+                let centered = get_bool(&kw, "centered", true);
+                let lp = Loop2D::rect(w, h, centered);
+                Ok(Value::Loop(lp))
+            }
+            "rounded_rect" => {
+                let w = get_num(&pos, &kw, "w", 0)?;
+                let h = get_num(&pos, &kw, "h", 1).or_else(|_| get_num(&pos, &kw, "d", 1))?;
+                let r = get_num(&pos, &kw, "r", 2)?;
+                let centered = get_bool(&kw, "centered", true);
+                Ok(Value::Loop(Loop2D::rounded_rect(w, h, r, centered)))
+            }
+            "circle" => {
+                let r = if let Some(d) = kw.get("d") {
+                    0.5 * d.as_num()?
+                } else {
+                    get_num(&pos, &kw, "r", 0)?
+                };
+                let c = kw
+                    .get("at")
+                    .and_then(|v| v.as_vec2().ok())
+                    .unwrap_or(Vec2::ZERO);
+                Ok(Value::Loop(Loop2D::circle(c, r)))
+            }
+            "slot" => {
+                let l = get_num(&pos, &kw, "length", 0).or_else(|_| get_num(&pos, &kw, "l", 0))?;
+                let w = get_num(&pos, &kw, "width", 1).or_else(|_| get_num(&pos, &kw, "w", 1))?;
+                Ok(Value::Loop(Loop2D::slot(l, w)))
+            }
+            "polygon" => {
+                let sides = get_num(&pos, &kw, "sides", 0)? as usize;
+                let r = get_num(&pos, &kw, "r", 1)?;
+                Ok(Value::Loop(Loop2D::regular_polygon(sides, r)))
+            }
+            "profile" => {
+                let outer = pos
+                    .first()
+                    .or_else(|| kw.get("outer"))
+                    .ok_or("profile() requires outer loop")?
+                    .as_loop()?;
+                let mut prof = Profile2D::simple(outer);
+                if let Some(Value::List(holes)) = kw.get("holes") {
+                    for h in holes {
+                        prof = prof.with_hole(h.as_loop()?);
+                    }
+                }
+                Ok(Value::Profile(prof))
+            }
+            "section" => {
+                let at = kw
+                    .get("at")
+                    .and_then(|v| v.as_vec3().ok())
+                    .unwrap_or_else(|| Vec3::new(0.0, 0.0, kw.get("z").and_then(|v| v.as_num().ok()).unwrap_or(0.0)));
+                let axis = parse_axis(&kw, "axis", Vec3::Z)?;
+                let lp = pos
+                    .first()
+                    .or_else(|| kw.get("profile"))
+                    .ok_or("section() requires a 2D loop")?
+                    .as_loop()?;
+                Ok(Value::Section(Frame3::from_origin_normal(at, axis), lp))
+            }
+
+            // 3D Analytic Primitives
+            "box" => {
+                let w = get_num(&pos, &kw, "w", 0)?;
+                let d = get_num(&pos, &kw, "d", 1)?;
+                let h = get_num(&pos, &kw, "h", 2)?;
+                let centered = get_bool(&kw, "centered", true);
+                let at = kw
+                    .get("at")
+                    .and_then(|v| v.as_vec3().ok())
+                    .unwrap_or(Vec3::ZERO);
+                let axis = parse_axis(&kw, "axis", Vec3::Z)?;
+                let s = make_box(Frame3::from_origin_normal(at, axis), w, d, h, centered);
+                self.record("box", &s);
+                Ok(Value::Solid(s))
+            }
+            "cylinder" => {
+                let r = if let Some(d) = kw.get("d") {
+                    0.5 * d.as_num()?
+                } else {
+                    get_num(&pos, &kw, "r", 0)?
+                };
+                let h = get_num(&pos, &kw, "h", 1)?;
+                let centered = get_bool(&kw, "centered", false);
+                let at = kw
+                    .get("at")
+                    .and_then(|v| v.as_vec3().ok())
+                    .unwrap_or(Vec3::ZERO);
+                let axis = parse_axis(&kw, "axis", Vec3::Z)?;
+                let s = make_cylinder(Frame3::from_origin_normal(at, axis), r, h, centered);
+                self.record("cylinder", &s);
+                Ok(Value::Solid(s))
+            }
+            "cone" => {
+                let r1 = get_num(&pos, &kw, "r1", 0)?;
+                let r2 = get_num(&pos, &kw, "r2", 1)?;
+                let h = get_num(&pos, &kw, "h", 2)?;
+                let at = kw
+                    .get("at")
+                    .and_then(|v| v.as_vec3().ok())
+                    .unwrap_or(Vec3::ZERO);
+                let axis = parse_axis(&kw, "axis", Vec3::Z)?;
+                let s = make_cone(Frame3::from_origin_normal(at, axis), r1, r2, h);
+                self.record("cone", &s);
+                Ok(Value::Solid(s))
+            }
+            "sphere" => {
+                let r = if let Some(d) = kw.get("d") {
+                    0.5 * d.as_num()?
+                } else {
+                    get_num(&pos, &kw, "r", 0)?
+                };
+                let at = kw
+                    .get("at")
+                    .and_then(|v| v.as_vec3().ok())
+                    .unwrap_or(Vec3::ZERO);
+                let s = make_sphere(Frame3::from_origin_normal(at, Vec3::Z), r);
+                self.record("sphere", &s);
+                Ok(Value::Solid(s))
+            }
+            "torus" => {
+                let major = get_num(&pos, &kw, "major", 0)?;
+                let minor = get_num(&pos, &kw, "minor", 1)?;
+                let at = kw
+                    .get("at")
+                    .and_then(|v| v.as_vec3().ok())
+                    .unwrap_or(Vec3::ZERO);
+                let axis = parse_axis(&kw, "axis", Vec3::Z)?;
+                let s = make_torus(Frame3::from_origin_normal(at, axis), major, minor);
+                self.record("torus", &s);
+                Ok(Value::Solid(s))
+            }
+
+            // Solid Modeling Operations
+            "extrude" => {
+                let prof = pos
+                    .first()
+                    .or_else(|| kw.get("profile"))
+                    .ok_or("extrude() requires a profile or loop")?
+                    .as_profile()?;
+                let h = get_num(&pos, &kw, "h", 1)?;
+                let centered = get_bool(&kw, "centered", false);
+                let draft = kw
+                    .get("draft")
+                    .and_then(|v| v.as_num().ok())
+                    .unwrap_or(0.0);
+                let at = kw
+                    .get("at")
+                    .and_then(|v| v.as_vec3().ok())
+                    .unwrap_or(Vec3::ZERO);
+                let axis = parse_axis(&kw, "axis", Vec3::Z)?;
+                let opts = ExtrudeOptions {
+                    height: h,
+                    centered,
+                    draft_angle: draft,
+                    feature_name: "extrude".to_string(),
+                };
+                let s = extrude_profile(Frame3::from_origin_normal(at, axis), &prof, &opts);
+                self.record("extrude", &s);
+                Ok(Value::Solid(s))
+            }
+            "revolve" => {
+                let lp = pos
+                    .first()
+                    .or_else(|| kw.get("profile"))
+                    .ok_or("revolve() requires a 2D (r,z) loop")?
+                    .as_loop()?;
+                let angle = kw
+                    .get("angle")
+                    .and_then(|v| v.as_num().ok())
+                    .unwrap_or(TAU);
+                let at = kw
+                    .get("at")
+                    .and_then(|v| v.as_vec3().ok())
+                    .unwrap_or(Vec3::ZERO);
+                let axis = parse_axis(&kw, "axis", Vec3::Z)?;
+                let s = revolve_profile(
+                    Frame3::from_origin_normal(at, axis),
+                    &lp,
+                    &RevolveOptions::angle(angle),
+                );
+                self.record("revolve", &s);
+                Ok(Value::Solid(s))
+            }
+            "loft" => {
+                let list = match pos.first().or_else(|| kw.get("sections")) {
+                    Some(Value::List(l)) => l,
+                    _ => return Err("loft() requires a list of section(...) items".to_string()),
+                };
+                let mut sections = Vec::with_capacity(list.len());
+                for item in list {
+                    match item {
+                        Value::Section(f, lp) => sections.push((*f, lp.clone())),
+                        _ => return Err("loft() list elements must be section(...)".to_string()),
+                    }
+                }
+                let s = loft_profiles(&sections, "loft");
+                self.record("loft", &s);
+                Ok(Value::Solid(s))
+            }
+            "pipe" => {
+                let pts_val = match kw.get("points").or_else(|| pos.first()) {
+                    Some(Value::List(l)) => l,
+                    _ => return Err("pipe() requires points=[...]".to_string()),
+                };
+                let mut pts = Vec::with_capacity(pts_val.len());
+                for p in pts_val {
+                    pts.push(p.as_vec3()?);
+                }
+                let r = if let Some(d) = kw.get("d") {
+                    0.5 * d.as_num()?
+                } else {
+                    get_num(&pos, &kw, "r", 1)?
+                };
+                let bend_r = kw
+                    .get("bend_r")
+                    .and_then(|v| v.as_num().ok())
+                    .unwrap_or(r * 2.0);
+                let s = sweep_pipe_polyline(&pts, r, bend_r, "pipe");
+                self.record("pipe", &s);
+                Ok(Value::Solid(s))
+            }
+            "sweep" => {
+                let prof = kw
+                    .get("profile")
+                    .or_else(|| pos.first())
+                    .ok_or("sweep() requires profile")?
+                    .as_loop()?;
+                let pts_val = match kw.get("spine").or_else(|| pos.get(1)) {
+                    Some(Value::List(l)) => l,
+                    _ => return Err("sweep() requires spine=[(x,y,z), ...]".to_string()),
+                };
+                let pts: Result<Vec<Vec3>, String> = pts_val.iter().map(|v| v.as_vec3()).collect();
+                let nc = NurbsCurve::interpolate(&pts?, 3);
+                let (u0, u1) = nc.domain();
+                let stations = kw
+                    .get("stations")
+                    .and_then(|v| v.as_num().ok())
+                    .unwrap_or(10.0) as usize;
+                let s = sweep_profile(&prof, &Curve3D::Nurbs(Box::new(nc)), u0, u1, stations, "sweep");
+                self.record("sweep", &s);
+                Ok(Value::Solid(s))
+            }
+
+            // Standalone Hole Tool (for use inside pattern_circular / pattern_linear blocks!)
+            "hole" => {
+                let spec = parse_hole_spec(&kw)?;
+                let tool = make_hole_tool(&spec, 200.0);
+                Ok(Value::HoleTool(tool))
+            }
+
+            // Booleans as standalone calls
+            "union" => {
+                let a = pos[0].as_solid()?;
+                let b = pos[1].as_solid()?;
+                let s = union(a, b, "union");
+                self.record("union", &s);
+                Ok(Value::Solid(s))
+            }
+            "subtract" => {
+                let a = pos[0].as_solid()?;
+                let b = pos[1].as_solid()?;
+                let s = subtract(a, b, "subtract");
+                self.record("subtract", &s);
+                Ok(Value::Solid(s))
+            }
+            "intersect" => {
+                let a = pos[0].as_solid()?;
+                let b = pos[1].as_solid()?;
+                let s = intersect(a, b, "intersect");
+                self.record("intersect", &s);
+                Ok(Value::Solid(s))
+            }
+
+            other => Err(format!("Unknown function '{other}'")),
+        }
+    }
+
+    fn eval_pipe(&mut self, lhs: Value, call: &CallExpr) -> Result<Value, String> {
+        let (pos, kw) = self.eval_args(&call.args)?;
+        match (lhs, call.name.as_str()) {
+            // Semantic edge selection on Solid
+            (Value::Solid(solid), "edges") => {
+                let q = parse_edge_query(&kw)?;
+                let ids = EdgeSelector::select(&solid, Some(SolidId(0)), &q);
+                Ok(Value::EdgeSelection(solid, ids))
+            }
+            // Semantic face selection on Solid
+            (Value::Solid(solid), "faces") => {
+                let q = parse_face_query(&kw)?;
+                let ids = FaceSelector::select(&solid, Some(SolidId(0)), &q);
+                Ok(Value::FaceSelection(solid, ids))
+            }
+            // Apply fillet to selected edges
+            (Value::EdgeSelection(solid, ids), "fillet") => {
+                let r = get_num(&pos, &kw, "r", 0)?;
+                let out = fillet_edges(&solid, &ids, r, "fillet")?;
+                self.record(&format!("fillet(r={r:.2})"), &out);
+                Ok(Value::Solid(out))
+            }
+            // Apply chamfer to selected edges
+            (Value::EdgeSelection(solid, ids), "chamfer") => {
+                let d = get_num(&pos, &kw, "d", 0)?;
+                let out = chamfer_edges(&solid, &ids, d, "chamfer")?;
+                self.record(&format!("chamfer(d={d:.2})"), &out);
+                Ok(Value::Solid(out))
+            }
+            // Apply shell to selected open faces
+            (Value::FaceSelection(solid, fids), "shell") => {
+                let t = get_num(&pos, &kw, "t", 0)?;
+                let out = shell_solid(&solid, &fids, t, "shell")?;
+                self.record(&format!("shell(t={t:.2})"), &out);
+                Ok(Value::Solid(out))
+            }
+            // Direct shell with `open="top"` shorthand
+            (Value::Solid(solid), "shell") => {
+                let t = get_num(&pos, &kw, "t", 0)?;
+                let open_tag = kw
+                    .get("open")
+                    .and_then(|v| v.as_str().ok())
+                    .unwrap_or("top");
+                let mut fq = FaceQuery::default();
+                match open_tag {
+                    "top" | "+z" => {
+                        fq.normal = Some(Vec3::Z);
+                        fq.max_z = true;
+                    }
+                    "bottom" | "-z" => {
+                        fq.normal = Some(-Vec3::Z);
+                        fq.min_z = true;
+                    }
+                    "front" | "-y" => {
+                        fq.normal = Some(-Vec3::Y);
+                        fq.min_y = true;
+                    }
+                    "back" | "+y" => {
+                        fq.normal = Some(Vec3::Y);
+                        fq.max_y = true;
+                    }
+                    "right" | "+x" => {
+                        fq.normal = Some(Vec3::X);
+                        fq.max_x = true;
+                    }
+                    "left" | "-x" => {
+                        fq.normal = Some(-Vec3::X);
+                        fq.min_x = true;
+                    }
+                    other => fq.role = Some(other.to_string()),
+                }
+                let fids = FaceSelector::select(&solid, Some(SolidId(0)), &fq);
+                let out = shell_solid(&solid, &fids, t, "shell")?;
+                self.record(&format!("shell(t={t:.2})"), &out);
+                Ok(Value::Solid(out))
+            }
+            // Rigid transforms
+            (Value::Solid(solid), "translate" | "move") => {
+                let v = if pos.len() == 3 {
+                    Vec3::new(pos[0].as_num()?, pos[1].as_num()?, pos[2].as_num()?)
+                } else if let Some(v) = pos.first() {
+                    v.as_vec3()?
+                } else {
+                    Vec3::new(
+                        kw.get("x").and_then(|v| v.as_num().ok()).unwrap_or(0.0),
+                        kw.get("y").and_then(|v| v.as_num().ok()).unwrap_or(0.0),
+                        kw.get("z").and_then(|v| v.as_num().ok()).unwrap_or(0.0),
+                    )
+                };
+                Ok(Value::Solid(solid.transformed(&Transform::translate(v))))
+            }
+            (Value::Solid(solid), "rotate") => {
+                let axis = parse_axis(&kw, "axis", Vec3::Z)?;
+                let angle = get_num(&pos, &kw, "angle", 0)?;
+                let origin = kw
+                    .get("origin")
+                    .and_then(|v| v.as_vec3().ok())
+                    .unwrap_or(Vec3::ZERO);
+                Ok(Value::Solid(
+                    solid.transformed(&Transform::rotate_axis(origin, axis, angle)),
+                ))
+            }
+            (Value::Solid(solid), "mirror") => {
+                let normal = parse_axis(&kw, "normal", Vec3::X)?;
+                let origin = kw
+                    .get("origin")
+                    .and_then(|v| v.as_vec3().ok())
+                    .unwrap_or(Vec3::ZERO);
+                Ok(Value::Solid(mirror_solid(&solid, origin, normal)))
+            }
+            // Pipe Booleans
+            (Value::Solid(a), "union") => {
+                let b = pos
+                    .first()
+                    .ok_or("union() requires a solid argument")?
+                    .as_solid()?;
+                let s = union(&a, b, "union");
+                self.record("union", &s);
+                Ok(Value::Solid(s))
+            }
+            (Value::Solid(a), "subtract" | "cut") => {
+                let b = pos
+                    .first()
+                    .ok_or("subtract() requires a solid argument")?
+                    .as_solid()?;
+                let s = subtract(&a, b, "subtract");
+                self.record("subtract", &s);
+                Ok(Value::Solid(s))
+            }
+            (Value::Solid(a), "intersect") => {
+                let b = pos
+                    .first()
+                    .ok_or("intersect() requires a solid argument")?
+                    .as_solid()?;
+                let s = intersect(&a, b, "intersect");
+                self.record("intersect", &s);
+                Ok(Value::Solid(s))
+            }
+            // Mechanical Hole feature piped directly onto Solid!
+            (Value::Solid(solid), "hole") => {
+                let spec = parse_hole_spec(&kw)?;
+                let out = add_hole(&solid, &spec, "hole");
+                self.record(&format!("hole(d={:.2})", spec.diameter), &out);
+                Ok(Value::Solid(out))
+            }
+            // Circular Pattern (supports additive Solid OR subtractive HoleTool!)
+            (Value::Solid(solid), "pattern_circular") => {
+                let count = get_num(&pos, &kw, "count", 0)? as usize;
+                let axis = parse_axis(&kw, "axis", Vec3::Z)?;
+                let angle = kw
+                    .get("angle")
+                    .and_then(|v| v.as_num().ok())
+                    .unwrap_or(TAU);
+                let origin = kw
+                    .get("origin")
+                    .and_then(|v| v.as_vec3().ok())
+                    .unwrap_or(Vec3::ZERO);
+                let mode = kw
+                    .get("mode")
+                    .and_then(|v| v.as_str().ok())
+                    .unwrap_or("auto");
+
+                let body_val = if let Some(ref stmts) = call.block {
+                    self.eval_stmts(stmts)?
+                        .ok_or("pattern_circular block produced no geometry")?
+                } else {
+                    pos.get(1)
+                        .or_else(|| kw.get("feature"))
+                        .cloned()
+                        .ok_or("pattern_circular requires a feature block or argument")?
+                };
+
+                let out = match body_val {
+                    Value::HoleTool(tool) => {
+                        pattern_circular_subtract(&solid, &tool, count, origin, axis, angle, "pattern_circular")
+                    }
+                    Value::Solid(feat) => {
+                        if mode == "subtract" || mode == "cut" {
+                            pattern_circular_subtract(&solid, &feat, count, origin, axis, angle, "pattern_circular")
+                        } else {
+                            pattern_circular_union(&solid, &feat, count, origin, axis, angle, "pattern_circular")
+                        }
+                    }
+                    _ => return Err("pattern_circular body must evaluate to a solid or hole".to_string()),
+                };
+                self.record(&format!("pattern_circular(n={count})"), &out);
+                Ok(Value::Solid(out))
+            }
+            // Linear Pattern (supports additive Solid OR subtractive HoleTool!)
+            (Value::Solid(solid), "pattern_linear") => {
+                let count = get_num(&pos, &kw, "count", 0)? as usize;
+                let step = if let Some(v) = kw.get("step") {
+                    v.as_vec3()?
+                } else {
+                    let dir = parse_axis(&kw, "dir", Vec3::X)?;
+                    let spacing = get_num(&pos, &kw, "spacing", 1)?;
+                    dir * spacing
+                };
+                let mode = kw
+                    .get("mode")
+                    .and_then(|v| v.as_str().ok())
+                    .unwrap_or("auto");
+
+                let body_val = if let Some(ref stmts) = call.block {
+                    self.eval_stmts(stmts)?
+                        .ok_or("pattern_linear block produced no geometry")?
+                } else {
+                    pos.get(1)
+                        .or_else(|| kw.get("feature"))
+                        .cloned()
+                        .ok_or("pattern_linear requires a feature block or argument")?
+                };
+
+                let out = match body_val {
+                    Value::HoleTool(tool) => {
+                        pattern_linear_subtract(&solid, &tool, count, step, "pattern_linear")
+                    }
+                    Value::Solid(feat) => {
+                        if mode == "subtract" || mode == "cut" {
+                            pattern_linear_subtract(&solid, &feat, count, step, "pattern_linear")
+                        } else {
+                            pattern_linear_union(&solid, &feat, count, step, "pattern_linear")
+                        }
+                    }
+                    _ => return Err("pattern_linear body must evaluate to a solid or hole".to_string()),
+                };
+                self.record(&format!("pattern_linear(n={count})"), &out);
+                Ok(Value::Solid(out))
+            }
+            // Pipe 2D profile operations (`Loop | fillet_2d(r=...)` or `Loop | extrude(h=...)` or `Profile | extrude(h=...)`)
+            (Value::Loop(lp), "fillet_2d") => {
+                let r = get_num(&pos, &kw, "r", 0)?;
+                Ok(Value::Loop(lp.fillet_corners(r)))
+            }
+            (Value::Loop(lp), "extrude") => {
+                let h = get_num(&pos, &kw, "h", 0)?;
+                let centered = get_bool(&kw, "centered", false);
+                let draft = kw.get("draft").and_then(|v| v.as_num().ok()).unwrap_or(0.0);
+                let at = kw.get("at").and_then(|v| v.as_vec3().ok()).unwrap_or(Vec3::ZERO);
+                let axis = parse_axis(&kw, "axis", Vec3::Z)?;
+                let opts = ExtrudeOptions {
+                    height: h,
+                    centered,
+                    draft_angle: draft,
+                    feature_name: "extrude".to_string(),
+                };
+                let s = extrude_profile(Frame3::from_origin_normal(at, axis), &Profile2D::simple(lp), &opts);
+                self.record("extrude", &s);
+                Ok(Value::Solid(s))
+            }
+            (Value::Profile(prof), "extrude") => {
+                let h = get_num(&pos, &kw, "h", 0)?;
+                let centered = get_bool(&kw, "centered", false);
+                let draft = kw.get("draft").and_then(|v| v.as_num().ok()).unwrap_or(0.0);
+                let at = kw.get("at").and_then(|v| v.as_vec3().ok()).unwrap_or(Vec3::ZERO);
+                let axis = parse_axis(&kw, "axis", Vec3::Z)?;
+                let opts = ExtrudeOptions {
+                    height: h,
+                    centered,
+                    draft_angle: draft,
+                    feature_name: "extrude".to_string(),
+                };
+                let s = extrude_profile(Frame3::from_origin_normal(at, axis), &prof, &opts);
+                self.record("extrude", &s);
+                Ok(Value::Solid(s))
+            }
+            (Value::Loop(lp), "revolve") => {
+                let angle = kw.get("angle").and_then(|v| v.as_num().ok()).unwrap_or(TAU);
+                let at = kw.get("at").and_then(|v| v.as_vec3().ok()).unwrap_or(Vec3::ZERO);
+                let axis = parse_axis(&kw, "axis", Vec3::Z)?;
+                let s = revolve_profile(Frame3::from_origin_normal(at, axis), &lp, &RevolveOptions::angle(angle));
+                self.record("revolve", &s);
+                Ok(Value::Solid(s))
+            }
+            (lhs_v, op) => Err(format!(
+                "Cannot pipe {} into `{op}(...)`",
+                lhs_v.kind_str()
+            )),
+        }
+    }
+
+    /// Evaluate a `sketch name { ... }` block (supports both direct primitive loops AND
+    /// full Levenberg-Marquardt constrained 2D sketches!).
+    fn eval_sketch(
+        &mut self,
+        _name: &str,
+        calls: &[CallExpr],
+    ) -> Result<(Profile2D, Option<kyrn_sketch::SolveReport>), String> {
+        let mut sk = Sketch::new();
+        let mut pt_map: HashMap<String, kyrn_sketch::PtId> = HashMap::new();
+        let mut line_map: HashMap<String, kyrn_sketch::LineId> = HashMap::new();
+        let mut circ_map: HashMap<String, kyrn_sketch::CircleId> = HashMap::new();
+        let mut direct_loops: Vec<Loop2D> = Vec::new();
+        let mut used_solver = false;
+
+        for c in calls {
+            let (pos, kw) = self.eval_args(&c.args)?;
+            match c.name.as_str() {
+                "rect" => {
+                    let w = get_num(&pos, &kw, "w", 0)?;
+                    let h = get_num(&pos, &kw, "h", 1)?;
+                    let centered = get_bool(&kw, "centered", true);
+                    direct_loops.push(Loop2D::rect(w, h, centered));
+                }
+                "rounded_rect" => {
+                    let w = get_num(&pos, &kw, "w", 0)?;
+                    let h = get_num(&pos, &kw, "h", 1)?;
+                    let r = get_num(&pos, &kw, "r", 2)?;
+                    let centered = get_bool(&kw, "centered", true);
+                    direct_loops.push(Loop2D::rounded_rect(w, h, r, centered));
+                }
+                "circle" if !kw.contains_key("center_id") && !kw.contains_key("id") => {
+                    let r = if let Some(d) = kw.get("d") {
+                        0.5 * d.as_num()?
+                    } else {
+                        get_num(&pos, &kw, "r", 0)?
+                    };
+                    let at = kw.get("at").and_then(|v| v.as_vec2().ok()).unwrap_or(Vec2::ZERO);
+                    direct_loops.push(Loop2D::circle(at, r));
+                }
+                "point" => {
+                    used_solver = true;
+                    let id = kw.get("id").or_else(|| pos.first()).ok_or("point requires id")?.as_str()?;
+                    let x = get_num(&pos, &kw, "x", 1)?;
+                    let y = get_num(&pos, &kw, "y", 2)?;
+                    let fixed = get_bool(&kw, "fixed", false);
+                    let pid = sk.add_point(x, y, fixed);
+                    pt_map.insert(id.to_string(), pid);
+                }
+                "line" => {
+                    used_solver = true;
+                    let id = kw.get("id").or_else(|| pos.first()).ok_or("line requires id")?.as_str()?;
+                    let a = kw.get("a").or_else(|| pos.get(1)).ok_or("line requires a")?.as_str()?;
+                    let b = kw.get("b").or_else(|| pos.get(2)).ok_or("line requires b")?.as_str()?;
+                    let pa = *pt_map.get(a).ok_or_else(|| format!("Unknown point '{a}'"))?;
+                    let pb = *pt_map.get(b).ok_or_else(|| format!("Unknown point '{b}'"))?;
+                    let lid = sk.add_line(pa, pb);
+                    line_map.insert(id.to_string(), lid);
+                }
+                "sketch_circle" | "circle" => {
+                    used_solver = true;
+                    let id = kw.get("id").or_else(|| pos.first()).ok_or("circle requires id")?.as_str()?;
+                    let cid_name = kw.get("center_id").or_else(|| pos.get(1)).ok_or("circle requires center_id")?.as_str()?;
+                    let r = get_num(&pos, &kw, "r", 2)?;
+                    let cp = *pt_map.get(cid_name).ok_or_else(|| format!("Unknown point '{cid_name}'"))?;
+                    let cid = sk.add_circle(cp, r);
+                    circ_map.insert(id.to_string(), cid);
+                }
+                "horizontal" => {
+                    used_solver = true;
+                    let lid_name = pos[0].as_str()?;
+                    let lid = *line_map.get(lid_name).ok_or_else(|| format!("Unknown line '{lid_name}'"))?;
+                    sk.constrain(Constraint::HorizontalLine(lid));
+                }
+                "vertical" => {
+                    used_solver = true;
+                    let lid_name = pos[0].as_str()?;
+                    let lid = *line_map.get(lid_name).ok_or_else(|| format!("Unknown line '{lid_name}'"))?;
+                    sk.constrain(Constraint::VerticalLine(lid));
+                }
+                "parallel" => {
+                    used_solver = true;
+                    let l1 = *line_map.get(pos[0].as_str()?).ok_or("Unknown line")?;
+                    let l2 = *line_map.get(pos[1].as_str()?).ok_or("Unknown line")?;
+                    sk.constrain(Constraint::Parallel(l1, l2));
+                }
+                "perpendicular" => {
+                    used_solver = true;
+                    let l1 = *line_map.get(pos[0].as_str()?).ok_or("Unknown line")?;
+                    let l2 = *line_map.get(pos[1].as_str()?).ok_or("Unknown line")?;
+                    sk.constrain(Constraint::Perpendicular(l1, l2));
+                }
+                "distance" => {
+                    used_solver = true;
+                    let p1 = *pt_map.get(pos[0].as_str()?).ok_or("Unknown point")?;
+                    let p2 = *pt_map.get(pos[1].as_str()?).ok_or("Unknown point")?;
+                    let d = pos[2].as_num()?;
+                    sk.constrain(Constraint::Distance(p1, p2, d));
+                }
+                "radius" => {
+                    used_solver = true;
+                    let c = *circ_map.get(pos[0].as_str()?).ok_or("Unknown circle")?;
+                    let r = pos[1].as_num()?;
+                    sk.constrain(Constraint::RadiusCircle(c, r));
+                }
+                "tangent" => {
+                    used_solver = true;
+                    let l = *line_map.get(pos[0].as_str()?).ok_or("Unknown line")?;
+                    let c = *circ_map.get(pos[1].as_str()?).ok_or("Unknown circle")?;
+                    sk.constrain(Constraint::TangentLineCircle(l, c));
+                }
+                "angle" => {
+                    used_solver = true;
+                    let l1 = *line_map.get(pos[0].as_str()?).ok_or("Unknown line")?;
+                    let l2 = *line_map.get(pos[1].as_str()?).ok_or("Unknown line")?;
+                    let th = pos[2].as_num()?;
+                    sk.constrain(Constraint::Angle(l1, l2, th));
+                }
+                other => return Err(format!("Unknown sketch directive '{other}'")),
+            }
+        }
+
+        if used_solver {
+            let rep = sk.solve();
+            let mut profs = sk.extract_profiles(1e-4);
+            for dl in direct_loops {
+                if let Some(p) = profs.first_mut() {
+                    p.holes.push(dl.ensure_cw());
+                } else {
+                    profs.push(Profile2D::simple(dl));
+                }
+            }
+            let prof = profs
+                .into_iter()
+                .next()
+                .ok_or("Solved sketch produced no closed profile")?;
+            Ok((prof, Some(rep)))
+        } else {
+            let profs = Profile2D::from_loops(direct_loops);
+            let prof = profs
+                .into_iter()
+                .next()
+                .ok_or("Sketch produced no closed loops")?;
+            Ok((prof, None))
+        }
+    }
+}
+
+impl Value {
+    fn kind_str(&self) -> &'static str {
+        match self {
+            Self::Num(_) => "number",
+            Self::Bool(_) => "bool",
+            Self::Str(_) => "string",
+            Self::Vec2(_) => "vec2",
+            Self::Vec3(_) => "vec3",
+            Self::List(_) => "list",
+            Self::Profile(_) => "profile",
+            Self::Loop(_) => "loop",
+            Self::Section(_, _) => "section",
+            Self::Solid(_) => "solid",
+            Self::EdgeSelection(_, _) => "edge_selection",
+            Self::FaceSelection(_, _) => "face_selection",
+            Self::HoleTool(_) => "hole_tool",
+        }
+    }
+
+    fn as_num(&self) -> Result<f64, String> {
+        match self {
+            Self::Num(n) => Ok(*n),
+            _ => Err(format!("Expected number, got {}", self.kind_str())),
+        }
+    }
+
+    fn as_str(&self) -> Result<&str, String> {
+        match self {
+            Self::Str(s) => Ok(s.as_str()),
+            _ => Err(format!("Expected string, got {}", self.kind_str())),
+        }
+    }
+
+    fn as_vec2(&self) -> Result<Vec2, String> {
+        match self {
+            Self::Vec2(v) => Ok(*v),
+            Self::Vec3(v) => Ok(Vec2::new(v.x, v.y)),
+            _ => Err(format!("Expected 2D vector (x, y), got {}", self.kind_str())),
+        }
+    }
+
+    fn as_vec3(&self) -> Result<Vec3, String> {
+        match self {
+            Self::Vec3(v) => Ok(*v),
+            Self::Vec2(v) => Ok(Vec3::new(v.x, v.y, 0.0)),
+            _ => Err(format!("Expected 3D vector (x, y, z), got {}", self.kind_str())),
+        }
+    }
+
+    fn as_loop(&self) -> Result<Loop2D, String> {
+        match self {
+            Self::Loop(l) => Ok(l.clone()),
+            Self::Profile(p) => Ok(p.outer.clone()),
+            _ => Err(format!("Expected 2D loop, got {}", self.kind_str())),
+        }
+    }
+
+    fn as_profile(&self) -> Result<Profile2D, String> {
+        match self {
+            Self::Profile(p) => Ok(p.clone()),
+            Self::Loop(l) => Ok(Profile2D::simple(l.clone())),
+            _ => Err(format!("Expected 2D profile, got {}", self.kind_str())),
+        }
+    }
+
+    fn as_solid(&self) -> Result<&BRep, String> {
+        match self {
+            Self::Solid(s) => Ok(s),
+            _ => Err(format!("Expected solid, got {}", self.kind_str())),
+        }
+    }
+}
+
+fn get_num(
+    pos: &[Value],
+    kw: &HashMap<String, Value>,
+    key: &str,
+    pos_idx: usize,
+) -> Result<f64, String> {
+    if let Some(v) = kw.get(key) {
+        return v.as_num();
+    }
+    if let Some(v) = pos.get(pos_idx) {
+        return v.as_num();
+    }
+    Err(format!("Missing numeric argument '{key}'"))
+}
+
+fn get_bool(kw: &HashMap<String, Value>, key: &str, default: bool) -> bool {
+    match kw.get(key) {
+        Some(Value::Bool(b)) => *b,
+        _ => default,
+    }
+}
+
+fn parse_axis(kw: &HashMap<String, Value>, key: &str, default: Vec3) -> Result<Vec3, String> {
+    match kw.get(key) {
+        None => Ok(default),
+        Some(Value::Vec3(v)) => Ok(v.normalize()),
+        Some(Value::Str(s)) => match s.as_str() {
+            "x" | "+x" => Ok(Vec3::X),
+            "-x" => Ok(-Vec3::X),
+            "y" | "+y" => Ok(Vec3::Y),
+            "-y" => Ok(-Vec3::Y),
+            "z" | "+z" => Ok(Vec3::Z),
+            "-z" => Ok(-Vec3::Z),
+            other => Err(format!("Unknown axis string '{other}'")),
+        },
+        Some(v) => Err(format!("Invalid axis argument: {}", v.kind_str())),
+    }
+}
+
+fn parse_edge_query(kw: &HashMap<String, Value>) -> Result<EdgeQuery, String> {
+    let mut q = EdgeQuery {
+        sharp_only: get_bool(kw, "sharp_only", true),
+        ..Default::default()
+    };
+    if kw.contains_key("parallel") {
+        q.parallel = Some(parse_axis(kw, "parallel", Vec3::Z)?);
+    }
+    if let Some(Value::Str(s)) = kw.get("kind") {
+        q.kind = Some(s.clone());
+    }
+    if let Some(Value::Str(s)) = kw.get("on_face") {
+        q.on_face = Some(s.clone());
+    }
+    if let Some(Value::Bool(b)) = kw.get("outer") {
+        q.outer = Some(*b);
+    }
+    if let Some(Value::Bool(b)) = kw.get("convex") {
+        q.convex = Some(*b);
+    }
+    if let Some(v) = kw.get("z") {
+        q.z_eq = Some(v.as_num()?);
+    }
+    if let Some(v) = kw.get("z_gt") {
+        q.z_gt = Some(v.as_num()?);
+    }
+    if let Some(v) = kw.get("z_lt") {
+        q.z_lt = Some(v.as_num()?);
+    }
+    if let Some(v) = kw.get("r") {
+        q.radius_eq = Some(v.as_num()?);
+    }
+    if let Some(v) = kw.get("r_gt") {
+        q.radius_gt = Some(v.as_num()?);
+    }
+    if let Some(v) = kw.get("r_lt") {
+        q.radius_lt = Some(v.as_num()?);
+    }
+    if let Some(v) = kw.get("len_gt") {
+        q.length_gt = Some(v.as_num()?);
+    }
+    Ok(q)
+}
+
+fn parse_face_query(kw: &HashMap<String, Value>) -> Result<FaceQuery, String> {
+    let mut q = FaceQuery::default();
+    if let Some(Value::Str(s)) = kw.get("kind") {
+        q.kind = match s.as_str() {
+            "plane" => Some(SurfaceKind::Plane),
+            "cylinder" => Some(SurfaceKind::Cylinder),
+            "cone" => Some(SurfaceKind::Cone),
+            "sphere" => Some(SurfaceKind::Sphere),
+            "torus" => Some(SurfaceKind::Torus),
+            "nurbs" => Some(SurfaceKind::Nurbs),
+            other => return Err(format!("Unknown surface kind '{other}'")),
+        };
+    }
+    if kw.contains_key("normal") {
+        q.normal = Some(parse_axis(kw, "normal", Vec3::Z)?);
+    }
+    q.max_x = get_bool(kw, "max_x", false);
+    q.min_x = get_bool(kw, "min_x", false);
+    q.max_y = get_bool(kw, "max_y", false);
+    q.min_y = get_bool(kw, "min_y", false);
+    q.max_z = get_bool(kw, "max_z", false);
+    q.min_z = get_bool(kw, "min_z", false);
+    if let Some(v) = kw.get("r") {
+        q.radius_eq = Some(v.as_num()?);
+    }
+    if let Some(Value::Str(s)) = kw.get("role") {
+        q.role = Some(s.clone());
+    }
+    Ok(q)
+}
+
+fn parse_hole_spec(kw: &HashMap<String, Value>) -> Result<HoleSpec, String> {
+    let origin = kw
+        .get("at")
+        .ok_or("hole() requires `at=(x, y, z)`")?
+        .as_vec3()?;
+    let axis = parse_axis(kw, "axis", -Vec3::Z)?;
+    let diameter = if let Some(d) = kw.get("d") {
+        d.as_num()?
+    } else if let Some(r) = kw.get("r") {
+        2.0 * r.as_num()?
+    } else {
+        return Err("hole() requires `d` or `r`".to_string());
+    };
+    let depth = match kw.get("depth") {
+        None => None,
+        Some(Value::Str(s)) if s == "through" => None,
+        Some(v) => Some(v.as_num()?),
+    };
+    let counterbore = match (kw.get("cbore_d"), kw.get("cbore_depth")) {
+        (Some(d), Some(dp)) => Some((d.as_num()?, dp.as_num()?)),
+        _ => None,
+    };
+    let countersink = match kw.get("csink_d") {
+        Some(d) => {
+            let ang = kw
+                .get("csink_angle")
+                .and_then(|v| v.as_num().ok())
+                .unwrap_or(90.0_f64.to_radians());
+            Some((d.as_num()?, ang))
+        }
+        None => None,
+    };
+    let drill_tip = get_bool(kw, "drill_tip", false);
+    Ok(HoleSpec {
+        origin,
+        axis,
+        diameter,
+        depth,
+        counterbore,
+        countersink,
+        drill_tip,
+    })
+}
+
+/// Parse and evaluate a `.kyrn` parametric CAD script into an exact analytic `BRep` solid!
+pub fn eval_script(src: &str) -> Result<EvalOutput, String> {
+    let prog = parse_program(src)?;
+    let mut env = Env::new();
+    let last = env.eval_stmts(&prog.stmts)?;
+    let solid = match last {
+        Some(Value::Solid(s)) => s,
+        Some(Value::EdgeSelection(s, _)) | Some(Value::FaceSelection(s, _)) => s,
+        Some(other) => {
+            return Err(format!(
+                "Script did not evaluate to a 3D solid (got {})",
+                other.kind_str()
+            ))
+        }
+        None => return Err("Script produced no solid output".to_string()),
+    };
+    Ok(EvalOutput {
+        part_name: env.part_name,
+        solid,
+        features: env.features,
+        sketch_reports: env.sketch_reports,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_dsl_full_servo_flange_and_constrained_sketch() {
+        let src = r#"
+            let w = 86mm
+            let t = 12mm
+            let r = 10mm
+
+            part mini_flange {
+                box(w=w, d=w, h=t, centered=true)
+                  | edges(parallel="z", outer=true) | fillet(r=r)
+                  | union(cylinder(d=50mm, h=8mm, at=(0, 0, t/2)))
+                  | edges(kind="circle", convex=false) | fillet(r=2.5mm)
+                  | hole(at=(0, 0, t/2 + 8mm), d=24mm, depth="through")
+                  | pattern_circular(count=4, axis="z", angle=360deg) {
+                        hole(at=(31mm, 31mm, t/2), d=6.6mm, cbore_d=11mm, cbore_depth=6mm)
+                    }
+            }
+        "#;
+        let out = eval_script(src).expect("DSL eval failed");
+        assert_eq!(out.part_name, "mini_flange");
+        let rep = out.solid.validate(Some(SolidId(0)));
+        assert!(rep.valid, "DSL solid invalid: {:?}", rep.issues);
+        assert_eq!(rep.genus, 5); // 1 center bore + 4 mounting holes = genus 5!
+
+        // Test constrained sketch inside DSL!
+        let sk_src = r#"
+            sketch plate {
+                point("p0", 0, 0, fixed=true)
+                point("p1", 55, 2)
+                point("p2", 52, 33)
+                point("p3", -1, 31)
+                line("l0", "p0", "p1")
+                line("l1", "p1", "p2")
+                line("l2", "p2", "p3")
+                line("l3", "p3", "p0")
+                horizontal("l0")
+                vertical("l1")
+                horizontal("l2")
+                vertical("l3")
+                distance("p0", "p1", 60mm)
+                distance("p1", "p2", 35mm)
+            }
+            part bracket {
+                plate | extrude(h=8mm)
+            }
+        "#;
+        let out2 = eval_script(sk_src).expect("Sketch DSL eval failed");
+        assert_eq!(out2.sketch_reports.len(), 1);
+        assert!(out2.sketch_reports[0].1.converged);
+        let mp2 = out2.solid.mass_properties(Some(SolidId(0)));
+        assert!((mp2.volume - 60.0 * 35.0 * 8.0).abs() < 1e-4);
+    }
+}
