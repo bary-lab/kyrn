@@ -188,7 +188,7 @@ fn clip_curve_to_two_faces(
     let mut kept_intervals: Vec<(f64, f64)> = Vec::new();
     for w in unique_ts.windows(2) {
         let (ta, tb) = (w[0], w[1]);
-        if sc.curve.arc_length(ta, tb) < 1e-5 {
+        if sc.curve.arc_length(ta, tb) < 2e-3 {
             continue;
         }
         let mid_p = sc.curve.point(0.5 * (ta + tb));
@@ -197,8 +197,8 @@ fn clip_curve_to_two_faces(
         if da > 2e-3 || db > 2e-3 {
             continue;
         }
-        let in_a = a.uv_in_face(fa, ua, va, 5e-4) >= 0;
-        let in_b = b.uv_in_face(fb, ub, vb, 5e-4) >= 0;
+        let in_a = a.uv_in_face(fa, ua, va, 5e-5) >= 0;
+        let in_b = b.uv_in_face(fb, ub, vb, 5e-5) >= 0;
         if in_a && in_b {
             // Merge adjacent kept intervals
             if let Some(last) = kept_intervals.last_mut() {
@@ -491,6 +491,7 @@ fn split_face_into_subfaces(brep: &BRep, fid: FaceId, cuts: &[SsiCurve]) -> Vec<
             raw_curves.push(SsiCurve::new(e.curve.clone(), ta, tb));
         }
     }
+    let n_orig_curves = raw_curves.len();
     for c in cuts {
         // Only keep cutting curves that actually lie on this surface and overlap this face
         let mid = c.curve.point(0.5 * (c.t0 + c.t1));
@@ -543,10 +544,13 @@ fn split_face_into_subfaces(brep: &BRep, fid: FaceId, cuts: &[SsiCurve]) -> Vec<
             let p1 = rc.curve.point(tb);
             let pm = rc.curve.point(0.5 * (ta + tb));
 
-            // Check segment midpoint lies inside or on boundary of original face `fid`
-            let (um, vm, dm) = surf.project(pm);
-            if dm > 2e-3 || brep.uv_in_face(fid, um, vm, 1e-3) < 0 {
-                continue;
+            // Original boundary edges of `fid` are guaranteed on-face by topology;
+            // only filter new cutting curves against `uv_in_face`!
+            if ci >= n_orig_curves {
+                let (um, vm, dm) = surf.project(pm);
+                if dm > 2e-3 || brep.uv_in_face(fid, um, vm, 5e-3) < 0 {
+                    continue;
+                }
             }
 
             // Deduplicate identical segments (either same direction or reversed!)
@@ -867,12 +871,95 @@ fn interior_point_of_uv_poly(outer: &[Vec2], holes: &[Vec<Vec2>]) -> Vec2 {
     }
     let c = outer.iter().copied().fold(Vec2::ZERO, |a, b| a + b) / (outer.len() as f64);
     let is_ok = |q: Vec2| -> bool {
-        point_in_polygon_2d(q, outer, 1e-6) > 0
-            && holes.iter().all(|h| point_in_polygon_2d(q, h, 1e-6) < 0)
+        point_in_polygon_2d(q, outer, 1e-7) > 0
+            && holes.iter().all(|h| point_in_polygon_2d(q, h, 1e-7) < 0)
     };
     if is_ok(c) {
         return c;
     }
+
+    let min_dist_to_boundary = |q: Vec2| -> f64 {
+        let mut md = f64::INFINITY;
+        for k in 0..outer.len() {
+            md = md.min(kyrn_math::predicates::point_segment_distance_2d(
+                q,
+                outer[k],
+                outer[(k + 1) % outer.len()],
+            ));
+        }
+        for h in holes {
+            for k in 0..h.len() {
+                md = md.min(kyrn_math::predicates::point_segment_distance_2d(
+                    q,
+                    h[k],
+                    h[(k + 1) % h.len()],
+                ));
+            }
+        }
+        md
+    };
+
+    let mut best = c;
+    let mut best_d = -1.0;
+
+    // Exact thin-wall-safe probe: shoot inward along left-normal from every outer edge midpoint
+    // at geometrically decreasing distances (finds interior even for 0.001 mm ultra-thin rims!).
+    let poly_ccw = polygon_area_2d(outer) >= 0.0;
+    let n_out = outer.len();
+    for k in 0..n_out {
+        let a = outer[k];
+        let b = outer[(k + 1) % n_out];
+        let edge = b - a;
+        let len = edge.norm();
+        if len < 1e-9 {
+            continue;
+        }
+        let inward = if poly_ccw {
+            Vec2::new(-edge.y / len, edge.x / len)
+        } else {
+            Vec2::new(edge.y / len, -edge.x / len)
+        };
+        let mid = (a + b) * 0.5;
+        // Find nearest hit along `mid + t * inward` against all outer & hole edges -> take half distance!
+        let mut min_t = f64::INFINITY;
+        let ray_end = mid + inward * 1e6;
+        for j in 0..n_out {
+            if j == k {
+                continue;
+            }
+            if let Some((t, _, _)) = segments_intersect_2d(mid, ray_end, outer[j], outer[(j + 1) % n_out], 1e-9) {
+                let d_ray = t * 1e6;
+                if d_ray > 1e-7 && d_ray < min_t {
+                    min_t = d_ray;
+                }
+            }
+        }
+        for h in holes {
+            for j in 0..h.len() {
+                if let Some((t, _, _)) = segments_intersect_2d(mid, ray_end, h[j], h[(j + 1) % h.len()], 1e-9) {
+                    let d_ray = t * 1e6;
+                    if d_ray > 1e-7 && d_ray < min_t {
+                        min_t = d_ray;
+                    }
+                }
+            }
+        }
+        if min_t.is_finite() {
+            let q = mid + inward * (0.5 * min_t);
+            if is_ok(q) {
+                let md = min_dist_to_boundary(q);
+                if md > best_d {
+                    best_d = md;
+                    best = q;
+                }
+            }
+        }
+    }
+    if best_d > 0.0 {
+        return best;
+    }
+
+    // Fallback grid search
     let mut min_u = f64::INFINITY;
     let mut max_u = f64::NEG_INFINITY;
     let mut min_v = f64::INFINITY;
@@ -883,8 +970,6 @@ fn interior_point_of_uv_poly(outer: &[Vec2], holes: &[Vec<Vec2>]) -> Vec2 {
         min_v = min_v.min(p.y);
         max_v = max_v.max(p.y);
     }
-    let mut best = c;
-    let mut best_d = -1.0;
     let n = 15;
     for i in 1..n {
         let u = min_u + (max_u - min_u) * (i as f64) / (n as f64);
@@ -892,23 +977,7 @@ fn interior_point_of_uv_poly(outer: &[Vec2], holes: &[Vec<Vec2>]) -> Vec2 {
             let v = min_v + (max_v - min_v) * (j as f64) / (n as f64);
             let q = Vec2::new(u, v);
             if is_ok(q) {
-                let mut md = f64::INFINITY;
-                for k in 0..outer.len() {
-                    md = md.min(kyrn_math::predicates::point_segment_distance_2d(
-                        q,
-                        outer[k],
-                        outer[(k + 1) % outer.len()],
-                    ));
-                }
-                for h in holes {
-                    for k in 0..h.len() {
-                        md = md.min(kyrn_math::predicates::point_segment_distance_2d(
-                            q,
-                            h[k],
-                            h[(k + 1) % h.len()],
-                        ));
-                    }
-                }
+                let md = min_dist_to_boundary(q);
                 if md > best_d {
                     best_d = md;
                     best = q;
@@ -919,7 +988,8 @@ fn interior_point_of_uv_poly(outer: &[Vec2], holes: &[Vec<Vec2>]) -> Vec2 {
     best
 }
 
-/// Pairwise intersection of two curves lying on `surf`, returning `(t_a, t_b)` parameter pairs.
+/// Pairwise intersection of two trimmed curves lying on `surf`, returning `(t_a, t_b)` strictly
+/// within BOTH curves' parameter ranges `[a.t0..a.t1]` and `[b.t0..b.t1]`.
 fn intersect_curve_pair_3d(
     a: &SsiCurve,
     b: &SsiCurve,
@@ -927,23 +997,35 @@ fn intersect_curve_pair_3d(
     tol: f64,
 ) -> Vec<(f64, f64)> {
     let mut out = Vec::new();
+    let (lo_a, hi_a) = if a.t0 <= a.t1 { (a.t0, a.t1) } else { (a.t1, a.t0) };
+    let (lo_b, hi_b) = if b.t0 <= b.t1 { (b.t0, b.t1) } else { (b.t1, b.t0) };
+    let mut push_checked = |ta: f64, tb: f64| {
+        if ta >= lo_a - 1e-5 && ta <= hi_a + 1e-5 && tb >= lo_b - 1e-5 && tb <= hi_b + 1e-5 {
+            let tac = ta.clamp(lo_a, hi_a);
+            let tbc = tb.clamp(lo_b, hi_b);
+            if a.curve.point(tac).distance(b.curve.point(tbc)) <= tol * 2.0 {
+                out.push((tac, tbc));
+            }
+        }
+    };
+
     // 1. Check endpoints of A on B and endpoints of B on A (handles collinear overlaps & T-contacts!)
     for &ta in &[a.t0, a.t1] {
         let p = a.curve.point(ta);
         let (tb, _, d) = b.curve.project_in_range(p, b.t0, b.t1);
         if d <= tol {
-            out.push((ta, tb));
+            push_checked(ta, tb);
         }
     }
     for &tb in &[b.t0, b.t1] {
         let p = b.curve.point(tb);
         let (ta, _, d) = a.curve.project_in_range(p, a.t0, a.t1);
         if d <= tol {
-            out.push((ta, tb));
+            push_checked(ta, tb);
         }
     }
 
-    // 2. Analytic intersections for Line/Circle pairs
+    // 2. Analytic intersections for Line/Circle pairs (strictly verified against trimmed domains!)
     match (&a.curve, &b.curve) {
         (
             Curve3D::Line {
@@ -956,7 +1038,7 @@ fn intersect_curve_pair_3d(
             },
         ) => {
             if let Some((t1, t2)) = closest_line_line(*o1, *d1, *o2, *d2, tol) {
-                out.push((t1, t2));
+                push_checked(t1, t2);
             }
         }
         (
@@ -976,8 +1058,10 @@ fn intersect_curve_pair_3d(
                     *radius,
                 ) {
                     let pw = cf.point_2d(pt2.x, pt2.y);
-                    let (t2, _, _) = b.curve.project_in_range(pw, b.t0, b.t1);
-                    out.push((t1, t2));
+                    let (t2, _, d2) = b.curve.project_in_range(pw, b.t0, b.t1);
+                    if d2 <= tol {
+                        push_checked(t1, t2);
+                    }
                 }
             }
         }
@@ -998,8 +1082,10 @@ fn intersect_curve_pair_3d(
                     *radius,
                 ) {
                     let pw = cf.point_2d(pt2.x, pt2.y);
-                    let (t1, _, _) = a.curve.project_in_range(pw, a.t0, a.t1);
-                    out.push((t1, t2));
+                    let (t1, _, d1) = a.curve.project_in_range(pw, a.t0, a.t1);
+                    if d1 <= tol {
+                        push_checked(t1, t2);
+                    }
                 }
             }
         }
@@ -1017,9 +1103,11 @@ fn intersect_curve_pair_3d(
                 let c2 = f1.project_2d(f2.origin);
                 for pt2 in circle_circle_2d(Vec2::ZERO, *r1, c2, *r2) {
                     let pw = f1.point_2d(pt2.x, pt2.y);
-                    let (t1, _, _) = a.curve.project_in_range(pw, a.t0, a.t1);
-                    let (t2, _, _) = b.curve.project_in_range(pw, b.t0, b.t1);
-                    out.push((t1, t2));
+                    let (t1, _, d1) = a.curve.project_in_range(pw, a.t0, a.t1);
+                    let (t2, _, d2) = b.curve.project_in_range(pw, b.t0, b.t1);
+                    if d1 <= tol && d2 <= tol {
+                        push_checked(t1, t2);
+                    }
                 }
             }
         }
@@ -1055,7 +1143,7 @@ fn intersect_curve_pair_3d(
                         let (ta_ref, _, da) = a.curve.project_in_range(p_mid, a.t0, a.t1);
                         let (tb_ref, _, db) = b.curve.project_in_range(p_mid, b.t0, b.t1);
                         if da < tol * 2.0 && db < tol * 2.0 {
-                            out.push((ta_ref, tb_ref));
+                            push_checked(ta_ref, tb_ref);
                         }
                     }
                 }

@@ -1,0 +1,1372 @@
+//! True Analytic Rolling-Ball B-Rep Fillet (`CYLINDRICAL_SURFACE`, `TOROIDAL_SURFACE`,
+//! `SPHERICAL_SURFACE`) and Analytic Chamfer (`PLANE`, `CONICAL_SURFACE`).
+//!
+//! Zero mesh beveling — every blend face is constructed directly as an exact analytic
+//! ISO-10303-42 B-Rep surface tangent to its adjacent faces with exact trimmed loops.
+
+use kyrn_brep::{BRep, EdgeId, FaceId, FeatureTag, LoopId, OrientedEdge as OE, SolidId, VertexId};
+use kyrn_geom::{Curve3D, Surface};
+use kyrn_math::predicates::{line_plane_intersect_3d, plane_plane_intersect_3d};
+use kyrn_math::{angle_diff, Frame3, Vec3};
+use std::collections::{HashMap, HashSet};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlendKind {
+    Fillet,
+    Chamfer,
+}
+
+/// Apply true analytic rolling-ball fillet of radius `r` to `edges`.
+pub fn fillet_edges(brep: &BRep, edges: &[EdgeId], radius: f64, name: &str) -> Result<BRep, String> {
+    blend_edges(brep, edges, radius, BlendKind::Fillet, name)
+}
+
+/// Apply true analytic equal-distance chamfer of distance `d` to `edges`.
+pub fn chamfer_edges(
+    brep: &BRep,
+    edges: &[EdgeId],
+    distance: f64,
+    name: &str,
+) -> Result<BRep, String> {
+    blend_edges(brep, edges, distance, BlendKind::Chamfer, name)
+}
+
+#[derive(Debug, Clone)]
+enum EdgeBlendGeom {
+    /// Plane-Plane straight edge blend (`Cylinder` for fillet, `Plane` for chamfer).
+    PlanePlane {
+        f0: FaceId,
+        f1: FaceId,
+        n0: Vec3,
+        n1: Vec3,
+        convex: bool,
+        /// Unit edge direction from `start` to `end` of `edge`.
+        dir: Vec3,
+        /// Contact line origin & unit dir on `f0` (oriented along `dir`).
+        c0_orig: Vec3,
+        /// Contact line origin & unit dir on `f1` (oriented along `dir`).
+        c1_orig: Vec3,
+        /// For fillet: cylinder frame (`z` = `dir` or `-dir`, `origin` on axis) and radius.
+        cyl_center_origin: Vec3,
+        radius: f64,
+    },
+    /// Plane-Cylinder circular edge blend (`Torus` for fillet, `Cone` for chamfer).
+    PlaneCylinder {
+        f_plane: FaceId,
+        f_cyl: FaceId,
+        plane_n: Vec3, // outward normal of plane
+        cyl_frame: Frame3,
+        cyl_r: f64,
+        cyl_same_sense: bool,
+        convex: bool,
+        /// Arc midpoint angle and signed sweep in `cyl_frame` (orientation-independent!).
+        arc_mid_angle: f64,
+        arc_sweep: f64,
+        /// Contact circle on plane (radius `r_plane`, at `z = z_plane`)
+        r_plane: f64,
+        z_plane: f64,
+        /// Contact circle on cylinder (radius `cyl_r`, at `z = z_cyl`)
+        z_cyl: f64,
+        /// Torus frame (origin at `(cx, cy, z_cyl)`, z = plane_n aligned) & major/minor radii
+        torus_frame: Frame3,
+        torus_major: f64,
+        torus_minor: f64,
+        /// Outward normal sign for torus/cone surface
+        blend_same_sense: bool,
+    },
+}
+
+impl EdgeBlendGeom {
+    fn face_pair(&self) -> (FaceId, FaceId) {
+        match self {
+            Self::PlanePlane { f0, f1, .. } => (*f0, *f1),
+            Self::PlaneCylinder { f_plane, f_cyl, .. } => (*f_plane, *f_cyl),
+        }
+    }
+
+    fn is_convex(&self) -> bool {
+        match self {
+            Self::PlanePlane { convex, .. } | Self::PlaneCylinder { convex, .. } => *convex,
+        }
+    }
+
+    /// Return the exact contact curve on adjacent face `fid` as `(Curve3D, p_start_raw, p_end_raw)`
+    /// oriented along the original edge's `start -> end` direction!
+    fn contact_curve_on_face(&self, fid: FaceId, p_start: Vec3, p_end: Vec3) -> (Curve3D, f64, f64) {
+        match self {
+            Self::PlanePlane {
+                f0,
+                f1,
+                dir,
+                c0_orig,
+                c1_orig,
+                ..
+            } => {
+                let orig = if fid == *f0 {
+                    *c0_orig
+                } else {
+                    debug_assert_eq!(fid, *f1);
+                    *c1_orig
+                };
+                let t0 = (p_start - orig).dot(*dir);
+                let t1 = (p_end - orig).dot(*dir);
+                (Curve3D::Line { origin: orig, dir: *dir }, t0, t1)
+            }
+            Self::PlaneCylinder {
+                f_plane,
+                f_cyl,
+                cyl_frame,
+                cyl_r,
+                r_plane,
+                z_plane,
+                z_cyl,
+                arc_mid_angle,
+                arc_sweep,
+                ..
+            } => {
+                let (r, z) = if fid == *f_plane {
+                    (*r_plane, *z_plane)
+                } else {
+                    debug_assert_eq!(fid, *f_cyl);
+                    (*cyl_r, *z_cyl)
+                };
+                let cf = Frame3 {
+                    origin: cyl_frame.origin + cyl_frame.z * z,
+                    ..*cyl_frame
+                };
+                let c = Curve3D::Circle {
+                    frame: cf,
+                    radius: r,
+                };
+                let loc0 = cf.world_to_local(p_start);
+                let a0 = loc0.y.atan2(loc0.x);
+                let loc1 = cf.world_to_local(p_end);
+                let raw_a1 = loc1.y.atan2(loc1.x);
+                // Match exact signed sweep direction (`arc_sweep` > 0 CCW, < 0 CW in `cyl_frame`)
+                let mut delta = angle_diff(a0, raw_a1);
+                if (arc_sweep.abs() - std::f64::consts::PI).abs() < 1e-3 {
+                    // Semicircle: pick sign matching `arc_mid_angle`!
+                    let d_mid = angle_diff(a0, *arc_mid_angle);
+                    delta = if d_mid >= 0.0 {
+                        std::f64::consts::PI
+                    } else {
+                        -std::f64::consts::PI
+                    };
+                } else if (*arc_sweep > 0.0 && delta < 0.0) || (*arc_sweep < 0.0 && delta > 0.0) {
+                    delta = *arc_sweep;
+                }
+                (c, a0, a0 + delta)
+            }
+        }
+    }
+
+    /// Evaluate the exact raw contact point on face `fid` corresponding to original edge endpoint `v_pt`.
+    fn raw_contact_point(&self, fid: FaceId, v_pt: Vec3) -> Vec3 {
+        match self {
+            Self::PlanePlane {
+                f0,
+                dir,
+                c0_orig,
+                c1_orig,
+                ..
+            } => {
+                let orig = if fid == *f0 { *c0_orig } else { *c1_orig };
+                orig + *dir * (v_pt - orig).dot(*dir)
+            }
+            Self::PlaneCylinder {
+                f_plane,
+                cyl_frame,
+                cyl_r,
+                r_plane,
+                z_plane,
+                z_cyl,
+                ..
+            } => {
+                let loc = cyl_frame.world_to_local(v_pt);
+                let ang = loc.y.atan2(loc.x);
+                let (s, c) = ang.sin_cos();
+                let (r, z) = if fid == *f_plane {
+                    (*r_plane, *z_plane)
+                } else {
+                    (*cyl_r, *z_cyl)
+                };
+                cyl_frame.origin + (cyl_frame.x * c + cyl_frame.y * s) * r + cyl_frame.z * z
+            }
+        }
+    }
+
+    /// Evaluate the cross-section profile curve connecting `p_f0` (on first face) to `p_f1` (on second face)
+    /// at a given station along the edge!
+    fn section_curve(&self, kind: BlendKind, p_f0: Vec3, p_f1: Vec3) -> (Curve3D, f64, f64) {
+        if kind == BlendKind::Chamfer {
+            return Curve3D::line_through(p_f0, p_f1);
+        }
+        match self {
+            Self::PlanePlane {
+                dir,
+                cyl_center_origin,
+                radius,
+                ..
+            } => {
+                // Center of circular fillet arc lies on rolling-ball cylinder axis nearest p_f0
+                let t = (p_f0 - *cyl_center_origin).dot(*dir);
+                let center = *cyl_center_origin + *dir * t;
+                let x_ax = (p_f0 - center).normalize();
+                let r1 = (p_f1 - center).normalize();
+                let z_ax = x_ax.cross(r1).normalize();
+                let y_ax = z_ax.cross(x_ax).normalize();
+                let sweep = x_ax.angle_to(r1);
+                let c_frame = Frame3 {
+                    origin: center,
+                    x: x_ax,
+                    y: y_ax,
+                    z: z_ax,
+                };
+                (
+                    Curve3D::Circle {
+                        frame: c_frame,
+                        radius: *radius,
+                    },
+                    0.0,
+                    sweep,
+                )
+            }
+            Self::PlaneCylinder {
+                torus_frame,
+                torus_major,
+                torus_minor,
+                ..
+            } => {
+                // Meridional circle of the torus passing through p_f0 and p_f1!
+                let loc = torus_frame.world_to_local(p_f0);
+                let u = loc.y.atan2(loc.x);
+                let (su, cu) = u.sin_cos();
+                let rad = torus_frame.x * cu + torus_frame.y * su;
+                let center = torus_frame.origin + rad * (*torus_major);
+                let x_ax = (p_f0 - center).normalize();
+                let r1 = (p_f1 - center).normalize();
+                let z_ax = x_ax.cross(r1).normalize();
+                let y_ax = z_ax.cross(x_ax).normalize();
+                let sweep = x_ax.angle_to(r1);
+                let c_frame = Frame3 {
+                    origin: center,
+                    x: x_ax,
+                    y: y_ax,
+                    z: z_ax,
+                };
+                (
+                    Curve3D::Circle {
+                        frame: c_frame,
+                        radius: *torus_minor,
+                    },
+                    0.0,
+                    sweep,
+                )
+            }
+        }
+    }
+
+    /// Build the exact analytic `Surface` and `same_sense` for this blend face!
+    fn blend_surface(&self, kind: BlendKind) -> (Surface, bool) {
+        match self {
+            Self::PlanePlane {
+                n0,
+                n1,
+                convex,
+                dir,
+                c0_orig,
+                c1_orig,
+                cyl_center_origin,
+                radius,
+                ..
+            } => match kind {
+                BlendKind::Fillet => {
+                    let x_ax = (*c0_orig - *cyl_center_origin).normalize();
+                    let cyl_frame = Frame3::from_origin_z_x(*cyl_center_origin, *dir, x_ax);
+                    (
+                        Surface::Cylinder {
+                            frame: cyl_frame,
+                            radius: *radius,
+                        },
+                        *convex,
+                    )
+                }
+                BlendKind::Chamfer => {
+                    let normal = (*n0 + *n1).normalize();
+                    let pf = Frame3::from_origin_z_x(*c0_orig, normal, *dir);
+                    let _ = c1_orig;
+                    (Surface::Plane { frame: pf }, true)
+                }
+            },
+            Self::PlaneCylinder {
+                cyl_frame,
+                plane_n,
+                cyl_r,
+                r_plane,
+                z_plane,
+                z_cyl,
+                torus_frame,
+                torus_major,
+                torus_minor,
+                blend_same_sense,
+                cyl_same_sense,
+                ..
+            } => match kind {
+                BlendKind::Fillet => (
+                    Surface::Torus {
+                        frame: *torus_frame,
+                        major_radius: *torus_major,
+                        minor_radius: *torus_minor,
+                    },
+                    *blend_same_sense,
+                ),
+                BlendKind::Chamfer => {
+                    // Exact conical frustum connecting `(r_plane, z_plane)` and `(cyl_r, z_cyl)`!
+                    let (z_lo, r_lo, z_hi, r_hi) = if *z_cyl <= *z_plane {
+                        (*z_cyl, *cyl_r, *z_plane, *r_plane)
+                    } else {
+                        (*z_plane, *r_plane, *z_cyl, *cyl_r)
+                    };
+                    let dz = (z_hi - z_lo).max(1e-9);
+                    let semi_angle = (r_hi - r_lo).atan2(dz);
+                    let cf = Frame3 {
+                        origin: cyl_frame.origin + cyl_frame.z * z_lo,
+                        ..*cyl_frame
+                    };
+                    // Outward normal of Surface::Cone points radially outward (+cos(a)*r - sin(a)*z).
+                    // Check alignment with average of plane_n and cylinder outward radial normal!
+                    let mid_n = Surface::Cone {
+                        frame: cf,
+                        radius: r_lo,
+                        semi_angle,
+                    }
+                    .normal(0.0, 0.5 * dz / semi_angle.cos().max(1e-6));
+                    let cyl_out = if *cyl_same_sense {
+                        cyl_frame.x
+                    } else {
+                        -cyl_frame.x
+                    };
+                    let want = (*plane_n + cyl_out).normalize();
+                    (
+                        Surface::Cone {
+                            frame: cf,
+                            radius: r_lo,
+                            semi_angle,
+                        },
+                        mid_n.dot(want) > 0.0,
+                    )
+                }
+            },
+        }
+    }
+}
+
+/// Core analytic B-Rep fillet/chamfer engine.
+fn blend_edges(
+    brep: &BRep,
+    selected_edges: &[EdgeId],
+    size: f64,
+    kind: BlendKind,
+    name: &str,
+) -> Result<BRep, String> {
+    if selected_edges.is_empty() || size <= 1e-6 {
+        return Ok(brep.clone());
+    }
+
+    let sel_set: HashSet<EdgeId> = selected_edges.iter().copied().collect();
+
+    // 1. Analyze every selected edge and construct its exact analytic rolling-ball / chamfer geometry
+    let mut blends: HashMap<EdgeId, EdgeBlendGeom> = HashMap::new();
+    for &eid in selected_edges {
+        let geom = analyze_edge_blend(brep, eid, size, kind)?;
+        blends.insert(eid, geom);
+    }
+
+    // 2. Analyze every vertex touched by >= 1 selected edge to resolve exact trimmed endpoints
+    //    and any 3-edge corner blends (`SPHERICAL_SURFACE` / triangular `PLANE`)!
+    let mut vert_selected: HashMap<VertexId, Vec<EdgeId>> = HashMap::new();
+    for &eid in selected_edges {
+        let e = &brep.edges[eid.0];
+        vert_selected.entry(e.start).or_default().push(eid);
+        vert_selected.entry(e.end).or_default().push(eid);
+    }
+
+    // Map `(EdgeId, VertexId, FaceId) -> trimmed 3D contact point`
+    let mut contact_pts: HashMap<(EdgeId, VertexId, FaceId), Vec3> = HashMap::new();
+
+    // Also record corner patches at 3-selected-edge vertices (and sharp-corner miter arcs at 1-selected-edge vertices!)
+    struct CornerPatch {
+        vertex: VertexId,
+        faces: [FaceId; 3],
+        pts: [Vec3; 3], // p_i is the trimmed corner point on face_i (opposite edge between the other two faces!)
+        sphere_center: Vec3,
+        radius: f64,
+        convex: bool,
+    }
+    let mut corner_patches: Vec<CornerPatch> = Vec::new();
+
+    for (&vid, inc_sel) in &vert_selected {
+        let v_pt = brep.vertices[vid.0].point;
+        match inc_sel.len() {
+            1 => {
+                // Single selected edge terminating at a vertex (e.g. vertical corner of a box meeting top/bottom plane!)
+                let eid = inc_sel[0];
+                let bg = &blends[&eid];
+                let (f0, f1) = bg.face_pair();
+                // Find the 3rd (end-cap) face incident to `vid` that does NOT contain `eid`, if planar,
+                // intersect contact lines with that plane (handles slanted end caps too!).
+                let cap_plane = find_other_plane_at_vertex(brep, vid, f0, f1);
+                for fid in [f0, f1] {
+                    let pt = match (bg, cap_plane) {
+                        (
+                            EdgeBlendGeom::PlanePlane {
+                                dir,
+                                c0_orig,
+                                c1_orig,
+                                f0: bf0,
+                                ..
+                            },
+                            Some((cp_o, cp_n)),
+                        ) => {
+                            let orig = if fid == *bf0 { *c0_orig } else { *c1_orig };
+                            line_plane_intersect_3d(orig, *dir, cp_o, cp_n)
+                                .map(|(_, p)| p)
+                                .unwrap_or_else(|| bg.raw_contact_point(fid, v_pt))
+                        }
+                        _ => bg.raw_contact_point(fid, v_pt),
+                    };
+                    contact_pts.insert((eid, vid, fid), pt);
+                }
+            }
+            2 => {
+                // Two selected edges meeting at `vid` (e.g. a tangent line+arc corner on a rounded flange perimeter,
+                // OR 2 edges of a closed circular loop, OR 2 sharp edges of a top perimeter!).
+                let e_a = inc_sel[0];
+                let e_b = inc_sel[1];
+                let bg_a = &blends[&e_a];
+                let bg_b = &blends[&e_b];
+                let (fa0, fa1) = bg_a.face_pair();
+                let (fb0, fb1) = bg_b.face_pair();
+
+                // Find shared face (typically the top/bottom plane!) and the two distinct side faces
+                let shared_faces: Vec<FaceId> = [fa0, fa1]
+                    .into_iter()
+                    .filter(|&f| f == fb0 || f == fb1)
+                    .collect();
+
+                if shared_faces.len() == 2 {
+                    // Closed circular loop split into 2 half-circle edges sharing BOTH plane and cylinder!
+                    for fid in [fa0, fa1] {
+                        let p = bg_a.raw_contact_point(fid, v_pt);
+                        contact_pts.insert((e_a, vid, fid), p);
+                        contact_pts.insert((e_b, vid, fid), p);
+                    }
+                } else if shared_faces.len() == 1 {
+                    let f_shared = shared_faces[0];
+                    let f_a_other = if fa0 == f_shared { fa1 } else { fa0 };
+                    let f_b_other = if fb0 == f_shared { fb1 } else { fb0 };
+
+                    // Check if the two edges are G1 tangent at `vid` (e.g. straight top edge meeting rounded corner arc!)
+                    let pa_sh = bg_a.raw_contact_point(f_shared, v_pt);
+                    let pb_sh = bg_b.raw_contact_point(f_shared, v_pt);
+                    if pa_sh.distance(pb_sh) < 1e-3 {
+                        // G1 tangent junction! Both contact curves meet at the EXACT same point!
+                        let p_sh = pa_sh.lerp(pb_sh, 0.5);
+                        contact_pts.insert((e_a, vid, f_shared), p_sh);
+                        contact_pts.insert((e_b, vid, f_shared), p_sh);
+                        let p_side = bg_a
+                            .raw_contact_point(f_a_other, v_pt)
+                            .lerp(bg_b.raw_contact_point(f_b_other, v_pt), 0.5);
+                        contact_pts.insert((e_a, vid, f_a_other), p_side);
+                        contact_pts.insert((e_b, vid, f_b_other), p_side);
+                    } else {
+                        // Non-tangent sharp miter corner on `f_shared` (e.g. 2 adjacent top edges of a sharp box
+                        // while the vertical corner edge stays sharp!).
+                        // Intersect contact lines on `f_shared` to get the exact miter point `p_miter`!
+                        let p_miter = intersect_two_contact_lines_on_plane(bg_a, bg_b, f_shared)
+                            .unwrap_or_else(|| pa_sh.lerp(pb_sh, 0.5));
+                        contact_pts.insert((e_a, vid, f_shared), p_miter);
+                        contact_pts.insert((e_b, vid, f_shared), p_miter);
+
+                        // On the two side faces, intersect the vertical sharp edge with the blend offset!
+                        let p_a_side = bg_a.raw_contact_point(f_a_other, v_pt);
+                        let p_b_side = bg_b.raw_contact_point(f_b_other, v_pt);
+                        contact_pts.insert((e_a, vid, f_a_other), p_a_side);
+                        contact_pts.insert((e_b, vid, f_b_other), p_b_side);
+                    }
+                } else {
+                    for &eid in inc_sel {
+                        let bg = &blends[&eid];
+                        let (f0, f1) = bg.face_pair();
+                        contact_pts.insert((eid, vid, f0), bg.raw_contact_point(f0, v_pt));
+                        contact_pts.insert((eid, vid, f1), bg.raw_contact_point(f1, v_pt));
+                    }
+                }
+            }
+            3 => {
+                // 3-Edge Sharp Corner Vertex! Compute exact rolling-ball sphere center (distance `size`
+                // inward from all 3 incident planes!) -> exact `SPHERICAL_SURFACE` (Fillet) or triangular `PLANE` (Chamfer)!
+                let mut face_set: Vec<FaceId> = Vec::new();
+                for &eid in inc_sel {
+                    let (f0, f1) = blends[&eid].face_pair();
+                    if !face_set.contains(&f0) {
+                        face_set.push(f0);
+                    }
+                    if !face_set.contains(&f1) {
+                        face_set.push(f1);
+                    }
+                }
+                if face_set.len() == 3
+                    && inc_sel
+                        .iter()
+                        .all(|eid| matches!(blends[eid], EdgeBlendGeom::PlanePlane { .. }))
+                {
+                    let f = [face_set[0], face_set[1], face_set[2]];
+                    let convex = blends[&inc_sel[0]].is_convex();
+                    let sign = if convex { -1.0 } else { 1.0 };
+
+                    // Get 3 plane equations `n_i . x = d_i` shifted inward by `size`
+                    let mut planes = [(Vec3::ZERO, Vec3::Z); 3];
+                    for k in 0..3 {
+                        let face = &brep.faces[f[k].0];
+                        let (u, v, _) = face.surface.project(v_pt);
+                        let n = brep.face_normal(f[k], u, v);
+                        planes[k] = (v_pt + n * (sign * size), n);
+                    }
+                    // Intersect the 3 offset planes -> exact sphere center C!
+                    let center = intersect_three_planes(planes[0], planes[1], planes[2])
+                        .ok_or_else(|| "Degenerate 3-edge corner planes".to_string())?;
+
+                    // Project `center` perpendicularly onto each of the 3 original faces -> 3 exact corner contact points!
+                    let mut p_on_face = [Vec3::ZERO; 3];
+                    for k in 0..3 {
+                        let (_, n) = planes[k];
+                        // Foot of center on original plane passing through v_pt with normal n:
+                        let dist_to_plane = (v_pt - center).dot(n);
+                        p_on_face[k] = center + n * dist_to_plane;
+                    }
+
+                    // For Chamfer: contact point on face k is shifted by `size` along each edge rather than sphere projection,
+                    // wait: for orthogonal 90° corners, `dist = size` and sphere projection equals `(size, size)` setback!
+                    // For general angle chamfers, intersect offset planes at `size * cos(theta/2)` - for orthogonal corners they are identical!
+                    for &eid in inc_sel {
+                        let (ef0, ef1) = blends[&eid].face_pair();
+                        let k0 = f.iter().position(|&x| x == ef0).unwrap();
+                        let k1 = f.iter().position(|&x| x == ef1).unwrap();
+                        contact_pts.insert((eid, vid, ef0), p_on_face[k0]);
+                        contact_pts.insert((eid, vid, ef1), p_on_face[k1]);
+                    }
+
+                    corner_patches.push(CornerPatch {
+                        vertex: vid,
+                        faces: f,
+                        pts: p_on_face,
+                        sphere_center: center,
+                        radius: size,
+                        convex,
+                    });
+                } else {
+                    for &eid in inc_sel {
+                        let bg = &blends[&eid];
+                        let (f0, f1) = bg.face_pair();
+                        contact_pts.insert((eid, vid, f0), bg.raw_contact_point(f0, v_pt));
+                        contact_pts.insert((eid, vid, f1), bg.raw_contact_point(f1, v_pt));
+                    }
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "Vertex {} has {} selected edges (>3 not supported in single pass; chain in 2 passes)",
+                    vid.0,
+                    inc_sel.len()
+                ));
+            }
+        }
+    }
+
+    // 3. Reconstruct the complete B-Rep:
+    //    (a) Rebuild every original face with its trimmed boundary loops!
+    //    (b) Emit every analytic edge blend face (`Cylinder` / `Torus` / `Plane` / `Cone`)!
+    //    (c) Emit every 3-edge corner patch (`Sphere` / triangular `Plane`)!
+    let mut out = BRep::new();
+    let tol = 5e-4;
+    let mut out_faces: Vec<FaceId> = Vec::new();
+
+    let face_ids = if !brep.solids.is_empty() {
+        brep.solid_faces(SolidId(0))
+    } else {
+        (0..brep.faces.len()).map(FaceId).collect()
+    };
+
+    // Helper: emit a single edge segment into `out`, deduplicating vertices & oriented edges!
+    let emit_seg = |out: &mut BRep, p0: Vec3, p1: Vec3, curve: Curve3D, t0: f64, t1: f64| -> OE {
+        let v0 = out.add_vertex_dedup(p0, tol);
+        let v1 = out.add_vertex_dedup(p1, tol);
+        out.add_oriented_edge_dedup(v0, v1, curve, t0, t1, tol)
+    };
+
+    // (a) Rebuild every original face with trimmed edges + inserted corner trim arcs/lines!
+    for &fid in &face_ids {
+        let f = &brep.faces[fid.0];
+
+        let rebuild_loop = |out: &mut BRep, lid: LoopId, is_outer: bool| -> LoopId {
+            let lp = &brep.loops[lid.0];
+            let m = lp.edges.len();
+            let mut new_oes: Vec<OE> = Vec::new();
+
+            for i in 0..m {
+                let oe_cur = lp.edges[i];
+                let oe_next = lp.edges[(i + 1) % m];
+                let v_start = brep.oriented_edge_start(oe_cur);
+                let v_end = brep.oriented_edge_end(oe_cur);
+
+                // Emit trimmed version of `oe_cur` on face `fid`
+                if let Some(bg) = blends.get(&oe_cur.edge) {
+                    let p0 = contact_pts[&(oe_cur.edge, v_start, fid)];
+                    let p1 = contact_pts[&(oe_cur.edge, v_end, fid)];
+                    if p0.distance(p1) > tol {
+                        let e_orig = &brep.edges[oe_cur.edge.0];
+                        let (p_orig_s, p_orig_e) = if oe_cur.forward {
+                            (p0, p1)
+                        } else {
+                            (p1, p0)
+                        };
+                        let (curve, ts, te) = bg.contact_curve_on_face(fid, p_orig_s, p_orig_e);
+                        let (t_a, t_b) = if oe_cur.forward { (ts, te) } else { (te, ts) };
+                        let _ = e_orig;
+                        new_oes.push(emit_seg(out, p0, p1, curve, t_a, t_b));
+                    }
+                } else {
+                    // Unselected edge: endpoints may have been pulled back if incident to a selected edge!
+                    let p0 = find_pulled_vertex_on_face_edge(
+                        brep,
+                        fid,
+                        v_start,
+                        oe_cur.edge,
+                        &sel_set,
+                        &blends,
+                        &contact_pts,
+                    );
+                    let p1 = find_pulled_vertex_on_face_edge(
+                        brep,
+                        fid,
+                        v_end,
+                        oe_cur.edge,
+                        &sel_set,
+                        &blends,
+                        &contact_pts,
+                    );
+                    if p0.distance(p1) > tol {
+                        let e = &brep.edges[oe_cur.edge.0];
+                        let (ta, tb) = if oe_cur.forward {
+                            (
+                                e.curve.param_of_point(p0, e.t_start, e.t_end),
+                                e.curve.param_of_point(p1, e.t_start, e.t_end),
+                            )
+                        } else {
+                            (
+                                e.curve.param_of_point(p0, e.t_end, e.t_start),
+                                e.curve.param_of_point(p1, e.t_end, e.t_start),
+                            )
+                        };
+                        new_oes.push(emit_seg(out, p0, p1, e.curve.clone(), ta, tb));
+                    }
+                }
+
+                // Check junction vertex `v_end` between `oe_cur` and `oe_next` on face `fid`:
+                // If an edge perpendicular/transverse to `fid` entering `v_end` was selected (1-selected-edge end cap!),
+                // we must insert the exact circular fillet arc / chamfer line bridging the gap across `v_end`!
+                if !sel_set.contains(&oe_cur.edge) && !sel_set.contains(&oe_next.edge) {
+                    if let Some(inc) = vert_selected.get(&v_end) {
+                        if inc.len() == 1 {
+                            let sel_e = inc[0];
+                            let bg = &blends[&sel_e];
+                            let (bf0, bf1) = bg.face_pair();
+                            // Determine which face (`bf0` vs `bf1`) `oe_cur` lies on and which `oe_next` lies on!
+                            let p_from = find_pulled_vertex_on_face_edge(
+                                brep,
+                                fid,
+                                v_end,
+                                oe_cur.edge,
+                                &sel_set,
+                                &blends,
+                                &contact_pts,
+                            );
+                            let p_to = find_pulled_vertex_on_face_edge(
+                                brep,
+                                fid,
+                                v_end,
+                                oe_next.edge,
+                                &sel_set,
+                                &blends,
+                                &contact_pts,
+                            );
+                            if p_from.distance(p_to) > tol {
+                                let _ = (bf0, bf1);
+                                let (sec_c, st0, st1) = bg.section_curve(kind, p_from, p_to);
+                                new_oes.push(emit_seg(out, p_from, p_to, sec_c, st0, st1));
+                            }
+                        }
+                    }
+                }
+            }
+
+            out.add_loop(new_oes, is_outer)
+        };
+
+        let new_outer = rebuild_loop(&mut out, f.outer_loop, true);
+        let new_inners: Vec<LoopId> = f
+            .inner_loops
+            .iter()
+            .map(|&il| rebuild_loop(&mut out, il, false))
+            .collect();
+
+        let nfid = out.add_face(
+            f.surface.clone(),
+            new_outer,
+            new_inners,
+            f.same_sense,
+            f.feature.clone(),
+        );
+        out_faces.push(nfid);
+    }
+
+    // (b) Emit every exact analytic edge blend face (`Cylinder`, `Torus`, `Plane`, `Cone`)!
+    let role_tag = if kind == BlendKind::Fillet {
+        "fillet"
+    } else {
+        "chamfer"
+    };
+    for &eid in selected_edges {
+        let bg = &blends[&eid];
+        let e_orig = &brep.edges[eid.0];
+        let (f0, f1) = bg.face_pair();
+        let vs = e_orig.start;
+        let ve = e_orig.end;
+
+        // Check orientation of `eid` in `f0` so we orient the blend face loop strictly opposite to `f0` and `f1`!
+        let inc = brep.edge_incident_faces(eid);
+        let f0_uses_fwd = inc
+            .iter()
+            .find(|&&(fi, _)| fi == f0)
+            .map(|&(_, fwd)| fwd)
+            .unwrap_or(true);
+
+        // If `f0` traverses `eid` forward (`vs -> ve`), then the blend face MUST traverse `c0` REVERSED (`ve -> vs`)
+        // and `c1` FORWARD (`vs -> ve`) so half-edge orientations pair opposite!
+        let p_s0 = contact_pts[&(eid, vs, f0)];
+        let p_e0 = contact_pts[&(eid, ve, f0)];
+        let p_s1 = contact_pts[&(eid, vs, f1)];
+        let p_e1 = contact_pts[&(eid, ve, f1)];
+
+        let (c0_curve, c0_ts, c0_te) = bg.contact_curve_on_face(f0, p_s0, p_e0);
+        let (c1_curve, c1_ts, c1_te) = bg.contact_curve_on_face(f1, p_s1, p_e1);
+        let (sec_s_curve, ss_t0, ss_t1) = bg.section_curve(kind, p_s0, p_s1);
+        let (sec_e_curve, se_t0, se_t1) = bg.section_curve(kind, p_e1, p_e0);
+
+        let loop_oes = if f0_uses_fwd {
+            // Walk: p_e0 -> p_s0 (c0 rev), p_s0 -> p_s1 (sec_s), p_s1 -> p_e1 (c1 fwd), p_e1 -> p_e0 (sec_e)
+            vec![
+                emit_seg(&mut out, p_e0, p_s0, c0_curve, c0_te, c0_ts),
+                emit_seg(&mut out, p_s0, p_s1, sec_s_curve, ss_t0, ss_t1),
+                emit_seg(&mut out, p_s1, p_e1, c1_curve, c1_ts, c1_te),
+                emit_seg(&mut out, p_e1, p_e0, sec_e_curve, se_t0, se_t1),
+            ]
+        } else {
+            // Walk: p_s0 -> p_e0 (c0 fwd), p_e0 -> p_e1 (sec_e rev), p_e1 -> p_s1 (c1 rev), p_s1 -> p_s0 (sec_s rev)
+            let (sec_e_fwd, sef0, sef1) = bg.section_curve(kind, p_e0, p_e1);
+            let (sec_s_rev, ssr0, ssr1) = bg.section_curve(kind, p_s1, p_s0);
+            vec![
+                emit_seg(&mut out, p_s0, p_e0, c0_curve, c0_ts, c0_te),
+                emit_seg(&mut out, p_e0, p_e1, sec_e_fwd, sef0, sef1),
+                emit_seg(&mut out, p_e1, p_s1, c1_curve, c1_te, c1_ts),
+                emit_seg(&mut out, p_s1, p_s0, sec_s_rev, ssr0, ssr1),
+            ]
+        };
+
+        let (surf, same_sense) = bg.blend_surface(kind);
+        let lp = out.add_loop(loop_oes, true);
+        let bfid = out.add_face(surf, lp, vec![], same_sense, FeatureTag::new(name, role_tag));
+        out_faces.push(bfid);
+    }
+
+    // (c) Emit exact 3-edge corner patches (`SPHERICAL_SURFACE` for fillet, triangular `PLANE` for chamfer)!
+    for cp in &corner_patches {
+        let _ = cp.vertex;
+        // Order `[p0, p1, p2]` CCW when viewed from outside the corner!
+        let mut p = cp.pts;
+        let out_dir = if cp.convex {
+            (p[0] + p[1] + p[2]) / 3.0 - cp.sphere_center
+        } else {
+            cp.sphere_center - (p[0] + p[1] + p[2]) / 3.0
+        };
+        let tri_n = (p[1] - p[0]).cross(p[2] - p[0]);
+        if tri_n.dot(out_dir) < 0.0 {
+            p.swap(1, 2);
+        }
+
+        let (surf, same_sense, oes) = match kind {
+            BlendKind::Chamfer => {
+                let x = (p[1] - p[0]).normalize();
+                let z = (p[1] - p[0]).cross(p[2] - p[0]).normalize();
+                let pf = Frame3::from_origin_z_x(p[0], z, x);
+                let (c0, t00, t01) = Curve3D::line_through(p[0], p[1]);
+                let (c1, t10, t11) = Curve3D::line_through(p[1], p[2]);
+                let (c2, t20, t21) = Curve3D::line_through(p[2], p[0]);
+                let oes = vec![
+                    emit_seg(&mut out, p[0], p[1], c0, t00, t01),
+                    emit_seg(&mut out, p[1], p[2], c1, t10, t11),
+                    emit_seg(&mut out, p[2], p[0], c2, t20, t21),
+                ];
+                (Surface::Plane { frame: pf }, true, oes)
+            }
+            BlendKind::Fillet => {
+                // Orient sphere frame so the spherical triangle sits comfortably near the equator
+                // (avoiding both poles v = ±PI/2 completely!!).
+                let eq_dir = ((p[0] + p[1] + p[2]) / 3.0 - cp.sphere_center).normalize();
+                let pole_dir = eq_dir.any_orthogonal();
+                let sf = Frame3::from_origin_z_x(cp.sphere_center, pole_dir, eq_dir);
+
+                // 3 great-circle arcs on the sphere connecting p[0]->p[1]->p[2]->p[0]
+                let mut make_arc = |a: Vec3, b_pt: Vec3| -> OE {
+                    let x_ax = (a - cp.sphere_center).normalize();
+                    let r1 = (b_pt - cp.sphere_center).normalize();
+                    let z_ax = x_ax.cross(r1).normalize();
+                    let y_ax = z_ax.cross(x_ax).normalize();
+                    let sweep = x_ax.angle_to(r1);
+                    let cf = Frame3 {
+                        origin: cp.sphere_center,
+                        x: x_ax,
+                        y: y_ax,
+                        z: z_ax,
+                    };
+                    emit_seg(
+                        &mut out,
+                        a,
+                        b_pt,
+                        Curve3D::Circle {
+                            frame: cf,
+                            radius: cp.radius,
+                        },
+                        0.0,
+                        sweep,
+                    )
+                };
+                let oes = vec![
+                    make_arc(p[0], p[1]),
+                    make_arc(p[1], p[2]),
+                    make_arc(p[2], p[0]),
+                ];
+                (
+                    Surface::Sphere {
+                        frame: sf,
+                        radius: cp.radius,
+                    },
+                    cp.convex,
+                    oes,
+                )
+            }
+        };
+
+        let _ = cp.faces;
+        let lp = out.add_loop(oes, true);
+        let cfid = out.add_face(
+            surf,
+            lp,
+            vec![],
+            same_sense,
+            FeatureTag::new(name, "corner_blend"),
+        );
+        out_faces.push(cfid);
+    }
+
+    let sh = out.add_shell(out_faces, true);
+    out.add_solid(sh, name);
+    Ok(out)
+}
+
+/// Analyze a single B-Rep edge and build its exact analytic blend geometry.
+fn analyze_edge_blend(
+    brep: &BRep,
+    eid: EdgeId,
+    size: f64,
+    kind: BlendKind,
+) -> Result<EdgeBlendGeom, String> {
+    let inc = brep.edge_incident_faces(eid);
+    if inc.len() != 2 {
+        return Err(format!("Edge {} is not manifold (incident to {} faces)", eid.0, inc.len()));
+    }
+    let (f0, fwd0) = inc[0];
+    let (f1, _) = inc[1];
+    let e = &brep.edges[eid.0];
+    let mid = e.midpoint();
+
+    let (u0, v0, _) = brep.faces[f0.0].surface.project(mid);
+    let (u1, v1, _) = brep.faces[f1.0].surface.project(mid);
+    let n0 = brep.face_normal(f0, u0, v0);
+    let n1 = brep.face_normal(f1, u1, v1);
+
+    let t_e = if fwd0 { e.mid_tangent() } else { -e.mid_tangent() };
+    let convex = n0.cross(n1).dot(t_e) > 0.0;
+    let dihedral = n0.angle_to(n1);
+    if dihedral < 1e-3 || (std::f64::consts::PI - dihedral).abs() < 1e-3 {
+        return Err(format!("Edge {} is smooth/degenerate (dihedral {:.3} rad)", eid.0, dihedral));
+    }
+
+    match (&brep.faces[f0.0].surface, &brep.faces[f1.0].surface) {
+        (Surface::Plane { .. }, Surface::Plane { .. }) => {
+            let p_start = brep.vertices[e.start.0].point;
+            let p_end = brep.vertices[e.end.0].point;
+            let dir = (p_end - p_start).normalize();
+
+            // Inward tangent along f0 perpendicular to edge, pointing into f0's interior!
+            // If f0 traverses edge `start->end` forward, interior of f0 is to the LEFT of `dir` when viewed from `n0`: `n0 x dir`!
+            let in0 = if fwd0 { n0.cross(dir) } else { dir.cross(n0) }.normalize();
+            let in1 = if fwd0 { dir.cross(n1) } else { n1.cross(dir) }.normalize();
+
+            // For Fillet: offset along each plane = `r * tan(dihedral / 2)`.
+            // For Chamfer: offset along each plane = `size` directly!
+            let offset = match kind {
+                BlendKind::Fillet => size * (0.5 * dihedral).tan(),
+                BlendKind::Chamfer => size,
+            };
+
+            let c0_orig = p_start + in0 * offset;
+            let c1_orig = p_start + in1 * offset;
+            let cyl_center_origin = if convex {
+                c0_orig - n0 * size
+            } else {
+                c0_orig + n0 * size
+            };
+
+            Ok(EdgeBlendGeom::PlanePlane {
+                f0,
+                f1,
+                n0,
+                n1,
+                convex,
+                dir,
+                c0_orig,
+                c1_orig,
+                cyl_center_origin,
+                radius: size,
+            })
+        }
+
+        (
+            Surface::Plane { frame: pf },
+            Surface::Cylinder {
+                frame: cf,
+                radius: cyl_r,
+            },
+        ) => build_plane_cyl_blend(brep, eid, f0, *pf, n0, f1, *cf, *cyl_r, convex, size),
+
+        (
+            Surface::Cylinder {
+                frame: cf,
+                radius: cyl_r,
+            },
+            Surface::Plane { frame: pf },
+        ) => build_plane_cyl_blend(brep, eid, f1, *pf, n1, f0, *cf, *cyl_r, convex, size),
+
+        (s0, s1) => Err(format!(
+            "Analytic blend between {:?} and {:?} on edge {} not yet supported directly",
+            s0.kind(),
+            s1.kind(),
+            eid.0
+        )),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_plane_cyl_blend(
+    brep: &BRep,
+    eid: EdgeId,
+    f_plane: FaceId,
+    plane_frame: Frame3,
+    plane_n: Vec3,
+    f_cyl: FaceId,
+    cyl_frame: Frame3,
+    cyl_r: f64,
+    convex: bool,
+    size: f64,
+) -> Result<EdgeBlendGeom, String> {
+    if plane_n.cross(cyl_frame.z).norm() > 1e-4 {
+        return Err(format!("Oblique plane-cylinder fillet on edge {} unsupported", eid.0));
+    }
+    let e = &brep.edges[eid.0];
+    let cyl_same_sense = brep.faces[f_cyl.0].same_sense;
+    let p_edge = e.midpoint();
+    let z_plane = cyl_frame.world_to_local(p_edge).z;
+
+    // Plane normal direction along `cyl_frame.z` (`+1` if top face, `-1` if bottom face)
+    let pz_sign = if plane_n.dot(cyl_frame.z) >= 0.0 { 1.0 } else { -1.0 };
+
+    // Determine radial direction of plane interior relative to cylinder wall:
+    // - Convex outer cylinder (`cyl_same_sense = true`, convex = true): plane is INSIDE cylinder (r_plane = R - size), cyl retreats along -plane_n (z_cyl = z_plane - pz_sign * size)!
+    // - Convex inner hole (`cyl_same_sense = false`, convex = true): plane is OUTSIDE hole (r_plane = R + size), cyl retreats along -plane_n!
+    // - Concave outer boss base (`cyl_same_sense = true`, convex = false): plane is OUTSIDE boss (r_plane = R + size), cyl retreats along +plane_n (z_cyl = z_plane + pz_sign * size)!
+    // - Concave inner pocket floor (`cyl_same_sense = false`, convex = false): plane is INSIDE hole (r_plane = R - size), cyl retreats along +plane_n!
+    let r_plane = match (cyl_same_sense, convex) {
+        (true, true) => cyl_r - size,
+        (false, true) => cyl_r + size,
+        (true, false) => cyl_r + size,
+        (false, false) => cyl_r - size,
+    };
+    if r_plane <= 1e-4 {
+        return Err(format!(
+            "Fillet/chamfer size {:.2} mm exceeds cylinder radius {:.2} mm on edge {}",
+            size, cyl_r, eid.0
+        ));
+    }
+    let z_cyl = if convex {
+        z_plane - pz_sign * size
+    } else {
+        z_plane + pz_sign * size
+    };
+
+    let torus_frame = Frame3 {
+        origin: cyl_frame.origin + cyl_frame.z * z_cyl,
+        ..cyl_frame
+    };
+    let torus_major = r_plane;
+    let torus_minor = size;
+
+    // Verify exact outward normal sense of `Surface::Torus` at the midpoint of the fillet!
+    // Torus center circle has radius `r_plane` at `z_cyl`.
+    // For outer convex (`r_plane = R - r`), tube sits at v in [0, PI/2] (positive radial + positive z) -> Torus normal points OUTWARD (`same_sense = true`)!
+    // For inner hole convex (`r_plane = R + r`), tube sits at v in [PI/2, PI] (negative radial + positive z) -> Torus normal points INWARD toward hole (same_sense = true)!
+    // Wait: let's compute the exact midpoint of the blend arc and compare `torus.normal` against desired outward normal `plane_n + cyl_out`!
+    let mid_loc = torus_frame.world_to_local(p_edge);
+    let u_mid = mid_loc.y.atan2(mid_loc.x);
+    let (su, cu) = u_mid.sin_cos();
+    let rad_dir = torus_frame.x * cu + torus_frame.y * su;
+    let cyl_out = if cyl_same_sense { rad_dir } else { -rad_dir };
+    let desired_out = (plane_n + cyl_out).normalize();
+    let torus_surf = Surface::Torus {
+        frame: torus_frame,
+        major_radius: torus_major,
+        minor_radius: torus_minor,
+    };
+    // Blend midpoint lies at `center_circle + r * (desired_out or -desired_out)`!
+    let sign_center = if convex { 1.0 } else { -1.0 };
+    let arc_mid = torus_frame.origin + rad_dir * torus_major + desired_out * (sign_center * size);
+    let (tu, tv, _) = torus_surf.project(arc_mid);
+    let tor_n = torus_surf.normal(tu, tv);
+    let blend_same_sense = tor_n.dot(desired_out) > 0.0;
+
+    let p0_loc = cyl_frame.world_to_local(brep.vertices[e.start.0].point);
+    let p1_loc = cyl_frame.world_to_local(brep.vertices[e.end.0].point);
+    let pm_loc = cyl_frame.world_to_local(p_edge);
+    let a0 = p0_loc.y.atan2(p0_loc.x);
+    let am = pm_loc.y.atan2(pm_loc.x);
+    let a1 = p1_loc.y.atan2(p1_loc.x);
+    let arc_sweep = angle_diff(a0, am) + angle_diff(am, a1);
+
+    let _ = plane_frame;
+    Ok(EdgeBlendGeom::PlaneCylinder {
+        f_plane,
+        f_cyl,
+        plane_n,
+        cyl_frame,
+        cyl_r,
+        cyl_same_sense,
+        convex,
+        arc_mid_angle: am,
+        arc_sweep,
+        r_plane,
+        z_plane,
+        z_cyl,
+        torus_frame,
+        torus_major,
+        torus_minor,
+        blend_same_sense,
+    })
+}
+
+fn find_other_plane_at_vertex(
+    brep: &BRep,
+    vid: VertexId,
+    f0: FaceId,
+    f1: FaceId,
+) -> Option<(Vec3, Vec3)> {
+    for (fi, f) in brep.faces.iter().enumerate() {
+        let fid = FaceId(fi);
+        if fid == f0 || fid == f1 {
+            continue;
+        }
+        let touches = brep.face_oriented_edges(fid).iter().any(|oe| {
+            let e = &brep.edges[oe.edge.0];
+            e.start == vid || e.end == vid
+        });
+        if touches {
+            if let Surface::Plane { frame } = f.surface {
+                return Some((frame.origin, frame.z));
+            }
+        }
+    }
+    None
+}
+
+fn intersect_two_contact_lines_on_plane(
+    a: &EdgeBlendGeom,
+    b: &EdgeBlendGeom,
+    shared_face: FaceId,
+) -> Option<Vec3> {
+    if let (
+        EdgeBlendGeom::PlanePlane {
+            f0: af0,
+            dir: ad,
+            c0_orig: ac0,
+            c1_orig: ac1,
+            ..
+        },
+        EdgeBlendGeom::PlanePlane {
+            f0: bf0,
+            dir: bd,
+            c0_orig: bc0,
+            c1_orig: bc1,
+            ..
+        },
+    ) = (a, b)
+    {
+        let ao = if shared_face == *af0 { *ac0 } else { *ac1 };
+        let bo = if shared_face == *bf0 { *bc0 } else { *bc1 };
+        let w = ao - bo;
+        let aa = ad.dot(*ad);
+        let ab = ad.dot(*bd);
+        let bb = bd.dot(*bd);
+        let da = ad.dot(w);
+        let db = bd.dot(w);
+        let denom = aa * bb - ab * ab;
+        if denom.abs() > 1e-10 {
+            let t = (ab * db - bb * da) / denom;
+            return Some(ao + *ad * t);
+        }
+    }
+    None
+}
+
+fn intersect_three_planes(
+    p0: (Vec3, Vec3),
+    p1: (Vec3, Vec3),
+    p2: (Vec3, Vec3),
+) -> Option<Vec3> {
+    let (lo, ld) = plane_plane_intersect_3d(p0.0, p0.1, p1.0, p1.1)?;
+    line_plane_intersect_3d(lo, ld, p2.0, p2.1).map(|(_, pt)| pt)
+}
+
+/// Given an unselected edge `unselected_edge` on face `fid` meeting vertex `vid`, find where `vid`
+/// moved if another edge meeting `vid` (and sharing the OTHER face incident to `unselected_edge`) was blended!
+fn find_pulled_vertex_on_face_edge(
+    brep: &BRep,
+    fid: FaceId,
+    vid: VertexId,
+    unselected_edge: EdgeId,
+    sel_set: &HashSet<EdgeId>,
+    blends: &HashMap<EdgeId, EdgeBlendGeom>,
+    contact_pts: &HashMap<(EdgeId, VertexId, FaceId), Vec3>,
+) -> Vec3 {
+    // Case 1: A selected edge incident to `vid` borders `fid` itself (e.g., side face meeting its filleted corner!)
+    for &se in sel_set {
+        let e = &brep.edges[se.0];
+        if e.start != vid && e.end != vid {
+            continue;
+        }
+        let (bf0, bf1) = blends[&se].face_pair();
+        if bf0 == fid || bf1 == fid {
+            if let Some(&pt) = contact_pts.get(&(se, vid, fid)) {
+                return pt;
+            }
+        }
+    }
+
+    // Case 2: `fid` is an end-cap face not adjacent to the selected edge, while `unselected_edge`'s
+    // OTHER adjacent face borders a selected edge incident to `vid`!
+    let inc = brep.edge_incident_faces(unselected_edge);
+    let other_face = inc.iter().find(|&&(f, _)| f != fid).map(|&(f, _)| f);
+    if let Some(of) = other_face {
+        for &se in sel_set {
+            let e = &brep.edges[se.0];
+            if e.start != vid && e.end != vid {
+                continue;
+            }
+            let (bf0, bf1) = blends[&se].face_pair();
+            if bf0 == of || bf1 == of {
+                if let Some(&pt) = contact_pts.get(&(se, vid, of)) {
+                    return pt;
+                }
+            }
+        }
+    }
+    brep.vertices[vid.0].point
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::boolean::{subtract, union};
+    use crate::primitives::{make_box, make_cylinder};
+    use crate::select::{EdgeQuery, EdgeSelector};
+    use kyrn_geom::SurfaceKind;
+    use std::f64::consts::PI;
+
+    #[test]
+    fn test_fillet_box_vertical_edges_then_top_perimeter_cyl_plus_torus() {
+        let bx = make_box(Frame3::WORLD, 80.0, 60.0, 20.0, true);
+
+        // Pass 1: Fillet the 4 vertical edges with R=8 -> exact CYLINDRICAL_SURFACE corners!
+        let v_edges = EdgeSelector::select(
+            &bx,
+            Some(SolidId(0)),
+            &EdgeQuery {
+                parallel: Some(Vec3::Z),
+                sharp_only: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(v_edges.len(), 4);
+        let rounded = fillet_edges(&bx, &v_edges, 8.0, "rounded_block").unwrap();
+        let rep1 = rounded.validate(Some(SolidId(0)));
+        assert!(rep1.valid, "Vertical fillet invalid: {:?}", rep1.issues);
+
+        let exp_v1 = (80.0 * 60.0 - (4.0 - PI) * 64.0) * 20.0;
+        let mp1 = rounded.mass_properties(Some(SolidId(0)));
+        assert!((mp1.volume - exp_v1).abs() / exp_v1 < 1e-5);
+
+        // Pass 2: Fillet entire top perimeter (4 lines + 4 arcs) with r=2 -> exact CYLINDER + TORUS chain!
+        let top_edges = EdgeSelector::select(
+            &rounded,
+            Some(SolidId(0)),
+            &EdgeQuery {
+                on_face: Some("top".to_string()),
+                outer: Some(true),
+                sharp_only: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(top_edges.len(), 8);
+        let filleted = fillet_edges(&rounded, &top_edges, 2.0, "double_filleted").unwrap();
+        let rep2 = filleted.validate(Some(SolidId(0)));
+        assert!(rep2.valid, "Top perimeter cyl+torus fillet invalid: {:?}", rep2.issues);
+
+        let n_torus = filleted
+            .faces
+            .iter()
+            .filter(|f| f.surface.kind() == SurfaceKind::Torus)
+            .count();
+        let n_cyl = filleted
+            .faces
+            .iter()
+            .filter(|f| f.surface.kind() == SurfaceKind::Cylinder)
+            .count();
+        assert_eq!(n_torus, 4); // 4 exact quarter-torus corners!
+        assert_eq!(n_cyl, 8); // 4 vertical corners + 4 top horizontal fillets!
+    }
+
+    #[test]
+    fn test_fillet_all_12_box_edges_exact_spheres_and_chamfer_12() {
+        let bx = make_box(Frame3::WORLD, 40.0, 40.0, 40.0, true);
+        let all_edges: Vec<EdgeId> = (0..bx.edges.len()).map(EdgeId).collect();
+
+        // Fillet ALL 12 edges with r=5 -> 6 planes + 12 cylinders + 8 exact spherical corners!
+        let die = fillet_edges(&bx, &all_edges, 5.0, "rounded_cube").unwrap();
+        let rep = die.validate(Some(SolidId(0)));
+        assert!(rep.valid, "12-edge spherical fillet invalid: {:?}", rep.issues);
+        assert_eq!(rep.faces, 26); // 6 + 12 + 8!
+
+        // Exact analytical volume of rounded cube (L=40, R=5, inner box s=30):
+        // V = s^3 + 6*s^2*R + 3*PI*s*R^2 + (4/3)*PI*R^3
+        let s = 30.0_f64;
+        let r = 5.0_f64;
+        let exp_vol = s.powi(3) + 6.0 * s * s * r + 3.0 * PI * s * r * r + (4.0 / 3.0) * PI * r.powi(3);
+        let mp = die.mass_properties(Some(SolidId(0)));
+        let err = (mp.volume - exp_vol).abs() / exp_vol;
+        assert!(err < 1e-4, "rounded cube vol err {}: got {}, exp {}", err, mp.volume, exp_vol);
+
+        // Chamfer ALL 12 edges with d=4 -> 26 planar faces!
+        let ch = chamfer_edges(&bx, &all_edges, 4.0, "chamfered_cube").unwrap();
+        let rch = ch.validate(Some(SolidId(0)));
+        assert!(rch.valid, "12-edge chamfer invalid: {:?}", rch.issues);
+        assert_eq!(rch.faces, 26);
+    }
+
+    #[test]
+    fn test_cylinder_rim_fillet_chamfer_and_concave_boss_fillet() {
+        // 1. Cylinder top rim convex torus fillet + bottom rim conical chamfer
+        let cyl = make_cylinder(Frame3::WORLD, 20.0, 30.0, false);
+        let top_rim = EdgeSelector::select(
+            &cyl,
+            Some(SolidId(0)),
+            &EdgeQuery {
+                on_face: Some("top".to_string()),
+                sharp_only: true,
+                ..Default::default()
+            },
+        );
+        let f1 = fillet_edges(&cyl, &top_rim, 3.0, "cyl_fillet").unwrap();
+        let r1 = f1.validate(Some(SolidId(0)));
+        assert!(r1.valid, "Cylinder torus fillet invalid: {:?}", r1.issues);
+
+        let bot_rim = EdgeSelector::select(
+            &f1,
+            Some(SolidId(0)),
+            &EdgeQuery {
+                on_face: Some("bottom".to_string()),
+                sharp_only: true,
+                ..Default::default()
+            },
+        );
+        let f2 = chamfer_edges(&f1, &bot_rim, 2.0, "cyl_fillet_chamfer").unwrap();
+        let r2 = f2.validate(Some(SolidId(0)));
+        assert!(r2.valid, "Cylinder conical chamfer invalid: {:?}", r2.issues);
+
+        // 2. Concave boss-to-base torus fillet on a flanged boss!
+        let base = make_box(Frame3::WORLD, 80.0, 80.0, 10.0, false);
+        let boss = make_cylinder(
+            Frame3::from_origin_normal(Vec3::new(40.0, 40.0, 10.0), Vec3::Z),
+            18.0,
+            20.0,
+            false,
+        );
+        let flanged = union(&base, &boss, "flanged_boss");
+        let concave_neck = EdgeSelector::select(
+            &flanged,
+            Some(SolidId(0)),
+            &EdgeQuery {
+                kind: Some("circle".to_string()),
+                convex: Some(false),
+                sharp_only: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(concave_neck.len(), 2);
+        let with_neck_fillet = fillet_edges(&flanged, &concave_neck, 3.0, "neck_fillet").unwrap();
+        let rn = with_neck_fillet.validate(Some(SolidId(0)));
+        assert!(rn.valid, "Concave boss-base torus fillet invalid: {:?}", rn.issues);
+
+        // 3. Through-hole top chamfer!
+        let bore = make_cylinder(
+            Frame3::from_origin_normal(Vec3::new(40.0, 40.0, -5.0), Vec3::Z),
+            8.0,
+            40.0,
+            false,
+        );
+        let bored = subtract(&with_neck_fillet, &bore, "bored_flange");
+        let top_hole_rim = EdgeSelector::select(
+            &bored,
+            Some(SolidId(0)),
+            &EdgeQuery {
+                z_eq: Some(30.0),
+                kind: Some("circle".to_string()),
+                radius_eq: Some(8.0),
+                sharp_only: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(top_hole_rim.len(), 2);
+        let chamfered_bore = chamfer_edges(&bored, &top_hole_rim, 1.5, "bore_chamfer").unwrap();
+        let rcb = chamfered_bore.validate(Some(SolidId(0)));
+        assert!(rcb.valid, "Bore top chamfer invalid: {:?}", rcb.issues);
+    }
+}

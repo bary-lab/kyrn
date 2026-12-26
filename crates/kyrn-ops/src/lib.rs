@@ -4,6 +4,8 @@
 
 pub mod boolean;
 pub mod extrude;
+pub mod features;
+pub mod fillet;
 pub mod primitives;
 pub mod revolve;
 pub mod select;
@@ -12,6 +14,11 @@ pub mod sweep_loft;
 
 pub use boolean::{boolean_op, intersect, subtract, union, BoolOp};
 pub use extrude::{extrude_profile, ExtrudeOptions};
+pub use features::{
+    add_hole, make_hole_tool, mirror_solid, pattern_circular_subtract, pattern_circular_union,
+    pattern_linear_subtract, pattern_linear_union, shell_solid, HoleSpec,
+};
+pub use fillet::{chamfer_edges, fillet_edges, BlendKind};
 pub use primitives::{make_box, make_cone, make_cylinder, make_sphere, make_torus};
 pub use revolve::{revolve_profile, RevolveOptions};
 pub use select::{EdgeQuery, EdgeSelector, FaceQuery, FaceSelector};

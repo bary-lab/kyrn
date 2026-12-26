@@ -558,7 +558,7 @@ impl BRep {
     /// `0` = on boundary, `-1` = outside). Handles periodic UV sheets automatically.
     pub fn uv_in_face(&self, face_id: FaceId, u: f64, v: f64, tol: f64) -> i8 {
         let f = &self.faces[face_id.0];
-        let (outer, inners) = self.face_uv_polygons(face_id, 0.05, 0.15);
+        let (outer, inners) = self.face_uv_polygons(face_id, 0.005, 0.06);
         if outer.len() < 3 {
             return -1;
         }
@@ -626,14 +626,14 @@ impl BRep {
             max_v = max_v.max(p.y);
         }
 
-        // First try centroid
+        // Try centroid first
         let c = outer.iter().copied().fold(Vec2::ZERO, |a, b| a + b) / (outer.len() as f64);
         let is_inside = |q: Vec2| -> bool {
-            if point_in_polygon_2d(q, &outer, 1e-6) <= 0 {
+            if point_in_polygon_2d(q, &outer, 1e-7) <= 0 {
                 return false;
             }
             for hole in &inners {
-                if point_in_polygon_2d(q, hole, 1e-6) >= 0 {
+                if point_in_polygon_2d(q, hole, 1e-7) >= 0 {
                     return false;
                 }
             }
@@ -643,8 +643,28 @@ impl BRep {
             return (c.x, c.y, f.surface.point(c.x, c.y));
         }
 
-        // Grid search inside UV bbox for point farthest from boundaries
+        // Exact ear-clipped UV triangulation guarantees interior triangles even for arbitrarily thin walls!
+        let uv_mesh = self.face_uv_triangulation(face_id, crate::tessellate::TessellationConfig::coarse());
         let mut best_q = c;
+        let mut best_area = -1.0;
+        for [i0, i1, i2] in uv_mesh.tris {
+            let a = uv_mesh.uvs[i0];
+            let b = uv_mesh.uvs[i1];
+            let d = uv_mesh.uvs[i2];
+            let area = 0.5 * ((b.x - a.x) * (d.y - a.y) - (b.y - a.y) * (d.x - a.x)).abs();
+            if area > best_area {
+                let q = (a + b + d) / 3.0;
+                if is_inside(q) {
+                    best_area = area;
+                    best_q = q;
+                }
+            }
+        }
+        if best_area > 0.0 {
+            return (best_q.x, best_q.y, f.surface.point(best_q.x, best_q.y));
+        }
+
+        // Fallback grid search
         let mut best_margin = -1.0;
         let n = 15;
         for i in 1..n {
@@ -661,16 +681,6 @@ impl BRep {
                             outer[(k + 1) % outer.len()],
                         );
                         min_d = min_d.min(d);
-                    }
-                    for hole in &inners {
-                        for k in 0..hole.len() {
-                            let d = kyrn_math::predicates::point_segment_distance_2d(
-                                q,
-                                hole[k],
-                                hole[(k + 1) % hole.len()],
-                            );
-                            min_d = min_d.min(d);
-                        }
                     }
                     if min_d > best_margin {
                         best_margin = min_d;
