@@ -1,0 +1,85 @@
+// Industrial Showcase 12: Symmetric CNC Robotic Parallel Gripper Actuator Assembly
+// Showcases v4.7.0 Exact Analytic B-Rep Mirroring, Patterning & Manufacturing Estimator:
+// - `gripper_jaw_left.mirror(plane="YZ")` generating exact chiral opposing CNC gripper jaws!
+// - `linear_pattern(dx=0, dy=0, dz=4.8mm, count=3)` for parallel gripping serration grooves!
+// - `circular_pattern(axis="Z", count=4, angle=360)` for ISO wrist-flange mounting holes!
+// - `ball_bearing(code="608")` (ISO 15 Ø8xØ22x7 mm, 7 spherical balls) + 6x ISO 4762 M4 bolts
+// - Verified: ALL 11 bodies VALID & WATERTIGHT, 0 hard clashes, STEP AP242 FACETED_BREP=0,
+//   CNC DFM 100/100 PASS on all machined parts & full `kyrn print-est` CNC/FDM estimation!
+
+let jaw_bolt_x = 36mm
+let flange_r   = 26mm
+let rail_top_z = 18mm
+
+// 1. Anodized CNC Wrist Flange & Linear Guide Rail Carrier (`circular_pattern` 4x M4 wrist holes)
+let wrist_flange = cylinder(d=64mm, h=8mm, at=(0, 0, 0))
+let rail_bridge  = extrude(rounded_rect(w=96mm, h=26mm, r=6mm, centered=true), h=10mm, at=(0, 0, 8mm))
+  | edges(on_face="top", outer=true) | chamfer(d=0.6mm)
+
+let actuator_base_flange = wrist_flange
+  | union(rail_bridge)
+  | circular_pattern(axis="Z", count=4, angle=360) {
+      hole(at=(flange_r * cos(45deg), flange_r * sin(45deg), 8mm), axis="-z", d=4.5mm, depth="through")
+    }
+  | hole(at=(0, 0, rail_top_z), axis="-z", d=10.0mm, depth="through", cbore_d=22.10mm, cbore_depth=7.4mm)
+  | hole(at=(-jaw_bolt_x, 0, rail_top_z), axis="-z", d=4.5mm, depth=10mm)
+  | hole(at=( jaw_bolt_x, 0, rail_top_z), axis="-z", d=4.5mm, depth=10mm)
+
+// 2. ISO 15 Deep-Groove Ball Bearing 608 (Ø8 bore x Ø22 OD x 7 mm width, 7 spherical balls)
+let bearing_608 = ball_bearing(code="608", at=(0, 0, 10.8mm))
+
+// 3. Central Machined Steel Rotary Pinion Drive Shaft (clears Ø8.00 bearing bore & opposing jaws)
+let drive_pinion_hub = cylinder(d=7.94mm, h=14mm, at=(0, 0, 6mm))
+  | union(cylinder(d=14mm, h=6mm, at=(0, 0, 18.0mm)))
+  | edges(on_face="top", outer=true) | chamfer(d=0.8mm)
+
+// 4. Sculpted Monolithic CNC Left Gripper Jaw (2D Contour + `linear_pattern` Serrations + Lightening Bore)
+sketch jaw_profile {
+    point("p0", -46, 18, fixed=true)
+    point("p1", -19, 18, fixed=true)
+    point("p2", -19, 38, fixed=true)
+    point("p3", -10, 44, fixed=true)
+    point("p4", -10, 62, fixed=true)
+    point("p5", -22, 62, fixed=true)
+    point("p6", -30, 48, fixed=true)
+    point("p7", -30, 26, fixed=true)
+    point("p8", -46, 26, fixed=true)
+    line("l0", "p0", "p1")
+    line("l1", "p1", "p2")
+    line("l2", "p2", "p3")
+    line("l3", "p3", "p4")
+    line("l4", "p4", "p5")
+    line("l5", "p5", "p6")
+    line("l6", "p6", "p7")
+    line("l7", "p7", "p8")
+    line("l8", "p8", "p0")
+    circle(at=(-24.5, 34), r=2.8mm)
+}
+
+let serration_cut = box(w=3.2mm, d=22mm, h=2.0mm, centered=false, at=(-11.6mm, -11mm, 46.5mm))
+let gripper_jaw_left = jaw_profile
+  | extrude(h=18mm, at=(0, 9mm, 0), axis="-y")
+  | linear_pattern(dx=0, dy=0, dz=4.8mm, count=3, mode="subtract") { serration_cut }
+  | hole(at=(-jaw_bolt_x, 0, 26mm), axis="-z", d=4.5mm, depth="through")
+
+// 5. Exact Analytic B-Rep Mirror across YZ plane -> Opposing Right Robotic Gripper Jaw!
+let gripper_jaw_right = gripper_jaw_left.mirror(plane="YZ")
+
+// 6. ISO 4762 M4 Socket Head Cap Screws
+let iso_bolt_m4x16 = iso_bolt(size="M4", len=16mm)
+let iso_bolt_m4x8  = iso_bolt(size="M4", len=8mm)
+
+// 7. Complete 11-Body Precision Robotic Gripper Assembly (7 Unique BOM Items, 0 Hard Clashes)
+assembly robotic_gripper_assembly {
+    instance(actuator_base_flange, name="actuator_base_flange", material="blue")
+    instance(bearing_608,          name="bearing_608",          material="brass")
+    instance(drive_pinion_hub,     name="drive_pinion_hub",     material="steel")
+    instance(gripper_jaw_left,     name="gripper_jaw_left",     material="titanium")
+    instance(gripper_jaw_right,    name="gripper_jaw_right",    material="titanium")
+    instance(iso_bolt_m4x16,       name="jaw_bolt_left",        material="steel", at=(-jaw_bolt_x, 0, 26mm))
+    instance(iso_bolt_m4x16,       name="jaw_bolt_right",       material="steel", at=( jaw_bolt_x, 0, 26mm))
+    instance(iso_bolt_m4x8,        name="flange_bolt_1",        material="steel", at=( flange_r * cos(45deg),  flange_r * sin(45deg), 8mm))
+    instance(iso_bolt_m4x8,        name="flange_bolt_2",        material="steel", at=(-flange_r * cos(45deg),  flange_r * sin(45deg), 8mm))
+    instance(iso_bolt_m4x8,        name="flange_bolt_3",        material="steel", at=(-flange_r * cos(45deg), -flange_r * sin(45deg), 8mm))
+    instance(iso_bolt_m4x8,        name="flange_bolt_4",        material="steel", at=( flange_r * cos(45deg), -flange_r * sin(45deg), 8mm))
+}

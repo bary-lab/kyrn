@@ -378,7 +378,71 @@ impl Parser {
             self.leave();
             return Ok(Expr::UnaryNeg(Box::new(e?)));
         }
-        self.parse_primary()
+        self.parse_postfix()
+    }
+
+    /// Parse postfix dot-method calls (`solid.mirror(plane="YZ")`, `solid.linear_pattern(...)`,
+    /// `solid.circular_pattern(...)`) by desugaring cleanly into `BinOp::Pipe` so both
+    /// `a.op(...)` and `a | op(...)` share identical evaluation & incremental `EvalCache` paths!
+    fn parse_postfix(&mut self) -> Result<Expr, String> {
+        let mut lhs = self.parse_primary()?;
+        while self.peek().kind == TokenKind::Dot {
+            self.bump(); // '.'
+            let method = match self.bump().kind {
+                TokenKind::Ident(name) => name,
+                other => {
+                    return Err(format!(
+                        "Expected method name after '.', got {:?}",
+                        other
+                    ))
+                }
+            };
+            self.expect(TokenKind::LParen)?;
+            let mut args = Vec::new();
+            while self.peek().kind != TokenKind::RParen && self.peek().kind != TokenKind::Eof {
+                let arg_name = if let TokenKind::Ident(k) = &self.peek().kind {
+                    if self.peek_next().kind == TokenKind::Eq {
+                        let key = k.clone();
+                        self.bump();
+                        self.bump();
+                        Some(key)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let val = self.parse_expr()?;
+                args.push(Arg {
+                    name: arg_name,
+                    value: val,
+                });
+                if self.peek().kind == TokenKind::Comma {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+            self.expect(TokenKind::RParen)?;
+            let block = if self.peek().kind == TokenKind::LBrace {
+                self.bump();
+                let stmts = self.parse_block_stmts()?;
+                self.expect(TokenKind::RBrace)?;
+                Some(stmts)
+            } else {
+                None
+            };
+            lhs = Expr::Binary {
+                op: BinOp::Pipe,
+                lhs: Box::new(lhs),
+                rhs: Box::new(Expr::Call(CallExpr {
+                    name: method,
+                    args,
+                    block,
+                })),
+            };
+        }
+        Ok(lhs)
     }
 
     fn parse_primary(&mut self) -> Result<Expr, String> {

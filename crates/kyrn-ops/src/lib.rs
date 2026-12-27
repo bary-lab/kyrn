@@ -6,6 +6,7 @@ pub mod assembly;
 pub mod boolean;
 pub mod dfm;
 pub mod draft_helix;
+pub mod estimate;
 pub mod extrude;
 pub mod features;
 pub mod fillet;
@@ -30,10 +31,15 @@ pub use draft_helix::{
     draft_solid, make_helical_gear, make_helical_spring, make_internal_ring_gear,
     make_iso_metric_thread, sweep_helix, twist_extrude_loop,
 };
+pub use estimate::{
+    estimate_assembly_manufacturing, estimate_manufacturing, AssemblyEstimate, EstimateMaterial,
+    EstimateProcess, ManufacturingEstimate, MaterialProps,
+};
 pub use extrude::{extrude_profile, ExtrudeOptions};
 pub use features::{
-    add_hole, make_hole_tool, mirror_solid, pattern_circular_subtract, pattern_circular_union,
-    pattern_linear_subtract, pattern_linear_union, shell_solid, HoleSpec,
+    add_hole, circular_pattern_solid, linear_pattern_solid, make_hole_tool, mirror_brep,
+    mirror_solid, pattern_circular_subtract, pattern_circular_union, pattern_linear_subtract,
+    pattern_linear_union, shell_solid, HoleSpec, MirrorPlane,
 };
 pub use fillet::{
     chamfer_edges, chamfer_edges_angle, chamfer_edges_asymmetric, fillet_edge_variable_radius,

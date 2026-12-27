@@ -3,16 +3,17 @@ use kyrn_brep::{BRep, EdgeId, FaceId, SolidId};
 use kyrn_geom::{Curve3D, NurbsCurve, SurfaceKind};
 use kyrn_math::{Frame3, Transform, Vec2, Vec3};
 use kyrn_ops::{
-    add_hole, chamfer_edges, chamfer_edges_angle, chamfer_edges_asymmetric, draft_solid,
-    extrude_profile, fillet_edge_variable_radius, fillet_edges, intersect, loft_profiles,
-    make_ball_bearing, make_box, make_cone, make_cylinder, make_helical_gear, make_helical_spring,
-    make_hole_tool, make_internal_ring_gear, make_iso_bolt, make_iso_metric_thread, make_iso_nut,
-    make_iso_washer, make_keyway_shaft, make_sheet_metal_part, make_sphere, make_torus,
-    mirror_solid, pattern_circular_subtract, pattern_circular_union, pattern_linear_subtract,
+    add_hole, chamfer_edges, chamfer_edges_angle, chamfer_edges_asymmetric, circular_pattern_solid,
+    draft_solid, extrude_profile, fillet_edge_variable_radius, fillet_edges, intersect,
+    linear_pattern_solid, loft_profiles, make_ball_bearing, make_box, make_cone, make_cylinder,
+    make_helical_gear, make_helical_spring, make_hole_tool, make_internal_ring_gear, make_iso_bolt,
+    make_iso_metric_thread, make_iso_nut, make_iso_washer, make_keyway_shaft,
+    make_sheet_metal_part, make_sphere, make_torus, mirror_brep, mirror_solid,
+    pattern_circular_subtract, pattern_circular_union, pattern_linear_subtract,
     pattern_linear_union, revolve_profile, shell_solid, subtract, sweep_helix,
     sweep_pipe_polyline, sweep_profile, union, Assembly, BendFlange, EdgeQuery, EdgeSelector,
-    ExtrudeOptions, FaceQuery, FaceSelector, FlatPattern, HoleSpec, RevolveOptions, SheetHole,
-    SheetMetalSpec,
+    ExtrudeOptions, FaceQuery, FaceSelector, FlatPattern, HoleSpec, MirrorPlane, RevolveOptions,
+    SheetHole, SheetMetalSpec,
 };
 use kyrn_sketch::{involute_gear_loop, Constraint, GearSpec, Loop2D, Profile2D, Sketch};
 use std::collections::HashMap;
@@ -1653,6 +1654,28 @@ impl Env {
                 self.record("intersect", &s);
                 Ok(Value::Solid(s))
             }
+            "mirror" => {
+                let solid = pos
+                    .first()
+                    .or_else(|| kw.get("solid"))
+                    .ok_or("mirror() requires a solid argument")?
+                    .as_solid()?;
+                let plane = if let Some(Value::Str(ps)) = kw.get("plane").or_else(|| pos.get(1)) {
+                    MirrorPlane::parse(ps)?
+                } else {
+                    let normal = parse_axis(&kw, "normal", Vec3::X)?;
+                    let origin = require_finite_vec3(
+                        kw.get("origin")
+                            .and_then(|v| v.as_vec3().ok())
+                            .unwrap_or(Vec3::ZERO),
+                        "origin",
+                    )?;
+                    MirrorPlane::Custom { origin, normal }
+                };
+                let s = mirror_brep(solid, plane);
+                self.record("mirror", &s);
+                Ok(Value::Solid(s))
+            }
 
             other => Err(format!("Unknown function '{other}'")),
         }
@@ -1806,14 +1829,28 @@ impl Env {
                 ))
             }
             (Value::Solid(solid), "mirror") => {
-                let normal = parse_axis(&kw, "normal", Vec3::X)?;
-                let origin = require_finite_vec3(
-                    kw.get("origin")
-                        .and_then(|v| v.as_vec3().ok())
-                        .unwrap_or(Vec3::ZERO),
-                    "origin",
-                )?;
-                Ok(Value::Solid(mirror_solid(&solid, origin, normal)))
+                let out = if let Some(Value::Str(ps)) = kw.get("plane").or_else(|| pos.first()) {
+                    let mut plane = MirrorPlane::parse(ps)?;
+                    if let Some(ov) = kw.get("origin") {
+                        let (_, n) = plane.origin_and_normal();
+                        plane = MirrorPlane::Custom {
+                            origin: require_finite_vec3(ov.as_vec3()?, "origin")?,
+                            normal: n,
+                        };
+                    }
+                    mirror_brep(&solid, plane)
+                } else {
+                    let normal = parse_axis(&kw, "normal", Vec3::X)?;
+                    let origin = require_finite_vec3(
+                        kw.get("origin")
+                            .and_then(|v| v.as_vec3().ok())
+                            .unwrap_or(Vec3::ZERO),
+                        "origin",
+                    )?;
+                    mirror_solid(&solid, origin, normal)
+                };
+                self.record("mirror", &out);
+                Ok(Value::Solid(out))
             }
             // Pipe Booleans
             (Value::Solid(a), "union") => {
@@ -1850,20 +1887,26 @@ impl Env {
                 self.record(&format!("hole(d={:.2})", spec.diameter), &out);
                 Ok(Value::Solid(out))
             }
-            // Circular Pattern (supports additive Solid OR subtractive HoleTool!)
-            (Value::Solid(solid), "pattern_circular") => {
+            // Circular Pattern (supports both `base | pattern_circular(...) { feat }` AND `solid.circular_pattern(axis="Z", count=6, angle=360)`!)
+            (Value::Solid(solid), "pattern_circular" | "circular_pattern") => {
                 let count_f = require_positive(get_num(&pos, &kw, "count", 0)?, "count")?;
                 let count = count_f.round() as usize;
                 if count == 0 || count > 200 {
-                    return Err(format!("pattern_circular count={count} must be in 1..=200"));
+                    return Err(format!("circular_pattern count={count} must be in 1..=200"));
                 }
                 let axis = parse_axis(&kw, "axis", Vec3::Z)?;
-                let angle = require_finite(
+                let raw_angle = require_finite(
                     kw.get("angle")
                         .and_then(|v| v.as_num().ok())
                         .unwrap_or(TAU),
                     "angle",
                 )?;
+                // Accept both `360deg` (TAU rad) and bare degree values like `angle=360` or `angle=180`
+                let angle = if raw_angle.abs() > TAU + 1e-3 {
+                    raw_angle.to_radians()
+                } else {
+                    raw_angle
+                };
                 let origin = require_finite_vec3(
                     kw.get("origin")
                         .and_then(|v| v.as_vec3().ok())
@@ -1876,74 +1919,116 @@ impl Env {
                     .unwrap_or("auto");
 
                 let body_val = if let Some(ref stmts) = call.block {
-                    self.eval_stmts(stmts)?
-                        .ok_or("pattern_circular block produced no geometry")?
+                    Some(
+                        self.eval_stmts(stmts)?
+                            .ok_or("circular_pattern block produced no geometry")?,
+                    )
                 } else {
-                    pos.get(1)
-                        .or_else(|| kw.get("feature"))
-                        .cloned()
-                        .ok_or("pattern_circular requires a feature block or argument")?
+                    pos.get(1).or_else(|| kw.get("feature")).cloned()
                 };
 
                 let out = match body_val {
-                    Value::HoleTool(tool) => {
+                    None => circular_pattern_solid(&solid, count, origin, axis, angle, "circular_pattern"),
+                    Some(Value::HoleTool(tool)) => {
                         pattern_circular_subtract(&solid, &tool, count, origin, axis, angle, "pattern_circular")
                     }
-                    Value::Solid(feat) => {
+                    Some(Value::Solid(feat)) => {
                         if mode == "subtract" || mode == "cut" {
                             pattern_circular_subtract(&solid, &feat, count, origin, axis, angle, "pattern_circular")
                         } else {
                             pattern_circular_union(&solid, &feat, count, origin, axis, angle, "pattern_circular")
                         }
                     }
-                    _ => return Err("pattern_circular body must evaluate to a solid or hole".to_string()),
+                    _ => return Err("circular_pattern body must evaluate to a solid or hole".to_string()),
                 };
-                self.record(&format!("pattern_circular(n={count})"), &out);
+                self.record(&format!("circular_pattern(n={count})"), &out);
                 Ok(Value::Solid(out))
             }
-            // Linear Pattern (supports additive Solid OR subtractive HoleTool!)
-            (Value::Solid(solid), "pattern_linear") => {
-                let count_f = require_positive(get_num(&pos, &kw, "count", 0)?, "count")?;
+            // Linear Pattern (supports both `base | pattern_linear(...) { feat }` AND `solid.linear_pattern(dx=..., dy=..., dz=..., count=N)`!)
+            (Value::Solid(solid), "pattern_linear" | "linear_pattern") => {
+                let has_dxyz = kw.contains_key("dx")
+                    || kw.contains_key("dy")
+                    || kw.contains_key("dz")
+                    || (call.name == "linear_pattern" && pos.len() >= 4);
+                let (step, count_f) = if has_dxyz {
+                    let dx = require_finite(
+                        kw.get("dx")
+                            .or_else(|| pos.first())
+                            .map(|v| v.as_num())
+                            .transpose()?
+                            .unwrap_or(0.0),
+                        "dx",
+                    )?;
+                    let dy = require_finite(
+                        kw.get("dy")
+                            .or_else(|| pos.get(1))
+                            .map(|v| v.as_num())
+                            .transpose()?
+                            .unwrap_or(0.0),
+                        "dy",
+                    )?;
+                    let dz = require_finite(
+                        kw.get("dz")
+                            .or_else(|| pos.get(2))
+                            .map(|v| v.as_num())
+                            .transpose()?
+                            .unwrap_or(0.0),
+                        "dz",
+                    )?;
+                    let cnt = require_positive(
+                        kw.get("count")
+                            .or_else(|| pos.get(3))
+                            .ok_or("linear_pattern requires count")?
+                            .as_num()?,
+                        "count",
+                    )?;
+                    (Vec3::new(dx, dy, dz), cnt)
+                } else {
+                    let cnt = require_positive(get_num(&pos, &kw, "count", 0)?, "count")?;
+                    let st = if let Some(v) = kw.get("step") {
+                        require_finite_vec3(v.as_vec3()?, "step")?
+                    } else {
+                        let dir = parse_axis(&kw, "dir", Vec3::X)?;
+                        let spacing = require_finite(get_num(&pos, &kw, "spacing", 1)?, "spacing")?;
+                        dir * spacing
+                    };
+                    (st, cnt)
+                };
                 let count = count_f.round() as usize;
                 if count == 0 || count > 200 {
-                    return Err(format!("pattern_linear count={count} must be in 1..=200"));
+                    return Err(format!("linear_pattern count={count} must be in 1..=200"));
                 }
-                let step = if let Some(v) = kw.get("step") {
-                    require_finite_vec3(v.as_vec3()?, "step")?
-                } else {
-                    let dir = parse_axis(&kw, "dir", Vec3::X)?;
-                    let spacing = require_finite(get_num(&pos, &kw, "spacing", 1)?, "spacing")?;
-                    dir * spacing
-                };
                 let mode = kw
                     .get("mode")
                     .and_then(|v| v.as_str().ok())
                     .unwrap_or("auto");
 
                 let body_val = if let Some(ref stmts) = call.block {
-                    self.eval_stmts(stmts)?
-                        .ok_or("pattern_linear block produced no geometry")?
+                    Some(
+                        self.eval_stmts(stmts)?
+                            .ok_or("linear_pattern block produced no geometry")?,
+                    )
+                } else if !has_dxyz {
+                    pos.get(1).or_else(|| kw.get("feature")).cloned()
                 } else {
-                    pos.get(1)
-                        .or_else(|| kw.get("feature"))
-                        .cloned()
-                        .ok_or("pattern_linear requires a feature block or argument")?
+                    kw.get("feature").cloned()
                 };
 
                 let out = match body_val {
-                    Value::HoleTool(tool) => {
+                    None => linear_pattern_solid(&solid, step, count, "linear_pattern"),
+                    Some(Value::HoleTool(tool)) => {
                         pattern_linear_subtract(&solid, &tool, count, step, "pattern_linear")
                     }
-                    Value::Solid(feat) => {
+                    Some(Value::Solid(feat)) => {
                         if mode == "subtract" || mode == "cut" {
                             pattern_linear_subtract(&solid, &feat, count, step, "pattern_linear")
                         } else {
                             pattern_linear_union(&solid, &feat, count, step, "pattern_linear")
                         }
                     }
-                    _ => return Err("pattern_linear body must evaluate to a solid or hole".to_string()),
+                    _ => return Err("linear_pattern body must evaluate to a solid or hole".to_string()),
                 };
-                self.record(&format!("pattern_linear(n={count})"), &out);
+                self.record(&format!("linear_pattern(n={count})"), &out);
                 Ok(Value::Solid(out))
             }
             // Pipe 2D profile operations (`Loop | fillet_2d(r=...)` or `Loop | extrude(h=...)` or `Profile | extrude(h=...)`)
@@ -2405,7 +2490,7 @@ fn parse_axis(kw: &HashMap<String, Value>, key: &str, default: Vec3) -> Result<V
             v.try_normalize()
                 .ok_or_else(|| format!("Axis '{key}' cannot be zero vector"))
         }
-        Some(Value::Str(s)) => match s.as_str() {
+        Some(Value::Str(s)) => match s.trim().to_ascii_lowercase().as_str() {
             "x" | "+x" => Ok(Vec3::X),
             "-x" => Ok(-Vec3::X),
             "y" | "+y" => Ok(Vec3::Y),

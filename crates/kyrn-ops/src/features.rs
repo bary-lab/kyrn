@@ -371,9 +371,99 @@ pub fn pattern_circular_subtract(
     acc
 }
 
-/// Mirror a solid across a plane `(origin, normal)` (preserving outward normals via `BRep::transformed`).
+/// Mirror plane specification for exact analytic B-Rep reflection (`mirror_brep`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MirrorPlane {
+    /// Mirror across the world `XY` plane (`z = 0`, normal `+Z`).
+    Xy,
+    /// Mirror across the world `YZ` plane (`x = 0`, normal `+X`).
+    Yz,
+    /// Mirror across the world `XZ` plane (`y = 0`, normal `+Y`).
+    Xz,
+    /// Mirror across an arbitrary plane defined by `(origin, normal)`.
+    Custom { origin: Vec3, normal: Vec3 },
+}
+
+impl MirrorPlane {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "XY" | "YX" | "Z" | "+Z" | "-Z" => Ok(Self::Xy),
+            "YZ" | "ZY" | "X" | "+X" | "-X" => Ok(Self::Yz),
+            "XZ" | "ZX" | "Y" | "+Y" | "-Y" => Ok(Self::Xz),
+            other => Err(format!(
+                "Unknown mirror plane '{other}'; expected \"XY\", \"YZ\", or \"XZ\""
+            )),
+        }
+    }
+
+    pub fn origin_and_normal(self) -> (Vec3, Vec3) {
+        match self {
+            Self::Xy => (Vec3::ZERO, Vec3::Z),
+            Self::Yz => (Vec3::ZERO, Vec3::X),
+            Self::Xz => (Vec3::ZERO, Vec3::Y),
+            Self::Custom { origin, normal } => (origin, normal.normalize()),
+        }
+    }
+}
+
+/// Exact analytic B-Rep reflection across `plane` (`"XY"`, `"YZ"`, `"XZ"`, or arbitrary
+/// `(origin, normal)`). Reflects every vertex, exact `Curve3D`, and exact `Surface` while
+/// preserving outward face normals, positive signed volume, and watertight Euler-Poincaré topology.
+pub fn mirror_brep(solid: &BRep, plane: MirrorPlane) -> BRep {
+    let (origin, normal) = plane.origin_and_normal();
+    solid.transformed(&Transform::mirror_plane(origin, normal))
+}
+
+/// Mirror a solid across a plane `(origin, normal)` (preserving outward normals via `mirror_brep`).
 pub fn mirror_solid(solid: &BRep, plane_origin: Vec3, plane_normal: Vec3) -> BRep {
-    solid.transformed(&Transform::mirror_plane(plane_origin, plane_normal))
+    mirror_brep(
+        solid,
+        MirrorPlane::Custom {
+            origin: plane_origin,
+            normal: plane_normal,
+        },
+    )
+}
+
+/// Standalone linear pattern of a solid (`count` copies spaced by `step`, index `0..count`),
+/// fused cleanly via exact analytic B-Rep `union` (preserving multi-shell disjoint instances!).
+pub fn linear_pattern_solid(solid: &BRep, step: Vec3, count: usize, name: &str) -> BRep {
+    if count <= 1 {
+        return solid.clone();
+    }
+    let mut acc = solid.clone();
+    for i in 1..count {
+        let inst = solid.transformed(&Transform::translate(step * (i as f64)));
+        acc = union(&acc, &inst, name);
+    }
+    acc
+}
+
+/// Standalone circular pattern of a solid (`count` copies rotated around `(axis_origin, axis_dir)`
+/// over `total_angle` radians), fused cleanly via exact analytic B-Rep `union`.
+pub fn circular_pattern_solid(
+    solid: &BRep,
+    count: usize,
+    axis_origin: Vec3,
+    axis_dir: Vec3,
+    total_angle: f64,
+    name: &str,
+) -> BRep {
+    if count <= 1 {
+        return solid.clone();
+    }
+    let step = if (total_angle - std::f64::consts::TAU).abs() < 1e-6 {
+        total_angle / (count as f64)
+    } else {
+        total_angle / ((count - 1).max(1) as f64)
+    };
+    let mut acc = solid.clone();
+    for i in 1..count {
+        let t = Transform::rotate_axis(axis_origin, axis_dir, step * (i as f64));
+        let inst = solid.transformed(&t);
+        acc = union(&acc, &inst, name);
+    }
+    acc
 }
 
 /// Helper: quick frustum/cone wrapper re-export check for countersink tools.

@@ -536,11 +536,15 @@ impl Assembly {
             }
             let c = centroids[i];
             let dom_ax = dominant_cyl_axis(&self.parts[i].brep);
-            if dom_ax.is_some_and(|a| a.y.abs() > 0.9) {
+            if dom_ax.is_some_and(|a| a.y.abs() > 0.9)
+                && (c.x - ac.x).abs() < anchor_bb.size().x * 0.18
+            {
                 horiz_y_parts.push(i);
                 continue;
             }
-            if dom_ax.is_some_and(|a| a.x.abs() > 0.9) {
+            if dom_ax.is_some_and(|a| a.x.abs() > 0.9)
+                && (c.y - ac.y).abs() < anchor_bb.size().y * 0.18
+            {
                 horiz_x_parts.push(i);
                 continue;
             }
@@ -548,8 +552,8 @@ impl Assembly {
             let xy_dist = (c.x - ac.x).hypot(c.y - ac.y);
             let dz_from_anchor = (c.z - ac.z).abs();
             let part_xy = bbs[i].size().x.max(bbs[i].size().y);
-            // Off-center vertical fasteners (bolts/washers/nuts on mounting ears) stack coaxially along +-Z!
-            if xy_dist > xy_span * 0.20 && part_xy < xy_span * 0.35 && dom_ax.is_some_and(|a| a.z.abs() > 0.9) {
+            // Off-center vertical fasteners (bolts/washers/nuts on mounting ears/flanges) stack coaxially along +-Z!
+            if xy_dist > xy_span * 0.20 && part_xy < xy_span * 0.28 && dom_ax.is_some_and(|a| a.z.abs() > 0.9) {
                 if let Some((_, list)) = fastener_cols
                     .iter_mut()
                     .find(|((sx, sy), _)| (*sx - c.x).hypot(*sy - c.y) < 3.0)
@@ -560,12 +564,18 @@ impl Assembly {
                 }
                 continue;
             }
-            // Side-by-side non-coaxial large sub-bodies explode radially along their XY offset
-            if xy_dist > xy_span * 0.25 && dz_from_anchor < z_span * 0.25 {
+            // Side-mounted off-center sub-bodies (e.g. mirrored opposing gripper jaws on a linear rail)
+            // explode cleanly outward along their radial XY offset (plus subtle +Z lift if seated on top of anchor)
+            if xy_dist > xy_span * 0.22 && (dz_from_anchor < z_span * 0.25 || bbs[i].min.z >= anchor_bb.max.z - 0.5) {
                 let r_dir = Vec3::new(c.x - ac.x, c.y - ac.y, 0.0)
                     .try_normalize()
                     .unwrap_or(Vec3::X);
-                base_offsets[i] = r_dir * (xy_span * 0.45);
+                let z_lift = if bbs[i].min.z >= anchor_bb.max.z - 0.5 {
+                    (z_span * 0.18).clamp(8.0, 16.0)
+                } else {
+                    0.0
+                };
+                base_offsets[i] = r_dir * (xy_span * 0.36) + Vec3::new(0.0, 0.0, z_lift);
                 continue;
             }
             // Coaxial parts: pull down (-Z) if centroid sits notably below anchor center and top lies inside anchor

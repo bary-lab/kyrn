@@ -19,6 +19,7 @@ pub enum TokenKind {
     Slash,
     Amp,
     Eq,
+    Dot,
     DotDot,
     Eof,
 }
@@ -179,6 +180,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
             b'/' => TokenKind::Slash,
             b'&' => TokenKind::Amp,
             b'=' => TokenKind::Eq,
+            b'.' => TokenKind::Dot,
             _ => {
                 return Err(format!(
                     "Line {line}: unexpected character '{}'",

@@ -927,8 +927,14 @@ impl BRep {
         bb
     }
 
-    /// Return a new transformed copy of this B-Rep (preserving topology and reversing
-    /// face/loop orientation if the transform has negative determinant, e.g. mirror).
+    /// Return a new transformed copy of this B-Rep, preserving exact analytic curves/surfaces
+    /// and properly handling orientation-reversing transforms (determinant `-1` reflections):
+    /// - Reverses every loop winding (`lp.edges.reverse()` + `oe.forward = !oe.forward`) so outer
+    ///   loops remain CCW and inner loops remain CW around the reflected outward normal.
+    /// - Preserves `same_sense` on `Frame3`-backed quadrics (`Plane`, `Cylinder`, `Cone`, `Sphere`,
+    ///   `Torus`) and `Revolved` (whose transformed right-handed basis already reflects the intrinsic
+    ///   normal to `+M * N`), while flipping `same_sense` on `Nurbs` and `Extruded` (where
+    ///   `(M * du) x (M * dv) = -M * (du x dv)`).
     pub fn transformed(&self, t: &Transform) -> Self {
         let mut out = self.clone();
         let rev = t.reverses_orientation();
@@ -944,37 +950,15 @@ impl BRep {
                     e.t_start = (p_start - *origin).dot(*dir);
                     e.t_end = (p_end - *origin).dot(*dir);
                 }
-                Curve3D::Circle { .. } | Curve3D::Ellipse { .. } => {
-                    // Preserve angular sweep magnitude & direction
-                    let sweep = e.t_end - e.t_start;
-                    let (ts, _, _) = e.curve.project_in_range(p_start, 0.0, std::f64::consts::TAU);
-                    // Check midpoint to determine sign of sweep after transform
-                    let p_mid_expected = t.apply_point(
-                        self.edges[0].curve.point(0.0), // placeholder overwritten below
-                    );
-                    let _ = p_mid_expected;
-                    e.t_start = ts;
-                    e.t_end = ts + sweep;
-                }
-                Curve3D::Nurbs(_) => {}
-            }
-        }
-        // Correct circular/elliptical sweep direction if mirror reversed local circle normal
-        for (i, e) in out.edges.iter_mut().enumerate() {
-            if matches!(e.curve, Curve3D::Circle { .. } | Curve3D::Ellipse { .. }) {
-                let orig = &self.edges[i];
-                let p_mid = t.apply_point(orig.midpoint());
-                let mid_fwd = e.curve.point(0.5 * (e.t_start + e.t_end));
-                let sweep = orig.t_end - orig.t_start;
-                let mid_rev = e.curve.point(e.t_start - 0.5 * sweep);
-                if mid_rev.distance(p_mid) < mid_fwd.distance(p_mid) {
-                    e.t_end = e.t_start - sweep;
-                }
+                // `Curve3D::Circle::transformed` and `Ellipse::transformed` map `x -> M*x, y -> M*y`,
+                // preserving `curve'(t) == M * curve(t)` at the exact same parameter `t`!
+                Curve3D::Circle { .. } | Curve3D::Ellipse { .. } | Curve3D::Nurbs(_) => {}
             }
         }
         for f in &mut out.faces {
+            let flip_sense = rev && matches!(f.surface, Surface::Nurbs(_) | Surface::Extruded { .. });
             f.surface = f.surface.transformed(t);
-            if rev {
+            if flip_sense {
                 f.same_sense = !f.same_sense;
             }
         }

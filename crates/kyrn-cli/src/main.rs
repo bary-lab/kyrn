@@ -17,8 +17,10 @@ use kyrn_io::{
     StepSchema, ViewerOptions, ViewerPart,
 };
 use kyrn_ops::{
-    bom_items_to_csv, bom_items_to_json, bom_items_to_markdown, density_g_cm3, material_step_rgb,
+    bom_items_to_csv, bom_items_to_json, bom_items_to_markdown, density_g_cm3,
+    estimate_assembly_manufacturing, estimate_manufacturing, material_step_rgb,
     run_assembly_dfm_audit, run_dfm_audit, single_part_bom, Assembly, ClashStatus, DfmProcess,
+    EstimateMaterial, EstimateProcess,
 };
 use std::env;
 use std::fs;
@@ -40,6 +42,7 @@ fn print_help() {
                                   [--material aluminum|steel|titanium|blue|brass]\n\
            kyrn eval  <file.kyrn> [--material aluminum|steel|titanium] [--min-wall 1.5] [--process cnc|fdm|sla|sheet] [--json]\n\
            kyrn dfm   <file.kyrn> [--process cnc|fdm|sla|sheet] [--json]\n\
+           kyrn print-est <file.kyrn> [--material pla|petg|abs|resin|al6061|steel|ti6al4v] [--process cnc|fdm|sla] [--json]\n\
            kyrn view  <file.kyrn> -o <viewer.html> [--explode 0.6] [--material aluminum|...]\n\
            kyrn watch <file.kyrn> [--port 4175] [--explode 0.0] [--material aluminum|...]\n\
            kyrn render <file.kyrn> -o <out.png> [--quad] [--explode 0.6] [--width 800] [--height 600]\n\
@@ -64,6 +67,7 @@ fn main() {
         "build" => cmd_build(&args[1..]),
         "eval" => cmd_eval(&args[1..]),
         "dfm" => cmd_dfm(&args[1..]),
+        "print-est" => cmd_print_est(&args[1..]),
         "view" => cmd_view(&args[1..]),
         "watch" => cmd_watch(&args[1..]),
         "render" => cmd_render(&args[1..]),
@@ -609,6 +613,62 @@ fn cmd_dfm(args: &[String]) -> Result<(), String> {
         println!("{}", rep.to_json());
     } else {
         print!("{}", rep.to_pretty_summary());
+    }
+    Ok(())
+}
+
+fn cmd_print_est(args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err(
+            "Usage: kyrn print-est <file.kyrn> [--material pla|petg|abs|resin|al6061|steel|ti6al4v] [--process cnc|fdm|sla] [--json]"
+                .to_string(),
+        );
+    }
+    let src = load_script(&args[0])?;
+    let mut mat_override: Option<EstimateMaterial> = None;
+    let mut proc_override: Option<EstimateProcess> = None;
+    let mut as_json = false;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--material" | "-m" => {
+                i += 1;
+                let m = args.get(i).ok_or("Missing --material value")?;
+                mat_override = Some(EstimateMaterial::parse(m)?);
+            }
+            "--process" | "-p" => {
+                i += 1;
+                let p = args.get(i).ok_or("Missing --process value")?;
+                proc_override = Some(EstimateProcess::parse(p)?);
+            }
+            "--json" => as_json = true,
+            other => return Err(format!("Unknown print-est flag '{other}'")),
+        }
+        i += 1;
+    }
+    let out = eval_script(&src)?;
+    let proc = proc_override.unwrap_or_else(|| {
+        mat_override.map_or(EstimateProcess::Fdm, |m| m.props().default_process)
+    });
+    if let Some(ref asm) = out.assembly {
+        let est = estimate_assembly_manufacturing(asm, proc, mat_override);
+        if as_json {
+            println!("{}", est.to_json());
+        } else {
+            print!("{}", est.to_pretty_table());
+        }
+        return Ok(());
+    }
+    let mat = mat_override.unwrap_or(match proc {
+        EstimateProcess::Cnc => EstimateMaterial::Al6061,
+        EstimateProcess::Fdm => EstimateMaterial::Pla,
+        EstimateProcess::Sla => EstimateMaterial::Resin,
+    });
+    let est = estimate_manufacturing(&out.solid, Some(SolidId(0)), &out.part_name, proc, mat);
+    if as_json {
+        println!("{}", est.to_json());
+    } else {
+        print!("{}", est.to_pretty_table());
     }
     Ok(())
 }
