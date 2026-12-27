@@ -6,22 +6,25 @@
 
 [中文文档 (README_ZH.md)](README_ZH.md) | [Competitor Analysis](COMPETITOR_ANALYSIS.md) | [Benchmark Report](BENCHMARK_REPORT.md) | [Iteration Log](ITERATION_LOG.md)
 
-**Kyrn** (`v4.7.0`, 51 iterative releases) is a zero-C++, zero-dependency, pure-Rust (`#![forbid(unsafe_code)]`) **true analytic B-Rep & NURBS parametric mechanical CAD engine** built from first principles to escape the 300+ MB OpenCASCADE C++ compilation nightmare while surpassing triangle-mesh OpenSCAD/CSG tools in precision, automated DFM auditing, manufacturing stock/cost & 3D-print estimation, ISO standard mechanical hardware, exact analytic mirroring & patterning, industrial STEP interoperability, multi-body mate-solved assemblies, sheet metal, orthogonal section drawings, offline 3D inspection, live hot-reload studio, and AI-agent workflow velocity.
+**Kyrn** (`v4.8.0`, 52 iterative releases) is a zero-C++, zero-dependency, pure-Rust (`#![forbid(unsafe_code)]`) **true analytic B-Rep & NURBS parametric mechanical CAD engine** built from first principles to escape the 300+ MB OpenCASCADE C++ compilation nightmare while surpassing triangle-mesh OpenSCAD/CSG tools in precision, exact 3×3 inertia tensors & ROS 2 / MuJoCo / IsaacSim URDF export, automated DFM auditing, manufacturing stock/cost & 3D-print estimation, ISO standard mechanical hardware, exact analytic mirroring & patterning, industrial STEP interoperability, multi-body mate-solved assemblies, sheet metal, orthogonal section drawings, offline 3D inspection, live hot-reload studio, and AI-agent workflow velocity.
 
 ---
 
 ## Key Highlights
 
-- **1.21 MiB Full Single Binary (`1.07 MiB` `lite`):** Compiles with **zero external crates** (100% Rust `std`), links only against system libc (`libSystem.B.dylib` on macOS), boots in **1.55–1.84 ms**, scales across CPU cores with zero-dep `std::thread::scope` + flat-array $O(\log F)$ BVH acceleration, passes zero-warning 3-OS CI (`Linux`, `macOS`, `Windows`), and runs 100% offline with zero cloud lock-in.
+- **1.24 MiB Full Single Binary (`1.10 MiB` `lite`):** Compiles with **zero external crates** (100% Rust `std`), links only against system libc (`libSystem.B.dylib` on macOS), boots in **1.55–1.84 ms**, scales across CPU cores with zero-dep `std::thread::scope` + flat-array $O(\log F)$ BVH acceleration, passes zero-warning 3-OS CI (`Linux`, `macOS`, `Windows`), and runs 100% offline with zero cloud lock-in.
 - **True Analytic B-Rep & Exact NURBS (Never Faked with Meshes):**
   - Arena-backed canonical topology (`Vertex / Edge / Wire / Loop / Face / Shell / Solid`) with generalized Euler-Poincaré validation ($V - E + F - R = 2(S - G)$), multi-shell internal voids ($S \ge 2$), exact closed-form analytic bounding-box extrema (`Circle`/`Ellipse`/`Cylinder`/`Cone`/`Sphere`/`Torus`, eliminating chord-sagitta dimension drift!), feature provenance tags, and an automatic **B-Rep Topological Healer (`heal_brep`)**.
   - Exact ISO-10303-42 analytic curves (`Line`, `Circle`, `Ellipse`, rational `NurbsCurve`) and surfaces (`Plane`, `Cylinder`, `Cone`, `Sphere`, `Torus`, `Extruded`, `Revolved`, rational `NurbsSurface`) with stack-allocated B-spline evaluation, Greville control-net NURBS projection, quartic Torus raycasting, and an $O(N)$ edge-conformal structured UV grid tessellator.
 - **Complete Mechanical Feature Kernel:**
   - **2D Constraint Solver:** 26-constraint Levenberg-Marquardt solver with DOF/Jacobian-rank diagnostics & SVG preview.
   - **Gears & Threads:** ISO 21771 NURBS **External Spur Gears**, **Internal Ring Gears** (`internal_ring_gear`), **Twisted Bicubic-NURBS Helical Gears** (`helical_gear`), and monolithic `G=0` **ISO 68-1 60° Solid Metric Screw Threads** (`iso_thread`).
-  - **Solid Modeling, Mirroring, Patterning & Blends:** `Extrude`, `Revolve`, Bishop-RMF `Sweep` + analytic torus elbows, $C^2$ NURBS `Loft`, analytic mold **`draft`** (`CONICAL_SURFACE`), 3D zero-twist NURBS **`helix`** springs, **Exact Analytic B-Rep Reflection (`solid.mirror(plane="XY"|"YZ"|"XZ")`)** preserving outward normals & positive signed volume across all quadrics/tori/spheres/NURBS (`FACETED_BREP = 0`!), **`solid.linear_pattern(dx, dy, dz, count)`** & **`solid.circular_pattern(axis="X"|"Y"|"Z", count, angle=360)`**, **Unified Axisymmetric Fillets/Chamfers**, AND **$C^1$ Variable-Radius NURBS Rolling-Ball Blends** (`fillet(r_start=..., r_end=...)`).
+  - **Solid Modeling, Mirroring, Patterning, Classic CNC Features & Blends:** `Extrude`, `Revolve`, Bishop-RMF `Sweep` + analytic torus elbows, $C^2$ NURBS `Loft`, analytic mold **`draft`** (`CONICAL_SURFACE`), 3D zero-twist NURBS **`helix`** springs, **Exact Analytic B-Rep Reflection (`solid.mirror(plane="XY"|"YZ"|"XZ")`)** preserving outward normals & positive signed volume across all quadrics/tori/spheres/NURBS (`FACETED_BREP = 0`!), **`solid.linear_pattern(dx, dy, dz, count)`** & **`solid.circular_pattern(axis="X"|"Y"|"Z", count, angle=360)`**, 1-line CNC **`counterbore_hole`**, 90° conical **`countersink_hole`** (`CONICAL_SURFACE`), and structural gusset **`rib`**, **Unified Axisymmetric Fillets/Chamfers**, AND **$C^1$ Variable-Radius NURBS Rolling-Ball Blends** (`fillet(r_start=..., r_end=...)`).
   - **BVH + Multi-Core Parallel Booleans & Complete SSI Matrix:** Exact Quadric/Torus SSI + **UV Marching-Newton NURBS SSI** (`Nurbs ∩ Plane` oblique slicing, `Nurbs ∩ Cylinder`, `Nurbs ∩ Nurbs`), UV DCEL splitting, and `BREP_WITH_VOIDS`.
   - **ISO / DIN Standard Mechanical Hardware Library:** Parametric analytic B-Rep standard parts directly callable in `.kyrn` DSL (`FACETED_BREP = 0`, 100% watertight): **`iso_bolt(size="M3".."M12", len=...)`** (ISO 4762 SHCS with hex socket & chamfered shank), **`iso_nut(size="M3".."M12")`** (ISO 4032 hex nut with 45° chamfered bore), **`iso_washer(size="M3".."M12")`** (ISO 7089 flat washer), **`ball_bearing(code="608"|"6000"|"6001"|"6200"|"6201"|"6202"|"6204"|"6205")`** (ISO 15 deep-groove bearings with chamfered inner/outer races, retainer cage & exact `SPHERICAL_SURFACE` rolling balls!), and **`keyway_shaft(d=..., len=..., key_w=..., key_d=..., key_len=...)`** (DIN 6885-A round-ended keyed shaft).
+  - **Exact 3×3 Inertia Tensor (`kyrn mass-props`) & ROS 2 / MuJoCo / IsaacSim URDF Export (`--urdf`):**
+    - **`kyrn mass-props <file.kyrn> [--material ...] [--json]`:** Exact signed-tetrahedron divergence-theorem volume, mass, Center of Mass, 3×3 Inertia Tensor (`g·mm²` & SI `kg·m²`), cyclic Jacobi principal moments & orthonormal 3×3 principal axes, plus Steiner parallel-axis composite assembly inertia!
+    - **`kyrn build <assembly.kyrn> --urdf <out_dir>`:** Generates a ready-to-simulate `robot.urdf` + SI meter-scaled `meshes/*.stl` package with exact `<inertial>` SI tensors, RGBA `<visual>` & `<collision>` meshes, and cycle-free `<joint>` trees automatically inferred from `mate_coaxial` (`revolute`/`continuous`) & `mate_flush` (`fixed`)!
   - **Automated Pure-Analytic B-Rep DFM Auditor (`kyrn dfm`) & Manufacturing Cost/3D-Print Estimator (`kyrn print-est`):**
     - **`kyrn dfm <file.kyrn> --process cnc|fdm|sla|sheet [--json]`:** Structured `0–100` manufacturability score, pass/warn/fail diagnostics, and concrete fix suggestions (wall thickness, CNC sharp vertical corners & deep-pocket `depth/R > 6`, 3D-print `> 45°` overhang area, deep-hole `L/D > 8` & min bore diameter, Sheet Metal `R_in < t` + `< 2t + R` clearance), also surfaced inside `kyrn eval` and Slim MCP `kyrn_eval`!
     - **`kyrn print-est <file.kyrn> [--material pla|petg|abs|resin|al6061|steel|ti6al4v] [--process cnc|fdm|sla] [--json]`:** Exact analytic volume/mass, CNC billet stock envelope + chip-removal `%` + machining time/cost, and FDM/SLA shell+infill filament/resin weight + exact analytic `> 45°` overhang drop-column support volume + print time/cost!
@@ -48,12 +51,12 @@ kyrn/
 │   ├── kyrn-geom    # Stack NURBS, Greville NURBS projection, ISO-10303-42 analytic surfaces, quartic Torus raycast
 │   ├── kyrn-brep    # Arena B-Rep, Euler validator, B-Rep Healer, flat-array O(log F) BVH RayIndex, conformal UV grid tessellator
 │   ├── kyrn-sketch  # 2D parametric entities, 26-constraint LM solver, ISO 21771 external & internal ring involute gears
-│   ├── kyrn-ops     # Primitives, Extrude/Revolve/Sweep/Loft, Draft/Helix/HelicalGear/ISOThread, Mirror/Patterns, ISO/DIN Hardware Library, SheetMetal, DFM Auditor & Stock/Cost/3D-Print Estimator, Quadric+NURBS SSI, Parallel Booleans, Fillets, 3D Assembly Mate Solver & Clash Audit
-│   ├── kyrn-io      # Colored NAUO STEP AP214/AP242 exporter+hardened importer, STL/3MF/GLB, parallel HLR DXF/SVG + SECTION A-A + GD&T + ISO 6433 Exploded BOM Drawings, Offline HTML5 WebGL 3D Viewer
+│   ├── kyrn-ops     # Primitives, Extrude/Revolve/Sweep/Loft, Draft/Helix/HelicalGear/ISOThread, Mirror/Patterns, CNC Holes/Ribs, ISO/DIN Hardware, SheetMetal, Exact 3x3 Inertia, DFM & Stock/Cost/3D-Print Estimator, SSI, Booleans, Fillets, Mate Solver
+│   ├── kyrn-io      # Colored NAUO STEP AP214/AP242 exporter+importer, ROS 2/MuJoCo/IsaacSim URDF+STL, 3MF/GLB, parallel HLR DXF/SVG + SECTION A-A + GD&T + ISO 6433 Exploded BOM, Offline HTML5 WebGL 3D Viewer
 │   ├── kyrn-render  # Pure-Rust PNG, multi-threaded 2x2 SSAA GGX PBR, directional soft floor shadows, ISO 128 multi-material cutaways
 │   ├── kyrn-dsl     # Lexer, Parser (dot-methods & pipes), Evaluator & multi-level Feature-Tree Incremental EvalCache
-│   └── kyrn-cli     # `kyrn` binary (`build`, `eval`, `dfm`, `print-est`, `view`, `watch`, `render`, `inspect`, `sketch`, `mcp`, `bench`), 5-tool MCP
-└── examples/        # 5 industrial single parts + 5 multi-body assemblies (up to 11 bodies, incl. UCP204 pillow block & mirrored robotic gripper) + constrained 2D rocker sketch
+│   └── kyrn-cli     # `kyrn` binary (`build`, `eval`, `dfm`, `print-est`, `mass-props`, `view`, `watch`, `render`, `inspect`, `sketch`, `mcp`, `bench`), 5-tool MCP
+└── examples/        # 5 industrial single parts + 6 multi-body assemblies (up to 11 bodies, incl. 2-DOF URDF robotic arm & mirrored gripper) + constrained 2D rocker sketch
 ```
 
 ---
@@ -63,6 +66,14 @@ kyrn/
 All models below were compiled directly from `.kyrn` source, audited `VALID & WATERTIGHT` with `FACETED_BREP = 0` and zero hard clashes, and rendered by Kyrn's built-in pure-Rust multi-threaded PBR + HLR engines:
 
 ### Multi-Body Assembly Showcases
+
+#### 13. 2-DOF CNC Robotic Arm Joint Assembly — ROS 2 / MuJoCo / IsaacSim URDF (`examples/13_robotic_arm_joint_urdf.kyrn`)
+- **9 bodies / 6 unique BOM items | 243 analytic faces | `1,310.89 g` (`1.310 kg`) | 0 hard clashes across 10 mating pairs | Built in `68 ms` | Colored NAUO STEP AP242 (`FACETED_BREP = 0`) | Ready-to-simulate `robot.urdf` + 9 SI meter STL meshes!**
+- Ribbed anodized CNC base pedestal (`4× rib(...)` structural gussets + `4× counterbore_hole(...)` flush M6 SHCS mounts), **2× ISO 15 `ball_bearing("6204")`** (Waist Yaw `Z`-axis + Shoulder Pitch `Y`-axis), titanium rotating shoulder turret, and aluminum upper arm link with **2× 90° conical `countersink_hole(...)`** end-effector ports, exporting exact signed-tetrahedron SI `kg·m²` inertia tensors and declarative `revolute` URDF joints!
+
+| Exploded ISO 6433 Ballooned BOM Drawing (`--svg --explode 0.70`) | Assembled 4-View PBR & Section Cutaway (`--quad`) |
+| :---: | :---: |
+| ![2-DOF Robotic Arm Exploded BOM Drawing](docs/gallery/13_robotic_arm_urdf_exploded_bom.png) | ![2-DOF Robotic Arm PBR Quad & Cutaway](docs/gallery/13_robotic_arm_urdf_quad.png) |
 
 #### 12. Symmetric CNC Robotic Parallel Gripper Assembly (`examples/12_robotic_gripper_jaw_mirrored.kyrn`)
 - **11 bodies / 7 unique BOM items | 204 analytic faces | `271.76 g` | 0 hard clashes across 13 mating pairs | Built in `24 ms` | CNC DFM `100/100 PASS` on all machined & bearing bodies | Colored NAUO STEP AP242 (`FACETED_BREP = 0`)!**
@@ -148,26 +159,32 @@ irm https://raw.githubusercontent.com/bary-lab/kyrn/main/install.ps1 | iex
 ### Build from Source & Run
 
 ```bash
-# Build full ultra-compact single binary (1.21 MiB, zero external deps!)
+# Build full ultra-compact single binary (1.24 MiB, zero external deps!)
 cargo build --profile release-lite --bin kyrn
 
-# Or build headless lite profile (1.07 MiB!)
+# Or build headless lite profile (1.10 MiB!)
 cargo build --profile release-lite --no-default-features --features lite --bin kyrn
+
+# Compute exact signed-tetrahedron 3x3 inertia tensor (g*mm^2 & SI kg*m^2), CoM, principal moments & axes!
+./target/release-lite/kyrn mass-props examples/13_robotic_arm_joint_urdf.kyrn --json
+
+# Export a ready-to-simulate ROS 2 / MuJoCo / IsaacSim URDF package (`robot.urdf` + SI meter STL meshes!)
+./target/release-lite/kyrn build examples/13_robotic_arm_joint_urdf.kyrn --urdf ./robot_arm_urdf
 
 # Estimate CNC raw billet stock, chip-removal %, time & cost — OR FDM/SLA filament, overhang support volume & print time!
 ./target/release-lite/kyrn print-est examples/12_robotic_gripper_jaw_mirrored.kyrn --process cnc
 ./target/release-lite/kyrn print-est examples/12_robotic_gripper_jaw_mirrored.kyrn --process fdm --material pla --json
 
 # Run automated CNC / FDM / SLA / Sheet-Metal DFM manufacturability audit (0-100 score + concrete fix suggestions!)
-./target/release-lite/kyrn dfm examples/12_robotic_gripper_jaw_mirrored.kyrn --process cnc
+./target/release-lite/kyrn dfm examples/13_robotic_arm_joint_urdf.kyrn --process cnc
 ./target/release-lite/kyrn dfm examples/09_sheet_metal_z_bracket.kyrn --process sheet --json
 
 # Launch zero-dep Live Hot-Reload CAD Studio (in-place WebGL hot-swap on save + 1-click STEP/STL/GLB/SVG/BOM export!)
-./target/release-lite/kyrn watch examples/12_robotic_gripper_jaw_mirrored.kyrn --port 4175
+./target/release-lite/kyrn watch examples/13_robotic_arm_joint_urdf.kyrn --port 4175
 
 # Export Exploded Assembly Quad PNG + ISO 6433 Ballooned BOM SVG + CSV/JSON/Markdown BOM
-./target/release-lite/kyrn build examples/12_robotic_gripper_jaw_mirrored.kyrn \
-  --explode 0.75 --quad exploded_quad.png --svg exploded_bom.svg --bom bom.md --html exploded_viewer.html
+./target/release-lite/kyrn build examples/13_robotic_arm_joint_urdf.kyrn \
+  --explode 0.70 --quad exploded_quad.png --svg exploded_bom.svg --bom bom.md --html exploded_viewer.html
 
 # Audit an 8-body epicyclic planetary gearbox (BOM, weighted COM, colored NAUO STEP, exact B-Rep clash & DFM audit!)
 ./target/release-lite/kyrn eval examples/06_planetary_gearbox_assembly.kyrn
@@ -186,7 +203,7 @@ cargo build --profile release-lite --no-default-features --features lite --bin k
 # Start Slim 5-Tool JSON-RPC 2.0 MCP Server (with incremental feature-tree cache & automated DFM!)
 ./target/release-lite/kyrn mcp
 
-# Run full zero-warning test suite (96 test suites, 300+ chaos/stress/adversarial/DFM/mirror/hardware cases)
+# Run full zero-warning test suite (100 test suites, 320+ chaos/stress/adversarial/DFM/mirror/inertia/URDF cases)
 RUSTFLAGS="-D warnings" cargo test --workspace --release
 cargo clippy --workspace --all-targets -- -D warnings
 ```

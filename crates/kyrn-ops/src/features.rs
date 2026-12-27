@@ -4,12 +4,13 @@
 //! - `pattern_linear` / `pattern_circular` / `mirror_solid`
 
 use crate::boolean::{subtract, union};
+use crate::extrude::{extrude_profile, ExtrudeOptions};
 use crate::primitives::{make_cone, make_cylinder};
 use crate::revolve::{revolve_profile, RevolveOptions};
 use kyrn_brep::{BRep, FaceId, SolidId};
 use kyrn_geom::Surface;
 use kyrn_math::{Frame3, Transform, Vec2, Vec3};
-use kyrn_sketch::{Loop2D, Segment2D};
+use kyrn_sketch::{Loop2D, Profile2D, Segment2D};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone)]
@@ -464,6 +465,96 @@ pub fn circular_pattern_solid(
         acc = union(&acc, &inst, name);
     }
     acc
+}
+
+/// Build an exact analytic triangular or chamfered-top structural gusset/reinforcement rib
+/// extruded symmetrically by `thickness` along `frame.z` (`centered = true`).
+///
+/// In `frame` local 2D `(x, y)` coordinates:
+/// - Corner at `(0, 0)`, base run along `+x` to `(width, 0)`, vertical rise along `+y` to `(0, height)`.
+/// - If `top_flat > 0.0`, adds a flat CNC landing from `(0, height)` to `(top_flat, height)` before
+///   sloping down to `(width, 0)` (avoids razor-thin knife edges in CNC/3DP!).
+pub fn make_rib(
+    frame: Frame3,
+    width: f64,
+    height: f64,
+    thickness: f64,
+    top_flat: f64,
+    name: &str,
+) -> Result<BRep, String> {
+    if !width.is_finite() || width.abs() < 1e-4 {
+        return Err(format!("rib width ({width}) must be finite and non-zero"));
+    }
+    if !height.is_finite() || height <= 1e-4 {
+        return Err(format!("rib height ({height}) must be finite and > 0"));
+    }
+    if !thickness.is_finite() || thickness <= 1e-4 {
+        return Err(format!("rib thickness ({thickness}) must be finite and > 0"));
+    }
+    let sx = if width >= 0.0 { 1.0 } else { -1.0 };
+    let w = width.abs();
+    let tf = top_flat.clamp(0.0, w * 0.85);
+    let pts = if tf > 1e-4 {
+        vec![
+            Vec2::new(0.0, 0.0),
+            Vec2::new(sx * w, 0.0),
+            Vec2::new(sx * tf, height),
+            Vec2::new(0.0, height),
+        ]
+    } else {
+        vec![
+            Vec2::new(0.0, 0.0),
+            Vec2::new(sx * w, 0.0),
+            Vec2::new(0.0, height),
+        ]
+    };
+    let lp = Loop2D::from_polygon(&pts).ensure_ccw();
+    Ok(extrude_profile(
+        frame,
+        &Profile2D::simple(lp),
+        &ExtrudeOptions {
+            height: thickness,
+            centered: true,
+            draft_angle: 0.0,
+            feature_name: name.to_string(),
+        },
+    ))
+}
+
+/// Build an exact analytic triangular rib from 3 arbitrary non-collinear 3D points `(p0, p1, p2)`
+/// extruded symmetrically by `thickness` normal to the triangle plane.
+pub fn make_rib_3pts(
+    p0: Vec3,
+    p1: Vec3,
+    p2: Vec3,
+    thickness: f64,
+    name: &str,
+) -> Result<BRep, String> {
+    if !thickness.is_finite() || thickness <= 1e-4 {
+        return Err(format!("rib thickness ({thickness}) must be finite and > 0"));
+    }
+    let e1 = p1 - p0;
+    let e2 = p2 - p0;
+    let normal = e1
+        .cross(e2)
+        .try_normalize()
+        .ok_or("rib() 3 points are collinear")?;
+    let x_ax = e1.try_normalize().ok_or("rib() p0 == p1")?;
+    let frame = Frame3::from_origin_z_x(p0, normal, x_ax);
+    let a = frame.project_2d(p0);
+    let b = frame.project_2d(p1);
+    let c = frame.project_2d(p2);
+    let lp = Loop2D::from_polygon(&[a, b, c]).ensure_ccw();
+    Ok(extrude_profile(
+        frame,
+        &Profile2D::simple(lp),
+        &ExtrudeOptions {
+            height: thickness,
+            centered: true,
+            draft_angle: 0.0,
+            feature_name: name.to_string(),
+        },
+    ))
 }
 
 /// Helper: quick frustum/cone wrapper re-export check for countersink tools.

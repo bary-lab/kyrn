@@ -6,20 +6,23 @@
 
 [English README](README.md) | [竞品深度调研](COMPETITOR_ANALYSIS.md) | [性能与精度基准报告](BENCHMARK_REPORT.md) | [版本迭代日志](ITERATION_LOG.md)
 
-**Kyrn**（`v4.7.0`，51 个完整迭代版本）是一个从零打造的 **100% 纯 Rust、零外部 Crate、零 C++（`#![forbid(unsafe_code)]`）真解析 B-Rep / NURBS 参数化机械 CAD 内核**，旨在彻底摆脱数百 MB 的 OpenCASCADE (OCCT) C++ 编译与部署地狱，并在解析精度、自动化可制造性（DFM）审查、CNC 毛坯成本与 3D 打印估算、精确解析镜像与阵列、ISO 标准机械硬件库、多体配合装配、爆炸图与工程 BOM、钣金折弯展开、正交 `SECTION A-A` 剖视工程图、零依赖热重载 CAD Studio、离线 3D WebGL B-Rep 检查器、STEP NAUO 彩色互通以及 AI Agent 增量缓存闭环上全面超越三角网 OpenSCAD / Mesh CSG 引擎。
+**Kyrn**（`v4.8.0`，52 个完整迭代版本）是一个从零打造的 **100% 纯 Rust、零外部 Crate、零 C++（`#![forbid(unsafe_code)]`）真解析 B-Rep / NURBS 参数化机械 CAD 内核**，旨在彻底摆脱数百 MB 的 OpenCASCADE (OCCT) C++ 编译与部署地狱，并在解析精度、精确 3×3 转动惯量张量与 ROS 2 / MuJoCo / IsaacSim URDF 导出、自动化可制造性（DFM）审查、CNC 毛坯成本与 3D 打印估算、精确解析镜像与阵列、ISO 标准机械硬件库、多体配合装配、爆炸图与工程 BOM、钣金折弯展开、正交 `SECTION A-A` 剖视工程图、零依赖热重载 CAD Studio、离线 3D WebGL B-Rep 检查器、STEP NAUO 彩色互通以及 AI Agent 增量缓存闭环上全面超越三角网 OpenSCAD / Mesh CSG 引擎。
 
 ---
 
 ## 核心工程能力
 
-- **1.21 MiB 极致单二进制（`lite` 档仅 `1.07 MiB`）：** 零第三方依赖（100% Rust `std`）、零 OCCT、零 CGAL、零 Python，冷启动仅 **1.55–1.84 ms**，内置平坦数组 $O(\log F)$ BVH + `std::thread::scope` 多核并行加速，全面通过 `Linux / macOS / Windows` 三平台零警告 CI，100% 本地离线运行。
+- **1.24 MiB 极致单二进制（`lite` 档仅 `1.10 MiB`）：** 零第三方依赖（100% Rust `std`）、零 OCCT、零 CGAL、零 Python，冷启动仅 **1.55–1.84 ms**，内置平坦数组 $O(\log F)$ BVH + `std::thread::scope` 多核并行加速，全面通过 `Linux / macOS / Windows` 三平台零警告 CI，100% 本地离线运行。
 - **真解析 B-Rep 与精确 NURBS 拓扑引擎（绝不用三角网冒充 B-Rep）：**
   - Arena 规范拓扑结构（`Vertex / Edge / Wire / Loop / Face / Shell / Solid`），严格校验广义欧拉-庞加莱公式（$V - E + F - R = 2(S - G)$）、多壳内腔（$S \ge 2$）、**精确解析极值包围盒**（对圆/椭圆/圆柱/圆锥/球/环面闭式求解极值，彻底消除工程图弦高误差！）与特征语义血缘，内置 **B-Rep 拓扑自愈器（`heal_brep`）**。
   - 完整 ISO-10303-42 解析曲线与曲面：栈上零堆分配 NURBS 求值、Greville 控制网多圈螺旋投影、无 `sqrt` 四次多项式环面光线求交、以及 $O(N)$ 边共形结构化 UV 网格剖分。
 - **完整机械特征造型引擎：**
   - **2D 参数化约束求解器：** 26 种工程约束的 Levenberg-Marquardt 求解器（含 DOF / 雅可比秩诊断与 SVG 预览）。
   - **齿轮与实体螺纹：** ISO 21771 精确数学 NURBS **外啮合直齿轮**、**内齿圈（`internal_ring_gear`）**、**双三次扭转 NURBS 斜齿轮（`helical_gear`）**、以及单体无自交 `G=0` **ISO 68-1 60° 公制 3D 实体螺纹（`iso_thread`）**。
-  - **实体造型、精确解析镜像、阵列与变半径过渡：** 拉伸、旋转、扫掠（Bishop 标架 + 解析环面弯管）、$C^2$ NURBS 放样、**真解析拔模（`draft`）**、零扭转 3D 螺旋弹簧（`helix`）、**精确解析 B-Rep 镜像（`solid.mirror(plane="XY"|"YZ"|"XZ")`）**（严格保持正有向体积与外法向，覆盖所有二次曲面/环面/球面/NURBS 且 `FACETED_BREP = 0`！）、**`solid.linear_pattern(dx, dy, dz, count)`** 与 **`solid.circular_pattern(axis="X"|"Y"|"Z", count, angle=360)`**、**统一子午面解析倒圆角/倒斜角**、以及 **$C^1$ 变半径滚球 NURBS 倒圆角（`fillet(r_start=..., r_end=...)`）**。
+  - **实体造型、精确解析镜像、阵列、经典 CNC 特征与变半径过渡：** 拉伸、旋转、扫掠（Bishop 标架 + 解析环面弯管）、$C^2$ NURBS 放样、**真解析拔模（`draft`）**、零扭转 3D 螺旋弹簧（`helix`）、**精确解析 B-Rep 镜像（`solid.mirror(plane="XY"|"YZ"|"XZ")`）**（严格保持正有向体积与外法向，`FACETED_BREP = 0`！）、**`solid.linear_pattern`** 与 **`solid.circular_pattern`**、一行式 CNC **沉头孔（`counterbore_hole`）**、90° 解析圆锥 **埋头孔（`countersink_hole`）** 与 **结构加强筋（`rib`）**、**统一子午面解析倒圆角/倒斜角**、以及 **$C^1$ 变半径滚球 NURBS 倒圆角**。
+  - **精确 3×3 转动惯量张量（`kyrn mass-props`）与 ROS 2 / MuJoCo / IsaacSim URDF 导出（`--urdf`）：**
+    - **`kyrn mass-props <file.kyrn> [--material ...] [--json]`：** 精确有向四面体散度积分计算体积、质量、质心、3×3 惯量张量（`g·mm²` 与国际标准 SI `kg·m²`）、循环 Jacobi 主惯量与正交主轴，支持多体装配平行轴（Steiner）组合惯量！
+    - **`kyrn build <assembly.kyrn> --urdf <out_dir>`：** 一键导出可直接仿真的 `robot.urdf` + SI 米制 `meshes/*.stl` 机器人模型包（自动从 `mate_coaxial` 推导 `revolute`/`continuous` 旋转关节、从 `mate_flush` 推导 `fixed` 固定关节！）。
   - **BVH + 多核并行布尔与全矩阵 SSI：** 完整二次曲面/环面精确求交 + **UV 步进-牛顿 NURBS 求交**（`NURBS ∩ Plane` 任意斜切放样体、`NURBS ∩ Cylinder`、`NURBS ∩ NURBS`）与多壳 `BREP_WITH_VOIDS`。
   - **ISO / DIN 标准机械件库：** 直接在 `.kyrn` DSL 中调用的真解析水密标准件（严格 `FACETED_BREP = 0`）：**`iso_bolt(size="M3".."M12", len=...)`**（ISO 4762 内六角圆柱头螺钉）、**`iso_nut(size="M3".."M12")`**（ISO 4032 倒角六角螺母）、**`iso_washer(size="M3".."M12")`**（ISO 7089 平垫圈）、**`ball_bearing(code="608"|"6000"|"6001"|"6200"|"6201"|"6202"|"6204"|"6205")`**（ISO 15 深沟球轴承，含内外圈、保持架与精确 `SPHERICAL_SURFACE` 滚动钢球！）以及 **`keyway_shaft(d=..., len=..., key_w=..., key_d=..., key_len=...)`**（DIN 6885-A 圆头键槽轴）。
   - **自动化纯解析 B-Rep DFM 审计（`kyrn dfm`）与制造毛坯/成本/3D 打印估算（`kyrn print-est`）：**
@@ -42,6 +45,14 @@
 ## 工业级多体装配、钣金与剖视工程图实测展示
 
 ### 多体机械装配体展示（3D 配合求解 + 零干涉验证 + ISO 128 交替剖切）
+
+#### 13. 两自由度 CNC 机械臂关节总成 — ROS 2 / MuJoCo / IsaacSim URDF 就绪（`examples/13_robotic_arm_joint_urdf.kyrn`）
+- **9 个独立实体 / 6 组 BOM 明细 | 243 张解析曲面 | 总重 `1,310.89 g`（`1.310 kg`）| 10 组配合对 `0 硬干涉` | 构建仅 `68 ms` | 彩色 NAUO STEP AP242（`FACETED_BREP = 0`）| 一键导出 `robot.urdf` + 9 份 SI 米制 STL！**
+- 阳极蓝加强筋底座（`4× rib(...)` 结构筋板 + `4× counterbore_hole(...)` 齐平沉头 M6 安装孔）+ **2× ISO 15 `ball_bearing("6204")`**（腰部偏航 Z 轴 + 肩部俯仰 Y 轴双自由度）+ 钛合金旋转肩座 + 铝合金上臂连杆（含 **2× 90° 解析圆锥 `countersink_hole(...)`** 末端执行器接口），自动输出精确 SI `kg·m²` 惯量张量与 `revolute` 关节树！
+
+| 爆炸图 ISO 6433 气泡 BOM 工程图（`--svg --explode 0.70`） | 装配四视图 PBR 与剖切渲染（`--quad`） |
+| :---: | :---: |
+| ![两自由度机械臂关节爆炸气泡BOM工程图](docs/gallery/13_robotic_arm_urdf_exploded_bom.png) | ![两自由度机械臂关节PBR四视图与剖切](docs/gallery/13_robotic_arm_urdf_quad.png) |
 
 #### 12. 对称 CNC 机械臂平行夹爪执行器总成（`examples/12_robotic_gripper_jaw_mirrored.kyrn`）
 - **11 个独立实体 / 7 组 BOM 明细 | 204 张解析曲面 | 总重 `271.76 g` | 13 组配合对 `0 硬干涉` | 构建仅 `24 ms` | CNC DFM 全部机加件与轴承 `100/100 PASS` | 彩色 NAUO STEP AP242（`FACETED_BREP = 0`）！**
@@ -126,26 +137,32 @@ irm https://raw.githubusercontent.com/bary-lab/kyrn/main/install.ps1 | iex
 ### 从源码编译与运行
 
 ```bash
-# 编译全功能单二进制（1.21 MiB，零外部依赖！）
+# 编译全功能单二进制（1.24 MiB，零外部依赖！）
 cargo build --profile release-lite --bin kyrn
 
-# 编译极简 lite 档（1.07 MiB！）
+# 编译极简 lite 档（1.10 MiB！）
 cargo build --profile release-lite --no-default-features --features lite --bin kyrn
+
+# 计算精确有向四面体 3x3 转动惯量张量（g·mm² & SI kg·m²）、质心、主惯量与正交主轴！
+./target/release-lite/kyrn mass-props examples/13_robotic_arm_joint_urdf.kyrn --json
+
+# 一键导出 ROS 2 / MuJoCo / IsaacSim 仿真 URDF 模型包（robot.urdf + SI 米制 meshes/*.stl！）
+./target/release-lite/kyrn build examples/13_robotic_arm_joint_urdf.kyrn --urdf ./robot_arm_urdf
 
 # 估算 CNC 毛坯尺寸、去料率、机加工时与成本 —— 或 FDM/SLA 耗材重量、悬垂支撑体积与打印时间！
 ./target/release-lite/kyrn print-est examples/12_robotic_gripper_jaw_mirrored.kyrn --process cnc
 ./target/release-lite/kyrn print-est examples/12_robotic_gripper_jaw_mirrored.kyrn --process fdm --material pla --json
 
 # 运行自动化 CNC / FDM / SLA / 钣金 DFM 可制造性审查（0–100 评分 + 可执行修正建议！）
-./target/release-lite/kyrn dfm examples/12_robotic_gripper_jaw_mirrored.kyrn --process cnc
+./target/release-lite/kyrn dfm examples/13_robotic_arm_joint_urdf.kyrn --process cnc
 ./target/release-lite/kyrn dfm examples/09_sheet_metal_z_bracket.kyrn --process sheet --json
 
 # 启动零依赖实时热重载 CAD Studio（保存即原地刷新 WebGL + 一键下载 STEP/STL/GLB/SVG/BOM！）
-./target/release-lite/kyrn watch examples/12_robotic_gripper_jaw_mirrored.kyrn --port 4175
+./target/release-lite/kyrn watch examples/13_robotic_arm_joint_urdf.kyrn --port 4175
 
 # 导出多体爆炸四视图 PBR + ISO 6433 气泡 BOM 工程图 + Markdown/CSV/JSON BOM
-./target/release-lite/kyrn build examples/12_robotic_gripper_jaw_mirrored.kyrn \
-  --explode 0.75 --quad exploded_quad.png --svg exploded_bom.svg --bom bom.md --html exploded_viewer.html
+./target/release-lite/kyrn build examples/13_robotic_arm_joint_urdf.kyrn \
+  --explode 0.70 --quad exploded_quad.png --svg exploded_bom.svg --bom bom.md --html exploded_viewer.html
 
 # 审计八体周转行星齿轮箱（多材质 BOM、加权质心、彩色 NAUO STEP、B-Rep 干涉检测与 DFM 评分）
 ./target/release-lite/kyrn eval examples/06_planetary_gearbox_assembly.kyrn
@@ -164,7 +181,7 @@ cargo build --profile release-lite --no-default-features --features lite --bin k
 # 启动内置特征树增量缓存与自动化 DFM 的 Slim 5 工具 MCP 服务器（stdio）
 ./target/release-lite/kyrn mcp
 
-# 运行全量零警告测试与 Clippy 门禁（96 组测试函数，300+ 组混沌/压力/对抗/DFM/镜像/标准件验证）
+# 运行全量零警告测试与 Clippy 门禁（100 组测试函数，320+ 组混沌/压力/对抗/DFM/镜像/惯量/URDF 验证）
 RUSTFLAGS="-D warnings" cargo test --workspace --release
 cargo clippy --workspace --all-targets -- -D warnings
 ```

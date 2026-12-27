@@ -7,8 +7,8 @@ use kyrn_ops::{
     draft_solid, extrude_profile, fillet_edge_variable_radius, fillet_edges, intersect,
     linear_pattern_solid, loft_profiles, make_ball_bearing, make_box, make_cone, make_cylinder,
     make_helical_gear, make_helical_spring, make_hole_tool, make_internal_ring_gear, make_iso_bolt,
-    make_iso_metric_thread, make_iso_nut, make_iso_washer, make_keyway_shaft,
-    make_sheet_metal_part, make_sphere, make_torus, mirror_brep, mirror_solid,
+    make_iso_metric_thread, make_iso_nut, make_iso_washer, make_keyway_shaft, make_rib,
+    make_rib_3pts, make_sheet_metal_part, make_sphere, make_torus, mirror_brep, mirror_solid,
     pattern_circular_subtract, pattern_circular_union, pattern_linear_subtract,
     pattern_linear_union, revolve_profile, shell_solid, subtract, sweep_helix,
     sweep_pipe_polyline, sweep_profile, union, Assembly, BendFlange, EdgeQuery, EdgeSelector,
@@ -1488,11 +1488,26 @@ impl Env {
                 Ok(Value::Solid(s))
             }
 
-            // Standalone Hole Tool (for use inside pattern_circular / pattern_linear blocks!)
+            // Standalone Hole Tools (for use inside pattern_circular / pattern_linear blocks!)
             "hole" => {
                 let spec = parse_hole_spec(&kw)?;
                 let tool = make_hole_tool(&spec, 200.0);
                 Ok(Value::HoleTool(tool))
+            }
+            "counterbore_hole" => {
+                let spec = parse_counterbore_spec(&pos, &kw)?;
+                let tool = make_hole_tool(&spec, 200.0);
+                Ok(Value::HoleTool(tool))
+            }
+            "countersink_hole" => {
+                let spec = parse_countersink_spec(&pos, &kw)?;
+                let tool = make_hole_tool(&spec, 200.0);
+                Ok(Value::HoleTool(tool))
+            }
+            "rib" => {
+                let s = eval_rib_solid(&pos, &kw)?;
+                self.record("rib", &s);
+                Ok(Value::Solid(s))
             }
 
             // Booleans as standalone calls
@@ -1571,8 +1586,18 @@ impl Env {
                     .ok_or("mate_coaxial requires target")?
                     .as_str()?
                     .to_string();
+                let axis_opt = if kw.contains_key("axis") {
+                    Some(parse_axis(&kw, "axis", Vec3::Z)?)
+                } else {
+                    None
+                };
+                let pivot_opt = kw
+                    .get("at")
+                    .or_else(|| kw.get("pivot"))
+                    .map(|v| require_finite_vec3(v.as_vec3()?, "mate_coaxial.at"))
+                    .transpose()?;
                 if let Some(ref mut asm) = self.assembly {
-                    asm.mate_coaxial(&part, &target)?;
+                    asm.mate_coaxial_axis(&part, &target, axis_opt, pivot_opt)?;
                 }
                 Ok(Value::Bool(true))
             }
@@ -1880,11 +1905,29 @@ impl Env {
                 self.record("intersect", &s);
                 Ok(Value::Solid(s))
             }
-            // Mechanical Hole feature piped directly onto Solid!
+            // Mechanical Hole & Rib features piped/chained directly onto Solid!
             (Value::Solid(solid), "hole") => {
                 let spec = parse_hole_spec(&kw)?;
                 let out = add_hole(&solid, &spec, "hole");
                 self.record(&format!("hole(d={:.2})", spec.diameter), &out);
+                Ok(Value::Solid(out))
+            }
+            (Value::Solid(solid), "counterbore_hole") => {
+                let spec = parse_counterbore_spec(&pos, &kw)?;
+                let out = add_hole(&solid, &spec, "counterbore_hole");
+                self.record(&format!("counterbore_hole(d={:.2})", spec.diameter), &out);
+                Ok(Value::Solid(out))
+            }
+            (Value::Solid(solid), "countersink_hole") => {
+                let spec = parse_countersink_spec(&pos, &kw)?;
+                let out = add_hole(&solid, &spec, "countersink_hole");
+                self.record(&format!("countersink_hole(d={:.2})", spec.diameter), &out);
+                Ok(Value::Solid(out))
+            }
+            (Value::Solid(solid), "rib") => {
+                let r_solid = eval_rib_solid(&pos, &kw)?;
+                let out = union(&solid, &r_solid, "rib");
+                self.record("rib", &out);
                 Ok(Value::Solid(out))
             }
             // Circular Pattern (supports both `base | pattern_circular(...) { feat }` AND `solid.circular_pattern(axis="Z", count=6, angle=360)`!)
@@ -2430,6 +2473,14 @@ impl Value {
         match self {
             Self::Vec3(v) => Ok(*v),
             Self::Vec2(v) => Ok(Vec3::new(v.x, v.y, 0.0)),
+            Self::List(items) if items.len() == 3 => Ok(Vec3::new(
+                items[0].as_num()?,
+                items[1].as_num()?,
+                items[2].as_num()?,
+            )),
+            Self::List(items) if items.len() == 2 => {
+                Ok(Vec3::new(items[0].as_num()?, items[1].as_num()?, 0.0))
+            }
             _ => Err(format!("Expected 3D vector (x, y, z), got {}", self.kind_str())),
         }
     }
@@ -2628,6 +2679,172 @@ fn parse_hole_spec(kw: &HashMap<String, Value>) -> Result<HoleSpec, String> {
         countersink,
         drill_tip,
     })
+}
+
+fn parse_counterbore_spec(pos: &[Value], kw: &HashMap<String, Value>) -> Result<HoleSpec, String> {
+    let d = require_positive(get_num(pos, kw, "d", 0)?, "counterbore_hole.d")?;
+    let cb_d = require_positive(
+        kw.get("cb_d")
+            .or_else(|| kw.get("cbore_d"))
+            .or_else(|| pos.get(1))
+            .ok_or("counterbore_hole() requires `cb_d`")?
+            .as_num()?,
+        "counterbore_hole.cb_d",
+    )?;
+    if cb_d <= d {
+        return Err(format!(
+            "counterbore_hole() cb_d ({cb_d:.2}) must be > d ({d:.2})"
+        ));
+    }
+    let cb_depth = require_positive(
+        kw.get("cb_depth")
+            .or_else(|| kw.get("cbore_depth"))
+            .or_else(|| pos.get(2))
+            .ok_or("counterbore_hole() requires `cb_depth`")?
+            .as_num()?,
+        "counterbore_hole.cb_depth",
+    )?;
+    let depth = match kw.get("depth").or_else(|| pos.get(3)) {
+        None => None,
+        Some(Value::Str(s)) if s == "through" => None,
+        Some(v) => Some(require_positive(v.as_num()?, "counterbore_hole.depth")?),
+    };
+    let origin = require_finite_vec3(
+        kw.get("at")
+            .ok_or("counterbore_hole() requires `at=(x, y, z)` or `at=[x, y, z]`")?
+            .as_vec3()?,
+        "counterbore_hole.at",
+    )?;
+    let axis = parse_axis(kw, "axis", -Vec3::Z)?;
+    Ok(HoleSpec {
+        origin,
+        axis,
+        diameter: d,
+        depth,
+        counterbore: Some((cb_d, cb_depth)),
+        countersink: None,
+        drill_tip: get_bool(kw, "drill_tip", false),
+    })
+}
+
+fn parse_countersink_spec(pos: &[Value], kw: &HashMap<String, Value>) -> Result<HoleSpec, String> {
+    let d = require_positive(get_num(pos, kw, "d", 0)?, "countersink_hole.d")?;
+    let cs_d = require_positive(
+        kw.get("cs_d")
+            .or_else(|| kw.get("csink_d"))
+            .or_else(|| pos.get(1))
+            .ok_or("countersink_hole() requires `cs_d`")?
+            .as_num()?,
+        "countersink_hole.cs_d",
+    )?;
+    if cs_d <= d {
+        return Err(format!(
+            "countersink_hole() cs_d ({cs_d:.2}) must be > d ({d:.2})"
+        ));
+    }
+    let depth = match kw.get("depth").or_else(|| pos.get(2)) {
+        None => None,
+        Some(Value::Str(s)) if s == "through" => None,
+        Some(v) => Some(require_positive(v.as_num()?, "countersink_hole.depth")?),
+    };
+    let raw_ang = kw
+        .get("angle")
+        .or_else(|| kw.get("csink_angle"))
+        .and_then(|v| v.as_num().ok())
+        .unwrap_or(90.0_f64.to_radians());
+    let angle = if raw_ang > std::f64::consts::PI {
+        raw_ang.to_radians()
+    } else {
+        raw_ang
+    };
+    if !(0.1..std::f64::consts::PI - 0.05).contains(&angle) {
+        return Err("countersink_hole() angle must be in (6 deg, 177 deg)".to_string());
+    }
+    let origin = require_finite_vec3(
+        kw.get("at")
+            .ok_or("countersink_hole() requires `at=(x, y, z)` or `at=[x, y, z]`")?
+            .as_vec3()?,
+        "countersink_hole.at",
+    )?;
+    let axis = parse_axis(kw, "axis", -Vec3::Z)?;
+    Ok(HoleSpec {
+        origin,
+        axis,
+        diameter: d,
+        depth,
+        counterbore: None,
+        countersink: Some((cs_d, angle)),
+        drill_tip: get_bool(kw, "drill_tip", false),
+    })
+}
+
+fn eval_rib_solid(pos: &[Value], kw: &HashMap<String, Value>) -> Result<BRep, String> {
+    // Form A: 3 explicit 3D vertices `rib(p0=..., p1=..., p2=..., t=...)`
+    if let (Some(v0), Some(v1), Some(v2)) = (kw.get("p0"), kw.get("p1"), kw.get("p2")) {
+        let p0 = require_finite_vec3(v0.as_vec3()?, "rib.p0")?;
+        let p1 = require_finite_vec3(v1.as_vec3()?, "rib.p1")?;
+        let p2 = require_finite_vec3(v2.as_vec3()?, "rib.p2")?;
+        let t = require_positive(
+            kw.get("t")
+                .or_else(|| kw.get("thickness"))
+                .map(|v| v.as_num())
+                .transpose()?
+                .unwrap_or(6.0),
+            "rib.t",
+        )?;
+        return make_rib_3pts(p0, p1, p2, t, "rib");
+    }
+
+    // Form B: right-triangular / chamfered CNC gusset `rib(w=..., h=..., t=..., at=..., plane="XZ"|"YZ"|"XY", top_flat=...)`
+    let w = require_finite(get_num(pos, kw, "w", 0)?, "rib.w")?;
+    let h = require_positive(get_num(pos, kw, "h", 1)?, "rib.h")?;
+    let t = require_positive(
+        kw.get("t")
+            .or_else(|| kw.get("thickness"))
+            .or_else(|| pos.get(2))
+            .map(|v| v.as_num())
+            .transpose()?
+            .unwrap_or(6.0),
+        "rib.t",
+    )?;
+    let top_flat = require_non_neg(
+        kw.get("top_flat")
+            .and_then(|v| v.as_num().ok())
+            .unwrap_or(0.0),
+        "rib.top_flat",
+    )?;
+    let at = require_finite_vec3(
+        kw.get("at")
+            .and_then(|v| v.as_vec3().ok())
+            .unwrap_or(Vec3::ZERO),
+        "rib.at",
+    )?;
+    let plane_str = kw
+        .get("plane")
+        .and_then(|v| v.as_str().ok())
+        .unwrap_or("XZ");
+    let frame = match plane_str.trim().to_ascii_uppercase().as_str() {
+        "XZ" | "ZX" => Frame3 {
+            origin: at,
+            x: Vec3::X,
+            y: Vec3::Z,
+            z: -Vec3::Y,
+        },
+        "YZ" | "ZY" => Frame3 {
+            origin: at,
+            x: Vec3::Y,
+            y: Vec3::Z,
+            z: Vec3::X,
+        },
+        "XY" | "YX" => Frame3 {
+            origin: at,
+            x: Vec3::X,
+            y: Vec3::Y,
+            z: Vec3::Z,
+        },
+        other => return Err(format!("rib() unknown plane '{other}'; expected XZ, YZ, or XY")),
+    };
+    make_rib(frame, w, h, t, top_flat, "rib")
 }
 
 /// Parse and evaluate a `.kyrn` parametric CAD script into an exact analytic `BRep` solid!

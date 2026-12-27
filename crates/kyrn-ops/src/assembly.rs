@@ -68,10 +68,44 @@ pub struct BomItem {
     pub rgb: [f64; 3],
 }
 
+/// Recorded 3D mechanical mate constraint kind for kinematic URDF tree inference.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MateKind {
+    Coaxial { axis: Vec3, origin: Vec3 },
+    Flush,
+    GearMesh { axis: Vec3, origin: Vec3 },
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct AssemblyMate {
+    pub child_idx: usize,
+    pub parent_idx: usize,
+    pub kind: MateKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KinematicJointKind {
+    Fixed,
+    Revolute,
+    Continuous,
+}
+
+#[derive(Debug, Clone)]
+pub struct KinematicJoint {
+    pub name: String,
+    pub kind: KinematicJointKind,
+    pub parent_idx: usize,
+    pub child_idx: usize,
+    /// Joint pivot in world millimeters.
+    pub pivot_mm: Vec3,
+    pub axis: Vec3,
+}
+
 #[derive(Debug, Clone)]
 pub struct Assembly {
     pub name: String,
     pub parts: Vec<AssemblyPart>,
+    pub mates: Vec<AssemblyMate>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,6 +155,7 @@ impl Assembly {
         Self {
             name: name.into(),
             parts: Vec::new(),
+            mates: Vec::new(),
         }
     }
 
@@ -191,15 +226,44 @@ impl Assembly {
         };
     }
 
-    /// 3D Mechanical Mate: align `part`'s XY centroid coaxially with `target`'s XY centroid
-    /// (uses exact mass centroid so odd-toothed gears align on their true pitch axis!).
+    /// 3D Mechanical Mate: align `part` coaxially with `target` along `Vec3::Z` (backward-compatible).
     pub fn mate_coaxial(&mut self, part_name: &str, target_name: &str) -> Result<(), String> {
+        self.mate_coaxial_axis(part_name, target_name, None, None)
+    }
+
+    /// 3D Mechanical Mate: align `part` coaxially with `target` along `axis` (default `+Z`) and
+    /// record the exact kinematic revolute joint `(axis, pivot)` for URDF export!
+    /// If `pivot_override` is provided, preserves the part's exact placement while recording the
+    /// revolute joint axis & pivot origin cleanly (ideal for asymmetric robotic arm links!).
+    pub fn mate_coaxial_axis(
+        &mut self,
+        part_name: &str,
+        target_name: &str,
+        axis_opt: Option<Vec3>,
+        pivot_override: Option<Vec3>,
+    ) -> Result<(), String> {
         let ip = self.find_part_idx(part_name)?;
         let it = self.find_part_idx(target_name)?;
-        let cp = self.parts[ip].brep.mass_properties(Some(SolidId(0))).centroid;
-        let ct = self.parts[it].brep.mass_properties(Some(SolidId(0))).centroid;
-        let delta = Vec3::new(ct.x - cp.x, ct.y - cp.y, 0.0);
-        self.apply_delta_transform(ip, &Transform::translate(delta));
+        let ax = axis_opt
+            .and_then(|a| a.try_normalize())
+            .unwrap_or(Vec3::Z);
+        let origin = if let Some(piv) = pivot_override {
+            piv
+        } else {
+            let cp = self.parts[ip].brep.mass_properties(Some(SolidId(0))).centroid;
+            let ct = self.parts[it].brep.mass_properties(Some(SolidId(0))).centroid;
+            let diff = ct - cp;
+            let delta = diff - ax * diff.dot(ax);
+            if delta.norm() > 1e-9 {
+                self.apply_delta_transform(ip, &Transform::translate(delta));
+            }
+            ct
+        };
+        self.mates.push(AssemblyMate {
+            child_idx: ip,
+            parent_idx: it,
+            kind: MateKind::Coaxial { axis: ax, origin },
+        });
         Ok(())
     }
 
@@ -229,6 +293,11 @@ impl Assembly {
         };
         let dz = (zt + offset) - zp;
         self.apply_delta_transform(ip, &Transform::translate(Vec3::new(0.0, 0.0, dz)));
+        self.mates.push(AssemblyMate {
+            child_idx: ip,
+            parent_idx: it,
+            kind: MateKind::Flush,
+        });
         Ok(())
     }
 
@@ -290,7 +359,117 @@ impl Assembly {
             self.apply_delta_transform(ip, &xf);
             self.parts[ip].mate_radial = Some((it, radial_dir));
         }
+        let gear_origin = self.parts[ip].brep.mass_properties(Some(SolidId(0))).centroid;
+        self.mates.push(AssemblyMate {
+            child_idx: ip,
+            parent_idx: it,
+            kind: MateKind::GearMesh {
+                axis: Vec3::Z,
+                origin: gear_origin,
+            },
+        });
         Ok(())
+    }
+
+    /// Infer a clean, cycle-free kinematic joint tree (rooted at the anchor housing/base link)
+    /// from declared `mate_coaxial`, `mate_flush`, and `mate_gear_mesh` constraints for URDF export.
+    pub fn infer_kinematic_tree(&self) -> (usize, Vec<KinematicJoint>) {
+        let n = self.parts.len();
+        if n == 0 {
+            return (0, Vec::new());
+        }
+        let bbs: Vec<BBox3> = self.parts.iter().map(|p| p.brep.bbox()).collect();
+        // Root link = largest bounding-box volume body (housing / base pedestal)
+        let root_idx = (0..n)
+            .max_by(|&a, &b| {
+                let va = bbs[a].size().x * bbs[a].size().y * bbs[a].size().z;
+                let vb = bbs[b].size().x * bbs[b].size().y * bbs[b].size().z;
+                va.total_cmp(&vb)
+            })
+            .unwrap_or(0);
+
+        // Prefer the most kinematic mate per child (Coaxial/GearMesh beats Flush if both declared)
+        let mut best_mate: Vec<Option<AssemblyMate>> = vec![None; n];
+        for &m in &self.mates {
+            if m.child_idx >= n || m.parent_idx >= n || m.child_idx == m.parent_idx {
+                continue;
+            }
+            let replace = match best_mate[m.child_idx] {
+                None => true,
+                Some(prev) => matches!(prev.kind, MateKind::Flush) && !matches!(m.kind, MateKind::Flush),
+            };
+            if replace {
+                best_mate[m.child_idx] = Some(m);
+            }
+        }
+
+        // BFS from root_idx to guarantee a strictly cycle-free spanning tree
+        let mut in_tree = vec![false; n];
+        in_tree[root_idx] = true;
+        let mut joints: Vec<KinematicJoint> = Vec::with_capacity(n.saturating_sub(1));
+
+        let mut progressed = true;
+        while progressed {
+            progressed = false;
+            for child_idx in 0..n {
+                if in_tree[child_idx] {
+                    continue;
+                }
+                if let Some(m) = best_mate[child_idx] {
+                    if in_tree[m.parent_idx] {
+                        let (kind, pivot_mm, axis) = match m.kind {
+                            MateKind::Coaxial { axis, origin } => {
+                                let name_lc = self.parts[child_idx].name.to_ascii_lowercase();
+                                let k = if name_lc.contains("gear") || name_lc.contains("shaft") {
+                                    KinematicJointKind::Continuous
+                                } else {
+                                    KinematicJointKind::Revolute
+                                };
+                                (k, origin, axis)
+                            }
+                            MateKind::GearMesh { axis, origin } => {
+                                (KinematicJointKind::Continuous, origin, axis)
+                            }
+                            MateKind::Flush => (KinematicJointKind::Fixed, bbs[child_idx].center(), Vec3::Z),
+                        };
+                        joints.push(KinematicJoint {
+                            name: format!(
+                                "joint_{}_to_{}",
+                                self.parts[m.parent_idx].name, self.parts[child_idx].name
+                            ),
+                            kind,
+                            parent_idx: m.parent_idx,
+                            child_idx,
+                            pivot_mm,
+                            axis,
+                        });
+                        in_tree[child_idx] = true;
+                        progressed = true;
+                    }
+                }
+            }
+        }
+
+        // Attach any remaining unmated bodies (or disconnected mate cycles) cleanly as fixed children of root
+        for child_idx in 0..n {
+            if in_tree[child_idx] {
+                continue;
+            }
+            joints.push(KinematicJoint {
+                name: format!(
+                    "joint_{}_to_{}",
+                    self.parts[root_idx].name, self.parts[child_idx].name
+                ),
+                kind: KinematicJointKind::Fixed,
+                parent_idx: root_idx,
+                child_idx,
+                pivot_mm: bbs[child_idx].center(),
+                axis: Vec3::Z,
+            });
+            in_tree[child_idx] = true;
+        }
+
+        (root_idx, joints)
     }
 
     pub fn bbox(&self) -> BBox3 {
@@ -526,6 +705,10 @@ impl Assembly {
         // Fastener columns seated at off-center (x, y) mounting stations: (station_xy, part_indices)
         let mut fastener_cols: Vec<((f64, f64), Vec<usize>)> = Vec::new();
 
+        // Track explicit coaxial mates whose parent is NOT anchor (child inherits parent's exploded shift!)
+        let mut child_coax_y: Vec<(usize, usize)> = Vec::new();
+        let mut child_coax_x: Vec<(usize, usize)> = Vec::new();
+
         for i in 0..n {
             if i == anchor_idx {
                 continue;
@@ -534,6 +717,40 @@ impl Assembly {
                 radial_parts.push((i, target_idx, r_dir));
                 continue;
             }
+
+            // Honor explicitly declared `mate_coaxial` axis before heuristic cylinder detection!
+            let declared_coax = self
+                .mates
+                .iter()
+                .rev()
+                .find(|m| m.child_idx == i && matches!(m.kind, MateKind::Coaxial { .. }));
+            if let Some(m) = declared_coax {
+                if let MateKind::Coaxial { axis, .. } = m.kind {
+                    if axis.z.abs() > 0.9 {
+                        if centroids[i].z < ac.z - 0.12 * z_span && bbs[i].max.z < anchor_bb.max.z - 1e-3 {
+                            down_parts.push(i);
+                        } else {
+                            up_parts.push(i);
+                        }
+                        continue;
+                    } else if axis.y.abs() > 0.9 {
+                        if m.parent_idx != anchor_idx {
+                            child_coax_y.push((i, m.parent_idx));
+                        } else {
+                            horiz_y_parts.push(i);
+                        }
+                        continue;
+                    } else if axis.x.abs() > 0.9 {
+                        if m.parent_idx != anchor_idx {
+                            child_coax_x.push((i, m.parent_idx));
+                        } else {
+                            horiz_x_parts.push(i);
+                        }
+                        continue;
+                    }
+                }
+            }
+
             let c = centroids[i];
             let dom_ax = dominant_cyl_axis(&self.parts[i].brep);
             if dom_ax.is_some_and(|a| a.y.abs() > 0.9)
@@ -687,6 +904,41 @@ impl Assembly {
         for (idx, target_idx, r_dir) in radial_parts {
             let axial_z = base_offsets[target_idx].z;
             base_offsets[idx] = Vec3::new(r_dir.x * radial_burst, r_dir.y * radial_burst, axial_z);
+        }
+
+        // Hierarchical horizontal coaxial children (e.g. DOF-2 shoulder bearing & upper arm mated
+        // to an already +Z-exploded DOF-1 shoulder turret!): inherit parent's exploded offset and
+        // telescope cleanly along -Y (or +X) in front of their parent!
+        if !child_coax_y.is_empty() {
+            // Order closer-to-parent (higher max.y / inside bore) first, outer arm next
+            child_coax_y.sort_by(|&(a, _), &(b, _)| bbs[b].max.y.total_cmp(&bbs[a].max.y));
+            let mut parent_cursors: std::collections::HashMap<usize, f64> =
+                std::collections::HashMap::new();
+            let gap_y = (anchor_bb.size().y * 0.28).clamp(24.0, 38.0);
+            for (idx, parent_idx) in child_coax_y {
+                let p_off = base_offsets[parent_idx];
+                let cursor = parent_cursors
+                    .entry(parent_idx)
+                    .or_insert(bbs[parent_idx].min.y - gap_y);
+                let dy = *cursor - bbs[idx].max.y;
+                base_offsets[idx] = p_off + Vec3::new(0.0, dy, 0.0);
+                *cursor -= bbs[idx].size().y + gap_y * 0.85;
+            }
+        }
+        if !child_coax_x.is_empty() {
+            child_coax_x.sort_by(|&(a, _), &(b, _)| bbs[a].min.x.total_cmp(&bbs[b].min.x));
+            let mut parent_cursors: std::collections::HashMap<usize, f64> =
+                std::collections::HashMap::new();
+            let gap_x = (anchor_bb.size().x * 0.28).clamp(24.0, 38.0);
+            for (idx, parent_idx) in child_coax_x {
+                let p_off = base_offsets[parent_idx];
+                let cursor = parent_cursors
+                    .entry(parent_idx)
+                    .or_insert(bbs[parent_idx].max.x + gap_x);
+                let dx = *cursor - bbs[idx].min.x;
+                base_offsets[idx] = p_off + Vec3::new(dx, 0.0, 0.0);
+                *cursor += bbs[idx].size().x + gap_x * 0.85;
+            }
         }
 
         base_offsets.into_iter().map(|v| v * factor).collect()

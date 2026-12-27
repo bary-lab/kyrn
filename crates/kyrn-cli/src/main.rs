@@ -13,14 +13,16 @@ use kyrn_io::{export_assembly_exploded_bom_svg, AssemblyBomRow, AssemblyDrawingP
 use kyrn_io::{
     export_3mf, export_assembly_html_viewer_opts, export_dxf, export_dxf_section, export_glb,
     export_html_viewer, export_step, export_step_assembly_styled, export_stl_binary,
-    export_svg_4view, export_svg_4view_section, import_step, validate_step, StepAssemblyPart,
-    StepSchema, ViewerOptions, ViewerPart,
+    export_svg_4view, export_svg_4view_section, export_urdf, import_step, validate_step,
+    StepAssemblyPart, StepSchema, UrdfJointKind, UrdfJointSpec, UrdfLinkSpec, ViewerOptions,
+    ViewerPart,
 };
 use kyrn_ops::{
-    bom_items_to_csv, bom_items_to_json, bom_items_to_markdown, density_g_cm3,
-    estimate_assembly_manufacturing, estimate_manufacturing, material_step_rgb,
-    run_assembly_dfm_audit, run_dfm_audit, single_part_bom, Assembly, ClashStatus, DfmProcess,
-    EstimateMaterial, EstimateProcess,
+    bom_items_to_csv, bom_items_to_json, bom_items_to_markdown, compute_assembly_inertia,
+    compute_rigid_body_inertia, density_g_cm3, estimate_assembly_manufacturing,
+    estimate_manufacturing, material_step_rgb, run_assembly_dfm_audit, run_dfm_audit,
+    single_part_bom, Assembly, ClashStatus, DfmProcess, EstimateMaterial, EstimateProcess,
+    KinematicJointKind,
 };
 use std::env;
 use std::fs;
@@ -37,12 +39,13 @@ fn print_help() {
                                   [--section-dxf out_sec.dxf] [--flat-dxf flat.dxf]\n\
                                   [--svg out.svg] [--section-svg out_sec.svg]\n\
                                   [--bom out.json|csv|md] [--explode 0.6]\n\
-                                  [--html viewer.html]\n\
+                                  [--urdf out_dir] [--html viewer.html]\n\
                                   [--png out.png] [--quad out_quad.png]\n\
                                   [--material aluminum|steel|titanium|blue|brass]\n\
-           kyrn eval  <file.kyrn> [--material aluminum|steel|titanium] [--min-wall 1.5] [--process cnc|fdm|sla|sheet] [--json]\n\
-           kyrn dfm   <file.kyrn> [--process cnc|fdm|sla|sheet] [--json]\n\
-           kyrn print-est <file.kyrn> [--material pla|petg|abs|resin|al6061|steel|ti6al4v] [--process cnc|fdm|sla] [--json]\n\
+           kyrn eval       <file.kyrn> [--material aluminum|steel|titanium] [--min-wall 1.5] [--process cnc|fdm|sla|sheet] [--json]\n\
+           kyrn dfm        <file.kyrn> [--process cnc|fdm|sla|sheet] [--json]\n\
+           kyrn print-est  <file.kyrn> [--material pla|petg|abs|resin|al6061|steel|ti6al4v] [--process cnc|fdm|sla] [--json]\n\
+           kyrn mass-props <file.kyrn> [--material pla|petg|abs|resin|al6061|steel|ti6al4v|brass] [--json]\n\
            kyrn view  <file.kyrn> -o <viewer.html> [--explode 0.6] [--material aluminum|...]\n\
            kyrn watch <file.kyrn> [--port 4175] [--explode 0.0] [--material aluminum|...]\n\
            kyrn render <file.kyrn> -o <out.png> [--quad] [--explode 0.6] [--width 800] [--height 600]\n\
@@ -68,6 +71,7 @@ fn main() {
         "eval" => cmd_eval(&args[1..]),
         "dfm" => cmd_dfm(&args[1..]),
         "print-est" => cmd_print_est(&args[1..]),
+        "mass-props" => cmd_mass_props(&args[1..]),
         "view" => cmd_view(&args[1..]),
         "watch" => cmd_watch(&args[1..]),
         "render" => cmd_render(&args[1..]),
@@ -115,6 +119,7 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     let mut svg_out: Option<String> = None;
     let mut section_svg_out: Option<String> = None;
     let mut bom_out: Option<String> = None;
+    let mut urdf_out: Option<String> = None;
     let mut html_out: Option<String> = None;
     let mut png_out: Option<String> = None;
     let mut quad_out: Option<String> = None;
@@ -167,6 +172,10 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
                 i += 1;
                 bom_out = args.get(i).cloned();
             }
+            "--urdf" => {
+                i += 1;
+                urdf_out = args.get(i).cloned();
+            }
             "--explode" => {
                 i += 1;
                 if let Some(v) = args.get(i) {
@@ -199,6 +208,9 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     if let Some(ref asm) = out.assembly {
         if let Some(ref p) = html_out {
             write_assembly_viewer(asm, p, explode)?;
+        }
+        if let Some(ref dir) = urdf_out {
+            write_assembly_urdf(asm, Path::new(dir))?;
         }
         return finish_assembly_build(
             asm,
@@ -314,6 +326,26 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         );
         fs::write(p, &html).map_err(|e| e.to_string())?;
         println!("  HTML -> {p} ({} bytes, offline WebGL B-Rep inspector)", html.len());
+    }
+    if let Some(ref dir) = urdf_out {
+        let mat = EstimateMaterial::parse(&material).unwrap_or(EstimateMaterial::Al6061);
+        let inertia = compute_rigid_body_inertia(&out.solid, Some(SolidId(0)), &out.part_name, mat);
+        let t = inertia.inertia_kg_m2;
+        let link = UrdfLinkSpec {
+            name: &out.part_name,
+            brep: &out.solid,
+            rgb: material_step_rgb(&material),
+            mass_kg: inertia.mass_kg,
+            com_m: inertia.com_m,
+            inertia_si: [t.ixx, t.iyy, t.izz, t.ixy, t.ixz, t.iyz],
+        };
+        let rep = export_urdf(&out.part_name, &[link], &[], Path::new(dir))?;
+        println!(
+            "  URDF -> {} ({} link, {} STL mesh in SI meters)",
+            rep.urdf_path.display(),
+            rep.link_count,
+            rep.mesh_paths.len()
+        );
     }
 
     #[cfg(feature = "render")]
@@ -670,6 +702,99 @@ fn cmd_print_est(args: &[String]) -> Result<(), String> {
     } else {
         print!("{}", est.to_pretty_table());
     }
+    Ok(())
+}
+
+fn cmd_mass_props(args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err(
+            "Usage: kyrn mass-props <file.kyrn> [--material pla|petg|abs|resin|al6061|steel|ti6al4v|brass] [--json]"
+                .to_string(),
+        );
+    }
+    let src = load_script(&args[0])?;
+    let mut mat_override: Option<EstimateMaterial> = None;
+    let mut as_json = false;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--material" | "-m" => {
+                i += 1;
+                let m = args.get(i).ok_or("Missing --material value")?;
+                mat_override = Some(EstimateMaterial::parse(m)?);
+            }
+            "--json" => as_json = true,
+            other => return Err(format!("Unknown mass-props flag '{other}'")),
+        }
+        i += 1;
+    }
+    let out = eval_script(&src)?;
+    if let Some(ref asm) = out.assembly {
+        let rep = compute_assembly_inertia(asm, mat_override);
+        if as_json {
+            println!("{}", rep.to_json());
+        } else {
+            print!("{}", rep.to_pretty_summary());
+        }
+        return Ok(());
+    }
+    let mat = mat_override.unwrap_or(EstimateMaterial::Al6061);
+    let rep = compute_rigid_body_inertia(&out.solid, Some(SolidId(0)), &out.part_name, mat);
+    if as_json {
+        println!("{}", rep.to_json());
+    } else {
+        print!("{}", rep.to_pretty_summary());
+    }
+    Ok(())
+}
+
+fn write_assembly_urdf(asm: &Assembly, out_dir: &Path) -> Result<(), String> {
+    let asm_inertia = compute_assembly_inertia(asm, None);
+    let (_root_idx, kjoints) = asm.infer_kinematic_tree();
+    let links: Vec<UrdfLinkSpec<'_>> = asm
+        .parts
+        .iter()
+        .zip(asm_inertia.parts.iter())
+        .map(|(pt, inert)| {
+            let t = inert.inertia_kg_m2;
+            UrdfLinkSpec {
+                name: pt.name.as_str(),
+                brep: &pt.brep,
+                rgb: material_step_rgb(&pt.material),
+                mass_kg: inert.mass_kg,
+                com_m: inert.com_m,
+                inertia_si: [t.ixx, t.iyy, t.izz, t.ixy, t.ixz, t.iyz],
+            }
+        })
+        .collect();
+    let joints: Vec<UrdfJointSpec> = kjoints
+        .into_iter()
+        .map(|j| UrdfJointSpec {
+            name: j.name,
+            kind: match j.kind {
+                KinematicJointKind::Fixed => UrdfJointKind::Fixed,
+                KinematicJointKind::Revolute => UrdfJointKind::Revolute,
+                KinematicJointKind::Continuous => UrdfJointKind::Continuous,
+            },
+            parent_idx: j.parent_idx,
+            child_idx: j.child_idx,
+            pivot_m: j.pivot_mm * 1e-3,
+            axis: j.axis,
+            lower_rad: -std::f64::consts::PI,
+            upper_rad: std::f64::consts::PI,
+            effort_nm: 50.0,
+            velocity_rad_s: std::f64::consts::PI,
+        })
+        .collect();
+    let rep = export_urdf(&asm.name, &links, &joints, out_dir)?;
+    println!(
+        "  URDF -> {} ({} links, {} joints [{} revolute/continuous, {} fixed], SI meters)",
+        rep.urdf_path.display(),
+        rep.link_count,
+        rep.joint_count,
+        rep.revolute_joints,
+        rep.fixed_joints
+    );
     Ok(())
 }
 

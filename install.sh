@@ -55,7 +55,7 @@ esac
 if [ -n "${KYRN_VERSION:-}" ]; then
     TAG="${KYRN_VERSION}"
 else
-    LATEST_URL="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")"
+    LATEST_URL="$(curl -fsSLI --retry 3 --retry-delay 1 -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")"
     TAG="${LATEST_URL##*/}"
     if [ -z "${TAG}" ] || [ "${TAG}" = "latest" ]; then
         printf 'kyrn installer error: failed to resolve latest release tag from GitHub\n' >&2
@@ -71,8 +71,8 @@ TMPDIR="$(mktemp -d)"
 trap 'rm -rf "${TMPDIR}"' EXIT INT TERM
 
 printf 'Downloading Kyrn %s (%s)...\n' "${TAG}" "${TARGET}"
-curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMPDIR}/${ARCHIVE}"
-curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMPDIR}/SHA256SUMS.txt"
+curl -fsSL --retry 3 --retry-delay 1 "${BASE_URL}/${ARCHIVE}" -o "${TMPDIR}/${ARCHIVE}"
+curl -fsSL --retry 3 --retry-delay 1 "${BASE_URL}/SHA256SUMS.txt" -o "${TMPDIR}/SHA256SUMS.txt"
 
 EXPECTED_SHA="$(awk -v f="${ARCHIVE}" '$2 == f { print $1; exit }' "${TMPDIR}/SHA256SUMS.txt")"
 if [ -z "${EXPECTED_SHA}" ]; then

@@ -1,0 +1,88 @@
+// Industrial Showcase 13: 2-DOF CNC Robotic Arm Joint Assembly (ROS 2 / MuJoCo / IsaacSim URDF Ready)
+// Showcases v4.8.0 Exact Signed-Tetrahedron Inertia Tensor, URDF Export & Classic CNC Features:
+// - Ribbed CNC base pedestal with 4x `rib(...)` structural gussets & 4x `counterbore_hole(...)` M6 mounts
+// - 2x ISO 15 `ball_bearing(code="6204")` (Waist Yaw Z-axis + Shoulder Pitch Y-axis)
+// - Pivoted upper arm link with 2x 90-deg `countersink_hole(...)` wrist effector ports (`CONICAL_SURFACE`)
+// - Declarative `mate_coaxial` joints -> automatic ROS 2 / MuJoCo / IsaacSim `robot.urdf` + SI STL meshes!
+// - Verified: ALL 9 bodies VALID & WATERTIGHT, 0 hard clashes, STEP AP242 FACETED_BREP=0, CNC DFM PASS!
+
+let waist_z    = 54mm
+let shoulder_z = 104mm
+let bolt_r     = 45mm
+
+// 1. Ribbed CNC Base Pedestal Link (4x Gusset Ribs + 4x M6 Counterbored Base Mounts + 6204 Waist Seat)
+let base_flange = cylinder(d=112mm, h=14mm, at=(0, 0, 0))
+  | edges(on_face="top", outer=true) | chamfer(d=0.8mm)
+
+let base_tower = cylinder(d=62mm, h=54mm, at=(0, 0, 8mm))
+let gusset_rib = rib(w=22mm, h=28mm, t=7mm, top_flat=3mm, at=(28mm, 0, 12mm), plane="XZ")
+
+let base_pedestal_link = base_flange
+  | union(base_tower)
+  | circular_pattern(axis="Z", count=4, angle=360) { gusset_rib }
+  | circular_pattern(axis="Z", count=4, angle=360) {
+      counterbore_hole(
+          d=6.6mm,
+          cb_d=11.0mm,
+          cb_depth=6.4mm,
+          depth="through",
+          at=[bolt_r * cos(45deg), bolt_r * sin(45deg), 14mm],
+          axis="-z"
+      )
+    }
+  | counterbore_hole(d=24.0mm, cb_d=47.10mm, cb_depth=14.4mm, depth="through", at=[0, 0, 62mm], axis="-z")
+
+// 2. ISO 15 Ball Bearing 6204 — DOF 1 Waist Yaw (Ø20xØ47x14 mm, 8 spherical balls)
+let waist_bearing_6204 = ball_bearing(code="6204", at=(0, 0, 47.8mm))
+
+// 3. Titanium CNC Rotating Shoulder Turret Link (DOF 1 Waist Output + DOF 2 Shoulder Bearing Housing)
+let turret_shaft  = cylinder(d=19.94mm, h=22mm, at=(0, 0, 44mm))
+let turret_collar = cylinder(d=56mm, h=12mm, at=(0, 0, 62.2mm))
+let turret_yoke   = box(w=64mm, d=18mm, h=64mm, centered=false, at=(-32mm, -9mm, 72mm))
+
+let shoulder_turret_link = turret_collar
+  | union(turret_shaft)
+  | union(turret_yoke)
+  | edges(parallel="y", z_gt=130mm) | fillet(r=24mm)
+  | hole(at=(0, 12mm, shoulder_z), axis="-y", d=47.10mm, depth="through")
+
+// 4. ISO 15 Ball Bearing 6204 — DOF 2 Shoulder Pitch (mounted coaxially along -Y at Z=104mm)
+let shoulder_bearing_6204 = ball_bearing(code="6204", at=(0, 7mm, shoulder_z), axis="-y")
+
+// 5. Pivoted CNC Robotic Upper Arm Link (DOF 2 Output + 2x 90-deg Countersunk Wrist Ports)
+let arm_pivot_pin = cylinder(d=19.94mm, h=28mm, at=(0, 12mm, shoulder_z), axis="-y")
+let arm_beam = extrude(
+    slot(length=114mm, width=32mm),
+    h=14mm,
+    at=(41mm, -10.0mm, shoulder_z),
+    axis="-y"
+)
+
+let upper_arm_link = arm_beam
+  | union(arm_pivot_pin)
+  | hole(at=(41mm, -8mm, shoulder_z), axis="-y", d=12.0mm, depth="through")
+  | countersink_hole(d=5.5mm, cs_d=10.5mm, depth="through", at=[82mm, -24mm, shoulder_z], axis="+y")
+  | countersink_hole(d=5.5mm, cs_d=10.5mm, depth="through", at=[66mm, -24mm, shoulder_z], axis="+y")
+
+// 6. 4x ISO 4762 M6 x 12 Socket Head Cap Screws (recessed flush inside base counterbores)
+let iso_bolt_m6x12 = iso_bolt(size="M6", len=12mm)
+
+// 7. Complete 2-DOF Robotic Arm Joint Assembly with Kinematic Revolute Mates (URDF Ready!)
+assembly robotic_arm_joint {
+    instance(base_pedestal_link,    name="base_pedestal_link",    material="blue")
+    instance(waist_bearing_6204,    name="waist_bearing_6204",    material="brass")
+    instance(shoulder_turret_link,  name="shoulder_turret_link",  material="titanium")
+    instance(shoulder_bearing_6204, name="shoulder_bearing_6204", material="brass")
+    instance(upper_arm_link,        name="upper_arm_link",        material="aluminum")
+    instance(iso_bolt_m6x12,        name="base_bolt_1",           material="steel", at=( bolt_r * cos(45deg),  bolt_r * sin(45deg), 7.6mm))
+    instance(iso_bolt_m6x12,        name="base_bolt_2",           material="steel", at=(-bolt_r * cos(45deg),  bolt_r * sin(45deg), 7.6mm))
+    instance(iso_bolt_m6x12,        name="base_bolt_3",           material="steel", at=(-bolt_r * cos(45deg), -bolt_r * sin(45deg), 7.6mm))
+    instance(iso_bolt_m6x12,        name="base_bolt_4",           material="steel", at=( bolt_r * cos(45deg), -bolt_r * sin(45deg), 7.6mm))
+
+    // Kinematic URDF Joint Tree:
+    // DOF 1 (Waist Yaw around +Z at Z=62mm) & DOF 2 (Shoulder Pitch around +Y at Z=104mm)
+    mate_coaxial(part="waist_bearing_6204",    target="base_pedestal_link",   axis="Z", at=(0, 0, waist_z))
+    mate_coaxial(part="shoulder_turret_link",  target="base_pedestal_link",   axis="Z", at=(0, 0, 62mm))
+    mate_coaxial(part="shoulder_bearing_6204", target="shoulder_turret_link", axis="Y", at=(0, 0, shoulder_z))
+    mate_coaxial(part="upper_arm_link",        target="shoulder_turret_link", axis="Y", at=(0, -10mm, shoulder_z))
+}

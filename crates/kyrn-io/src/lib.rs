@@ -6,6 +6,7 @@ pub mod drawing;
 pub mod mesh_io;
 pub mod step;
 pub mod step_import;
+pub mod urdf;
 pub mod viewer;
 
 pub use drawing::{
@@ -19,6 +20,7 @@ pub use step::{
     StepAssemblyPart, StepAudit, StepSchema,
 };
 pub use step_import::{import_step, import_step_healed};
+pub use urdf::{export_urdf, UrdfExportReport, UrdfJointKind, UrdfJointSpec, UrdfLinkSpec};
 pub use viewer::{
     build_viewer_scene_json, export_assembly_html_viewer, export_assembly_html_viewer_opts,
     export_html_viewer, ViewerOptions, ViewerPart,
