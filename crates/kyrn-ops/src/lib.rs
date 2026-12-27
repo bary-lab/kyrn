@@ -16,7 +16,10 @@ pub mod sweep_loft;
 
 pub use assembly::{density_g_cm3, Assembly, AssemblyPart, ClashReport, ClashStatus};
 pub use boolean::{boolean_op, intersect, subtract, union, BoolOp};
-pub use draft_helix::{draft_solid, make_helical_spring, sweep_helix};
+pub use draft_helix::{
+    draft_solid, make_helical_gear, make_helical_spring, make_internal_ring_gear,
+    make_iso_metric_thread, sweep_helix, twist_extrude_loop,
+};
 pub use extrude::{extrude_profile, ExtrudeOptions};
 pub use features::{
     add_hole, make_hole_tool, mirror_solid, pattern_circular_subtract, pattern_circular_union,

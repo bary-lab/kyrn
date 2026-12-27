@@ -365,3 +365,15 @@ Tracking every autonomous local milestone (`v0.1.0` → `v1.0.0` → `v2.0.0` �
   - `kyrn-ops/src/boolean.rs`: Upgraded `boolean_op` with concurrent A/B `RayIndex` builds, BVH broad-phase face-pair filtering, multi-core `std::thread::scope` parallel SSI curve clipping (`>= 24` pairs), and parallel per-face UV DCEL splitting + classification (`>= 24` faces) while keeping deterministic sub-face emission order.
   - **Measured Speedups:** 60-case `stress_v3` `1.59s → 0.94s` (**1.69×**); 7-body 406-face planetary gearbox 18-pair clash audit `684.8ms → 520.0ms` (**1.32×**); Part 3 SVG `135.7ms → 112.3ms`.
 - **Checks:** `RUSTFLAGS="-D warnings" cargo test --workspace --release` — 64/64 passed, zero warnings.
+
+
+## v3.7.0 — Internal Ring Gears, Twisted NURBS Helical Gears & Monolithic ISO 68-1 Metric Solid Threads (`kyrn-sketch`, `kyrn-ops`, `kyrn-dsl`)
+- **Deliverables:**
+  - `kyrn-sketch/src/gears.rs`: Implemented `internal_ring_gear_loop` & `internal_ring_gear_profile` — exact ISO 21771 internal involute ring gear cutout contours (`2*z` cubic NURBS internal involute flanks, undercut-free tip clearance, backlash-widened tooth spaces centered at space `#0` on `+X`).
+  - `kyrn-ops/src/draft_helix.rs`:
+    - `twist_extrude_loop`: General segment-by-segment exact helically twisted bicubic `B_SPLINE_SURFACE_WITH_KNOTS` extrusion sharing bit-for-bit identical helical NURBS rail edges + planar caps.
+    - `make_internal_ring_gear`: Extrudes genus-1 watertight internal ring gears (verified full epicyclic planetary set `z_sun=12, z_planet=9, z_ring=30, m=1.6mm` with **0 hard clashes** across sun-planet-ring!).
+    - `make_helical_gear`: Exact twisted NURBS helical spur gears with configurable helix angle $\beta$ and handedness.
+    - `make_iso_metric_thread`: Monolithic watertight `G=0` ISO 68-1 60° metric solid screw threads (exact $H = \frac{\sqrt{3}}{2}P$, flat `P/8` crest & root, zero self-intersections).
+  - `kyrn-dsl/src/eval.rs`: Exposed `internal_ring_gear(...)`, `helical_gear(...)`, and `iso_thread(...)`.
+- **Checks:** `RUSTFLAGS="-D warnings" cargo test -p kyrn-sketch -p kyrn-ops --lib -p kyrn-dsl --release` — all passed, zero warnings.

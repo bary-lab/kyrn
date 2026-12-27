@@ -5,7 +5,8 @@ use kyrn_math::{Frame3, Transform, Vec2, Vec3};
 use kyrn_ops::{
     add_hole, chamfer_edges, chamfer_edges_angle, chamfer_edges_asymmetric, draft_solid,
     extrude_profile, fillet_edges, intersect, loft_profiles, make_box, make_cone, make_cylinder,
-    make_helical_spring, make_hole_tool, make_sphere, make_torus, mirror_solid,
+    make_helical_gear, make_helical_spring, make_hole_tool, make_internal_ring_gear,
+    make_iso_metric_thread, make_sphere, make_torus, mirror_solid,
     pattern_circular_subtract, pattern_circular_union, pattern_linear_subtract,
     pattern_linear_union, revolve_profile, shell_solid, subtract, sweep_helix,
     sweep_pipe_polyline, sweep_profile, union, Assembly, EdgeQuery, EdgeSelector, ExtrudeOptions,
@@ -296,6 +297,106 @@ impl Env {
                     spec.backlash = b;
                 }
                 Ok(Value::Loop(involute_gear_loop(&spec)))
+            }
+            "internal_ring_gear" | "ring_gear" => {
+                let m = get_num(&pos, &kw, "m", 0)?;
+                let z = get_num(&pos, &kw, "z", 1)?.round() as usize;
+                let outer_r = if let Some(od) = kw.get("outer_d").and_then(|v| v.as_num().ok()) {
+                    od * 0.5
+                } else if let Some(or) = kw.get("outer_r").and_then(|v| v.as_num().ok()) {
+                    or
+                } else {
+                    0.5 * m * (z as f64) + 3.0 * m
+                };
+                let h = kw
+                    .get("h")
+                    .or_else(|| kw.get("height"))
+                    .and_then(|v| v.as_num().ok())
+                    .unwrap_or(10.0);
+                let mut spec = GearSpec::standard(m, z);
+                if let Some(a) = kw.get("alpha").and_then(|v| v.as_num().ok()) {
+                    spec.pressure_angle = a;
+                }
+                if let Some(b) = kw.get("backlash").and_then(|v| v.as_num().ok()) {
+                    spec.backlash = b;
+                }
+                let at = kw
+                    .get("at")
+                    .and_then(|v| v.as_vec3().ok())
+                    .unwrap_or(Vec3::ZERO);
+                let s = make_internal_ring_gear(
+                    Frame3::from_origin_normal(at, Vec3::Z),
+                    &spec,
+                    outer_r,
+                    h,
+                    "internal_ring_gear",
+                );
+                self.record("internal_ring_gear", &s);
+                Ok(Value::Solid(s))
+            }
+            "helical_gear" => {
+                let m = get_num(&pos, &kw, "m", 0)?;
+                let z = get_num(&pos, &kw, "z", 1)?.round() as usize;
+                let h = kw
+                    .get("h")
+                    .or_else(|| kw.get("height"))
+                    .and_then(|v| v.as_num().ok())
+                    .unwrap_or(12.0);
+                let beta = kw
+                    .get("helix_angle")
+                    .or_else(|| kw.get("beta"))
+                    .and_then(|v| v.as_num().ok())
+                    .unwrap_or(18.0_f64.to_radians());
+                let rh = get_bool(&kw, "right_handed", true);
+                let mut spec = GearSpec::standard(m, z);
+                if let Some(a) = kw.get("alpha").and_then(|v| v.as_num().ok()) {
+                    spec.pressure_angle = a;
+                }
+                if let Some(b) = kw.get("backlash").and_then(|v| v.as_num().ok()) {
+                    spec.backlash = b;
+                }
+                let at = kw
+                    .get("at")
+                    .and_then(|v| v.as_vec3().ok())
+                    .unwrap_or(Vec3::ZERO);
+                let s = make_helical_gear(
+                    Frame3::from_origin_normal(at, Vec3::Z),
+                    &spec,
+                    h,
+                    beta,
+                    rh,
+                    "helical_gear",
+                );
+                self.record("helical_gear", &s);
+                Ok(Value::Solid(s))
+            }
+            "iso_thread" | "metric_thread" => {
+                let d = get_num(&pos, &kw, "d", 0)?;
+                let pitch = kw
+                    .get("pitch")
+                    .or_else(|| kw.get("p"))
+                    .and_then(|v| v.as_num().ok())
+                    .unwrap_or(1.75);
+                let len = kw
+                    .get("length")
+                    .or_else(|| kw.get("h"))
+                    .and_then(|v| v.as_num().ok())
+                    .unwrap_or(16.0);
+                let rh = get_bool(&kw, "right_handed", true);
+                let at = kw
+                    .get("at")
+                    .and_then(|v| v.as_vec3().ok())
+                    .unwrap_or(Vec3::ZERO);
+                let s = make_iso_metric_thread(
+                    Frame3::from_origin_normal(at, Vec3::Z),
+                    d,
+                    pitch,
+                    len,
+                    rh,
+                    "iso_thread",
+                );
+                self.record("iso_thread", &s);
+                Ok(Value::Solid(s))
             }
             "circle" => {
                 let r = if let Some(d) = kw.get("d") {

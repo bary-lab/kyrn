@@ -183,6 +183,126 @@ pub fn involute_gear_loop(spec: &GearSpec) -> Loop2D {
     Loop2D { segments }
 }
 
+/// Generate an exact closed CCW `Loop2D` for the inner toothed cutout of an **ISO 21771 Internal
+/// Ring Gear** centered at `(0, 0)` with **tooth SPACE #0 centered cleanly on `+X` (angle `0`)**!
+///
+/// For epicyclic planetary gearsets (`z_ring = z_sun + 2 * z_planet`, `(z_sun + z_ring) % N == 0`):
+/// - Internal root circle (outermost cutout): $r_{f,\text{int}} = r_p + 1.25 m$
+/// - Internal tip circle (innermost tooth crest): $r_{a,\text{int}} = \max(r_p - 0.90 m, r_b + 0.05 m)$
+/// - Backlash widens the internal tooth space so mating planet gears clear with zero hard clash!
+pub fn internal_ring_gear_loop(spec: &GearSpec) -> Loop2D {
+    let z = spec.teeth.max(12);
+    let m = spec.module.max(0.1);
+    let alpha = spec.pressure_angle.clamp(10.0_f64.to_radians(), 35.0_f64.to_radians());
+
+    let rp = 0.5 * m * (z as f64);
+    let rb = rp * alpha.cos();
+    // Internal tooth tip (pointing inward) kept cleanly >= base radius for true undercut-free involutes!
+    let ra_int = (rp - m * (0.90 - spec.profile_shift)).max(rb + 0.04 * m);
+    let rf_int = rp + m * (1.25 + spec.profile_shift);
+
+    let inv_alpha = alpha.tan() - alpha;
+    // Half angular width of the TOOTH SPACE (cutout) at pitch circle & base circle
+    let psi_space_p = PI / (2.0 * z as f64) + (2.0 * spec.profile_shift * alpha.tan()) / (z as f64)
+        + spec.backlash / (2.0 * rp);
+    let psi_space_b = psi_space_p + inv_alpha;
+
+    let t_tip = ((ra_int / rb).powi(2) - 1.0).max(1e-6).sqrt();
+    let t_root = ((rf_int / rb).powi(2) - 1.0).max(t_tip + 1e-4).sqrt();
+    let inv_tip = t_tip - t_tip.atan();
+    let inv_root = t_root - t_root.atan();
+
+    // Ensure root land remains positive (`psi_space_b > inv_root`)
+    let effective_t_root = if inv_root >= psi_space_b - 1e-4 {
+        let target = (psi_space_b - 2e-3).max(inv_tip + 1e-4);
+        let mut lo = t_tip;
+        let mut hi = t_root;
+        for _ in 0..32 {
+            let mid = 0.5 * (lo + hi);
+            if mid - mid.atan() < target {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        0.5 * (lo + hi)
+    } else {
+        t_root
+    };
+    let rf_eff = rb * (1.0 + effective_t_root * effective_t_root).sqrt();
+    let inv_root_eff = effective_t_root - effective_t_root.atan();
+
+    let n_flank = 6usize;
+    let mut segments = Vec::with_capacity(z * 4);
+    let pitch_ang = TAU / (z as f64);
+    let polar = |r: f64, ang: f64| -> Vec2 {
+        let (s, c) = ang.sin_cos();
+        Vec2::new(r * c, r * s)
+    };
+
+    // Trace the cutout boundary CCW: each space #k centered at `theta_k = k * pitch_ang` extends
+    // outward to `rf_eff` (root of internal ring = outer tip of cutout!), flanked by involutes!
+    for k in 0..z {
+        let theta_k = (k as f64) * pitch_ang;
+        let ang_root_r = theta_k - psi_space_b + inv_root_eff;
+        let ang_root_l = theta_k + psi_space_b - inv_root_eff;
+        let ang_tip_l = theta_k + psi_space_b - inv_tip;
+        let ang_next_tip_r = ((k + 1) as f64) * pitch_ang - psi_space_b + inv_tip;
+
+        // 1. Right involute flank ascending from internal tip (`ra_int`) outward to internal root (`rf_eff`)
+        let mut right_pts = Vec::with_capacity(n_flank + 1);
+        for i in 0..=n_flank {
+            let t = t_tip + (effective_t_root - t_tip) * (i as f64) / (n_flank as f64);
+            let r = rb * (1.0 + t * t).sqrt();
+            let ang = theta_k - psi_space_b + (t - t.atan());
+            right_pts.push(polar(r, ang));
+        }
+        segments.push(Segment2D::Spline { pts: right_pts });
+
+        // 2. Internal root arc (outermost arc of cutout, CCW at radius `rf_eff`)
+        if (ang_root_l - ang_root_r) > 1e-5 {
+            segments.push(Segment2D::Arc {
+                center: Vec2::ZERO,
+                radius: rf_eff,
+                start_angle: ang_root_r,
+                end_angle: ang_root_l,
+            });
+        }
+
+        // 3. Left involute flank descending from internal root (`rf_eff`) inward to internal tip (`ra_int`)
+        let mut left_pts = Vec::with_capacity(n_flank + 1);
+        for i in 0..=n_flank {
+            let t = effective_t_root - (effective_t_root - t_tip) * (i as f64) / (n_flank as f64);
+            let r = rb * (1.0 + t * t).sqrt();
+            let ang = theta_k + psi_space_b - (t - t.atan());
+            left_pts.push(polar(r, ang));
+        }
+        segments.push(Segment2D::Spline { pts: left_pts });
+
+        // 4. Internal tooth tip crest arc connecting space k to space k+1 (CCW at radius `ra_int`)
+        if (ang_next_tip_r - ang_tip_l) > 1e-5 {
+            segments.push(Segment2D::Arc {
+                center: Vec2::ZERO,
+                radius: ra_int,
+                start_angle: ang_tip_l,
+                end_angle: ang_next_tip_r,
+            });
+        }
+    }
+
+    Loop2D { segments }
+}
+
+/// Build a ready-to-extrude `Profile2D` for an ISO 21771 Internal Ring Gear (outer circular rim
+/// of `outer_radius`, with CW internal involute cutout hole).
+pub fn internal_ring_gear_profile(spec: &GearSpec, outer_radius: f64) -> crate::profile::Profile2D {
+    let min_outer = spec.pitch_radius() + spec.module * 2.0;
+    let r_out = outer_radius.max(min_outer);
+    let outer = Loop2D::circle(Vec2::ZERO, r_out);
+    let inner_hole = internal_ring_gear_loop(spec).ensure_cw();
+    crate::profile::Profile2D::new(outer, vec![inner_hole])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -210,5 +330,20 @@ mod tests {
         let a_root = PI * spec.root_radius().powi(2);
         let a_tip = PI * spec.tip_radius().powi(2);
         assert!(area > a_root && area < a_tip, "Unexpected gear area {area}");
+
+        // Verify Internal Ring Gear (z=30, m=1.6) closedness & area!
+        let rspec = GearSpec::standard(1.6, 30);
+        let rlp = internal_ring_gear_loop(&rspec);
+        let rn = rlp.segments.len();
+        assert!(rn >= 120);
+        for i in 0..rn {
+            let p_end = rlp.segments[i].end_point();
+            let p_nxt = rlp.segments[(i + 1) % rn].start_point();
+            assert!(p_end.distance(p_nxt) < 1e-9, "Ring gear gap at {i}");
+        }
+        let rpoly = rlp.sample_polygon(8);
+        let rarea = polygon_area_2d(&rpoly);
+        let rp = rspec.pitch_radius();
+        assert!(rarea > PI * (rp - 1.6).powi(2) && rarea < PI * (rp + 2.0).powi(2));
     }
 }
