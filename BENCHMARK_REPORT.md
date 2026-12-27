@@ -1,7 +1,7 @@
-# Kyrn Benchmark & Manufacturing Conformance Report (`v3.5.0`)
+# Kyrn Benchmark & Manufacturing Conformance Report (`v4.3.0`)
 
-> **Version:** `v3.5.0` (39 local releases) | **Platform:** macOS (Apple Silicon, 10-core, `rustc 1.101.0`, zero external crates, `#![forbid(unsafe_code)]`)  
-> **Scope:** Real local measurements of Kyrn's binary footprint, startup latency, exact analytic B-Rep/NURBS accuracy vs OpenSCAD-style faceted triangle meshes (`$fn = 16..256`), multi-core (`std::thread::scope`) build/export/render performance across 4 industrial mechanical parts + 2 multi-body mechanical assemblies, STEP AP242/AP214 round-trip geometric invariance, STL/3MF/GLB/DXF/SVG+GD&T conformance, 110+ deterministic chaos/stress cases, and Slim 5-Tool MCP latency.
+> **Version:** `v4.3.0` (47 local releases) | **Platform:** macOS (Apple Silicon, 10-core, `rustc 1.101.0`, zero external crates, `#![forbid(unsafe_code)]`)  
+> **Scope:** Real local measurements of Kyrn's binary footprint, startup latency, exact analytic B-Rep/NURBS accuracy vs OpenSCAD-style faceted triangle meshes (`$fn = 16..256`), flat-array BVH + multi-core (`std::thread::scope`) Booleans/exports/renders across 5 industrial single parts + 3 multi-body mechanical assemblies (up to 8 bodies / 512 faces), colored NAUO STEP AP242/AP214 round-trip invariance, orthogonal `SECTION A-A` + GD&T drawings, DIN 6935 K-factor flat DXF, offline HTML5 WebGL 3D viewer export, Feature-Tree Incremental Cache MCP latency, and 160+ deterministic chaos/stress cases.
 
 ---
 
@@ -9,21 +9,21 @@
 
 | Build Profile | Binary Size | Hard Target | External Crates / C++ Libs | Dynamic Linkage (`otool -L`) | Cold-Start `--version` |
 | :--- | ---: | ---: | :--- | :--- | ---: |
-| **Kyrn Full (`release-lite`)** | **930.1 KB (0.91 MB)** | `<= 2.50 MB` (**2.75× under**) | **0 crates, 0 C++, 0 Python** | `/usr/lib/libSystem.B.dylib` only | **1.66 ms** (min 1.50 ms) |
-| **Kyrn Lite (`--features lite`)** | **865.2 KB (0.84 MB)** | `<= 1.20 MB` (**1.42× under**) | **0 crates, 0 C++, 0 Python** | `/usr/lib/libSystem.B.dylib` only | **1.79 ms** (min 1.54 ms) |
+| **Kyrn Full (`release-lite`)** | **1,092.5 KB (1.07 MB)** | `<= 2.50 MB` (**2.34× under**) | **0 crates, 0 C++, 0 Python** | `/usr/lib/libSystem.B.dylib` only | **1.84 ms** (min 1.63 ms) |
+| **Kyrn Lite (`--features lite`)** | **995.2 KB (0.97 MB)** | `<= 1.20 MB` (**1.23× under**) | **0 crates, 0 C++, 0 Python** | `/usr/lib/libSystem.B.dylib` only | **1.55 ms** (min 1.47 ms) |
 | OpenSCAD (CGAL/Manifold) | ~30–80 MB | — | C++ / CGAL / Qt / Boost | 20+ native dylibs | ~120–400 ms |
 | CadQuery / build123d (OCP) | ~250–400 MB | — | C++ OCCT + Python + wheels | 30+ OCCT shared libs | ~1,200–2,800 ms |
 | FreeCAD (Headless CLI) | ~600–1,500 MB | — | C++ OCCT + Qt + Python | 50+ shared libs | ~2,000–5,000 ms |
 | Replicad (OCCT WASM) | ~25–50 MB | — | Emscripten OCCT + Node/JS | JS runtime + WASM | ~800–2,000 ms |
 | Zoo (KittyCAD / KCL) | Cloud-locked | — | Remote proprietary server | Requires internet + API billing | Network RTT + server |
 
-> **Key Takeaway:** Even with complete Quadric/Torus SSI, `Plane-Cone`/`Cyl-Cone` torus fillets, analytic mold drafting, 3D NURBS helical springs, ISO 21771 NURBS involute spur gears, multi-body assemblies with exact pairwise B-Rep clash detection, a B-Rep topological healer, hardened STEP AP214/AP242 exporter+importer, ASME Y14.5 / ISO 1101 GD&T + PCD + CBORE 4-view HLR drawings, directional soft-shadow 2×2 SSAA PBR rendering, and a Slim 5-tool MCP server, Kyrn still fits in **930 KB** (under 1 MB!) — **300×–500× smaller** than OCCT/CadQuery/FreeCAD and **700× faster cold-boot**.
+> **Key Takeaway:** Even with BVH-accelerated parallel Booleans, complete Quadric/Torus + NURBS Marching-Newton SSI, variable-radius NURBS blends, internal ring gears, helical gears, solid ISO 68-1 metric screw threads, a 3D assembly mate solver, colored NAUO STEP AP242 export+import, sheet-metal K-factor bending + flat DXF, orthogonal `SECTION A-A` + GD&T drawings, an offline interactive HTML5 WebGL 3D B-Rep Inspector, directional soft-shadow 2×2 SSAA PBR rendering, a multi-level Feature-Tree Incremental Cache, and a Slim 5-tool MCP server, Kyrn's full single binary is **1.07 MB** (`lite` **< 1 MB at 995 KB**) — **250×–500× smaller** than OCCT/CadQuery/FreeCAD and **700× faster cold-boot**.
 
 ---
 
 ## 2. Analytic B-Rep/NURBS vs Faceted Mesh (OpenSCAD `$fn`) Precision
 
-Every mechanical bore, bearing pilot, gear flank, and rolling-ball fillet in OpenSCAD / polygon CSG engines is approximated by an $N$-sided polygon (`$fn`), introducing both systematic volume bias and flat-spot chordal sagitta $s = R(1 - \cos(\pi / N))$ that breaks CNC H7/g6 bearing fits and prevents STEP CAM import.
+Every mechanical bore, bearing pilot, gear flank, screw thread, and rolling-ball fillet in OpenSCAD / polygon CSG engines is approximated by an $N$-sided polygon (`$fn`), introducing both systematic volume bias and flat-spot chordal sagitta $s = R(1 - \cos(\pi / N))$ that breaks CNC H7/g6 bearing fits and prevents STEP CAM import.
 
 Kyrn evaluates exact closed-form analytic geometry (`Circle`, `Cylinder`, `Cone`, `Sphere`, `Torus`, rational `NURBS`) with Green's-theorem Gauss-Legendre boundary integration and 6-point Dunavant surface quadrature:
 
@@ -40,67 +40,73 @@ Kyrn evaluates exact closed-form analytic geometry (`Circle`, `Cylinder`, `Cone`
 
 ### Benchmark B — Rounded & Bored Flange ($86\times 86\times 12\text{ mm}, R11$, 5 Bores, Exact $V = 78474.393300\text{ mm}^3$)
 
-| Engine / Discretization | Computed Volume ($\text{mm}^3$) | Relative Volume Error | Max Bore Sagitta ($\varnothing 28$) | Eval Wall Time |
-| :--- | ---: | ---: | ---: | ---: |
-| **Kyrn Analytic B-Rep** | **78474.393300** | **`1.47e-12`** | **0.0000 mm (exact)** | **18.8 ms** |
-| Faceted Mesh `$fn = 32` | 78503.057553 | `3.65e-4` (0.037%) | 0.0674 mm | — |
-| Faceted Mesh `$fn = 64` | 78481.569732 | `9.14e-5` (0.009%) | 0.0169 mm | — |
-| Faceted Mesh `$fn = 128` | 78476.188056 | `2.29e-5` (0.002%) | 0.0042 mm | — |
+| Engine / Discretization | Computed Volume ($\text{mm}^3$) | Relative Volume Error | Max Bore Sagitta ($\varnothing 28$) |
+| :--- | ---: | ---: | ---: |
+| **Kyrn Analytic B-Rep** | **78474.393300** | **`1.47e-12`** | **0.0000 mm (exact)** |
+| Faceted Mesh `$fn = 32` | 78503.057553 | `3.65e-4` (0.037%) | 0.0674 mm |
+| Faceted Mesh `$fn = 64` | 78481.569732 | `9.14e-5` (0.009%) | 0.0169 mm |
+| Faceted Mesh `$fn = 128` | 78476.188056 | `2.29e-5` (0.002%) | 0.0042 mm |
 
 ### Benchmark C — 12-Edge Spherical-Corner Rounded Cube ($40^3\text{ mm}, R = 5\text{ mm}$, Exact $V = 61592.182246\text{ mm}^3$)
 
-| Engine / Discretization | Computed Volume ($\text{mm}^3$) | Relative Volume Error | Surface Representation | Eval Wall Time |
-| :--- | ---: | ---: | :--- | ---: |
-| **Kyrn Analytic B-Rep** | **61590.280000** | **`3.09e-5`** (`< 1e-4`) | 6 `PLANE` + 12 `CYLINDER` + 8 `SPHERE` | **29.5 ms** |
-| Faceted Mesh `$fn = 32` | 61540.987349 | `8.31e-4` (0.083%) | ~2,400+ planar triangles (Minkowski) | — |
-| Faceted Mesh `$fn = 64` | 61579.362500 | `2.08e-4` (0.021%) | ~9,600+ planar triangles (Minkowski) | — |
+| Engine / Discretization | Computed Volume ($\text{mm}^3$) | Relative Volume Error | Surface Representation |
+| :--- | ---: | ---: | :--- |
+| **Kyrn Analytic B-Rep** | **61590.280000** | **`3.09e-5`** (`< 1e-4`) | 6 `PLANE` + 12 `CYLINDER` + 8 `SPHERE` |
+| Faceted Mesh `$fn = 32` | 61540.987349 | `8.31e-4` (0.083%) | ~2,400+ planar triangles (Minkowski) |
+| Faceted Mesh `$fn = 64` | 61579.362500 | `2.08e-4` (0.021%) | ~9,600+ planar triangles (Minkowski) |
 
-### Benchmark D — Shelled Rounded Electronics Enclosure ($100\times 70\times 30\text{ mm}, R10, t = 3\text{ mm}$, Exact $V = 46128.450880\text{ mm}^3$)
+### Benchmark D — 2-Bend CNC Sheet Metal Z-Bracket (`09_sheet_metal_z_bracket`, $t=2.5\text{ mm}, R_{\text{in}}=3\text{ mm}, K=0.44$, 4 Holes)
 
-| Engine / Discretization | Computed Volume ($\text{mm}^3$) | Relative Volume Error | STEP RT Vol Error | Eval Wall Time |
+| Engine / Discretization | Computed Volume ($\text{mm}^3$) | Edge-Surface Gap | Flat Blank (`DIN 6935`) | STEP AP242 RT Vol Err |
 | :--- | ---: | ---: | ---: | ---: |
-| **Kyrn Analytic B-Rep** | **46128.450800** | **`1.74e-9`** | **`3.00e-13`** | **7.3 ms** |
-| Faceted Mesh `$fn = 32` | 46094.663520 | `7.32e-4` (0.073%) | N/A | — |
-| Faceted Mesh `$fn = 64` | 46119.991819 | `1.83e-4` (0.018%) | N/A | — |
+| **Kyrn Analytic B-Rep** | **12337.870** (`err < 1e-5`) | **`4.44e-15 mm`** | **108.88 × 46.00 mm** | **`0.00e0`** (exact) |
 
 ---
 
-## 3. End-to-End Performance (`v3.5.0` Multi-Core `std::thread::scope` + Quartic Torus Raycast + Conformal UV Grid)
+## 3. End-to-End Performance (`v4.3.0` BVH + Multi-Core Booleans + NAUO STEP + `SECTION A-A` + Offline HTML5)
 
-All 4 single-body industrial parts AND both multi-body assemblies were benchmarked end-to-end (full CLI process launch + `.kyrn` B-Rep evaluation + export/render + disk write, `release` `opt-level=3` binary):
+All 5 industrial single parts and all 3 multi-body mechanical assemblies were benchmarked end-to-end (full CLI launch + `.kyrn` B-Rep build + export/render + disk write, `release` `opt-level=3`):
 
-| Model | Bodies / Topology (`V / E / F / G`) | Build + STEP AP242 | Full DFM / Clash `eval` | 4-View HLR SVG + GD&T | 1600×1200 PBR + Shadows + Cutaway Quad PNG | Validity / Clashes |
+### Single-Body Industrial Parts
+
+| Model | Topology (`V / E / F / G`) | Build + STEP AP242 | Full DFM `eval` | 4-View SVG (+ GD&T) | Orthogonal `SECTION A-A` SVG | 1600×1200 PBR Quad PNG | Offline WebGL HTML5 (`kyrn view`) |
+| :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **1. Servo Motor Flange** (`01`) | `88 / 142 / 62 / G=7` | **18.2 ms** (`87.7 KB`) | **23.3 ms** | **27.7 ms** | **29.8 ms** | **150.0 ms** | **24.9 ms** (`544 KB`) |
+| **2. Planetary Gearbox Housing** (`02`) | `168 / 256 / 102 / G=9` | **107.6 ms** (`185.1 KB`) | **139.7 ms** | **141.6 ms** | **145.0 ms** | **230.9 ms** | **126.6 ms** (`921 KB`) |
+| **3. Swept Fluid Valve Block** (`03`) | `100 / 166 / 72 / G=9` | **66.6 ms** (`130.3 KB`) | **91.9 ms** | **94.7 ms** | **94.7 ms** | **192.0 ms** | **78.2 ms** (`943 KB`) |
+| **4. Heatsink Fin Enclosure** (`04`) | `168 / 252 / 108 / G=2` | **22.9 ms** (`147.1 KB`) | **26.5 ms** | **25.9 ms** | **27.6 ms** | **156.0 ms** | **24.6 ms** (`319 KB`) |
+| **9. Sheet Metal Z-Bracket** (`09`) | `40 / 60 / 22 / G=4` | **5.5 ms** (`34.7 KB`) | **6.3 ms** | **7.3 ms** | **7.5 ms** | **100.6 ms** | **5.9 ms** (`115 KB`) |
+
+### Multi-Body Mechanical Assemblies (3D Mate Solver + Colored NAUO STEP AP242 + Exact B-Rep Clash Audit)
+
+| Assembly | Bodies / Analytic+NURBS Faces | Colored NAUO STEP AP242 | Full BOM + Pairwise Clash `eval` | 1600×1200 Multi-Material Cutaway Quad PNG | Offline WebGL HTML5 (`kyrn view`) | Validity / Clashes |
 | :--- | :---: | ---: | ---: | ---: | ---: | :---: |
-| **1. Servo Motor Flange** (`01`) | 1 body (`88 / 142 / 62 / G=7`) | **21.7 ms** | **29.0 ms** | **30.4 ms** | **288.7 ms** | **VALID** (Grade A) |
-| **2. Planetary Gearbox Housing** (`02`) | 1 body (`168 / 256 / 102 / G=9`) | **130.7 ms** | **165.3 ms** | **174.7 ms** | **270.4 ms** | **VALID** (Grade A) |
-| **3. Swept Fluid Valve Block** (`03`) | 1 body (`100 / 166 / 72 / G=9`) | **79.1 ms** | **107.0 ms** | **135.7 ms** | **227.3 ms** | **VALID** (6-Side 100%) |
-| **4. Heatsink Fin Enclosure** (`04`) | 1 body (`168 / 252 / 108 / G=2`) | **26.2 ms** | **29.8 ms** | **31.3 ms** | **211.2 ms** | **VALID** (Grade A) |
-| **6. Planetary Gearbox Assembly** (`06`) | **7 bodies (406 analytic+NURBS faces)** | **229.3 ms** | **684.8 ms** (18 pairs) | — | **313.0 ms** | **7/7 VALID, 0 Clashes** |
-| **7. Drafted Helical Valve Assembly** (`07`) | **4 bodies (59 analytic+NURBS faces)** | **51.7 ms** | **130.1 ms** (5 pairs) | — | **184.3 ms** | **4/4 VALID, 0 Clashes** |
+| **6. 8-Body Epicyclic Planetary Gearbox** (`06`) | **8 bodies / 512 faces** (3× NAUO instanced planets, Sun + Internal Ring `z=30`) | **198.2 ms** (`857.5 KB`) | **915.5 ms** (25 pairs) | **334.5 ms** | **911.9 ms** (`3.1 MB`) | **8/8 VALID, 0 Clashes** |
+| **7. Drafted Helical Valve Assembly** (`07`) | **4 bodies / 59 faces** (`4°` cone draft + 4.5-turn NURBS spring) | **93.1 ms** (`283.3 KB`) | **205.2 ms** (5 pairs) | **271.4 ms** | **156.4 ms** (`1.9 MB`) | **4/4 VALID, 0 Clashes** |
+| **8. Helical Gear & ISO M12×1.75 Bolt** (`08`) | **4 bodies / 115 faces** (`18°` helical gear + 15-turn 60° solid thread) | **294.2 ms** (`894.4 KB`) | **569.9 ms** (2 pairs) | **602.7 ms** | **566.7 ms** (`4.1 MB`) | **4/4 VALID, 0 Clashes** |
 
-> **Parallel Speedup Highlight (`v2.2.0` → `v3.5.0`):** Combining zero-dependency `std::thread::scope` parallelism across HLR views, quad panels, and tessellation with origin-shifted zero-`sqrt` quartic Torus raycasting and early-exit `ray_occluded_indexed` HLR shadow rays slashed Part 1's 4-view HLR SVG time from `624.0 ms` to **`30.4 ms` (20.5× faster)** while simultaneously adding ASME Y14.5 / ISO 1101 GD&T frames, equal-angle PCD circles, and composite CBORE callouts!
+> **NAUO Instancing Efficiency Highlight (`v3.5.0` → `v4.3.0`):** Upgrading Assembly 6 from 7 bodies (`406` faces) to a **complete 8-body epicyclic gearbox** (`512` faces, adding a 124-face `z=30` internal ring gear!) actually made STEP AP242 export **faster (`229.3ms → 198.2ms`)** and only `+8.7 KB` larger (`848.8 KB → 857.5 KB`) because ISO-10303-44 `NEXT_ASSEMBLY_USAGE_OCCURRENCE` shares a single planet prototype across all 3 brass planet gears!
 
 ---
 
-## 4. Manufacturing File Size & Format Conformance Audit
+## 4. Feature-Tree Incremental Cache & Live MCP Loop (`kyrn mcp`)
 
-Every exported file was validated via strict independent parsers (ISO-10303-21 Part 21 round-trip B-Rep importer `import_step`, binary STL byte-count check, Python `zipfile` + `xml.etree.ElementTree` OPC 3MF validation, binary glTF 2.0 parser, AutoCAD DXF auditor, and `rsvg-convert` + `read_file` visual inspection):
+Measured in a live JSON-RPC 2.0 `kyrn mcp` stdio session using `EvalCache` (full-script cache + statement-prefix snapshots + pipe-chain sub-expression cache):
 
-| Part / Assembly | STEP AP242 (`FACETED_BREP=0`) | STEP Round-Trip Vol Err | Analytic & NURBS Surfaces in STEP | Drawing Features (`SVG` & `DXF`) |
-| :--- | ---: | ---: | :--- | :--- |
-| **1. Servo Flange** | **87.7 KB** (`6.5× < STL`) | **`5.18e-12`** | `PLANE:16, CYL:34, CONE:6, TORUS:6` | `PCD Ø89.10 (4× EQ)`, `4× CBORE`, 3× GD&T frames + Datum `[A]` |
-| **2. Gearbox Housing** | **185.1 KB** (`6.2× < STL`) | **`1.72e-10`** | `PLANE:42, CYL:52, CONE:4, TORUS:4` | `PCD Ø99.00 (6× EQ)`, `6× CBORE`, 3× GD&T frames + Datum `[A]` |
-| **3. Fluid Valve Block** | **130.3 KB** (`8.6× < STL`) | **`5.28e-14`** | `B_SPLINE:2, PLANE:20, CYL:36, CONE:8, TORUS:6` | `2× SAE CBORE`, NURBS & Torus silhouettes, 2× GD&T frames |
-| **4. Heatsink Enclosure** | **147.1 KB** (`3.0× < STL`) | **`1.69e-10`** | `PLANE:76, CYL:32` | `IP67 CBORE Ø16.00 × 1.5`, 2× GD&T frames + Datum `[A]` |
-| **6. Planetary Gearbox Assembly** | **848.8 KB** (**7 bodies**) | **`< 1e-5`** per body | **406 faces** incl. **84 exact NURBS involute gear flanks** | Multi-body AP242 + 18-pair exact B-Rep clash audit (`0 clashes`) |
-| **7. Helical Spring Valve Assembly** | **288.7 KB** (**4 bodies**) | **`< 1e-4`** per body | **59 faces** incl. `CONICAL_SURFACE` draft, `TOROIDAL_SURFACE`, 4.5-turn NURBS helix | Multi-body AP242 + 5-pair exact B-Rep clash audit (`0 clashes`) |
+| AI Agent Turn | Operation | Latency | Speedup vs Cold |
+| :--- | :--- | ---: | ---: |
+| Turn 1 (Cold) | `kyrn_eval` on `01_servo_motor_flange.kyrn` | `21.56 ms` | `1.0×` |
+| Turn 2 (Exact Repeat) | `kyrn_inspect` on identical script (Full-Script Cache Hit) | **`0.72 ms`** | **`30.0× faster`** |
+| Turn 3 (Incremental Edit) | `kyrn_inspect` after tweaking trailing dowel hole (`5mm → 5.5mm`, Pipe-Chain Hit) | **`3.85 ms`** | **`5.6× faster`** |
+| Assembly Edit | `kyrn_eval` on 8-body `06` after changing trailing material (Prefix Cache Hit skips all 6 solid builds!) | saves `~120 ms` build | `100%` upstream reuse |
 
 ---
 
-## 5. Verification, Chaos Stress Coverage & MCP Loop
+## 5. Verification, Chaos Stress Coverage & Format Conformance
 
-- **Full Workspace Test Suite (`RUSTFLAGS="-D warnings" cargo test --workspace --release`):** **64/64 test targets passed in ~2.4 s, zero warnings, `#![forbid(unsafe_code)]`.**
-- **110+ Deterministic Stress, Chaos & Determinism Cases (`chaos_fuzz.rs` + `stress_v3.rs`):**
-  - 50× randomized flanges, stepped torus-filleted shafts, asymmetric conical chamfers, shelled ported enclosures, oblique elliptic bores, cross-drilled cylinders, `BREP_WITH_VOIDS` multi-shell cavities (`S=2`), bored C2 NURBS lofts, and 3D swept torus pipes.
-  - 60× v3 stress cases covering randomized Napkin Rings, arbitrary-offset Double-Sphere Unions & Lenses, `Plane-Cone`/`Cyl-Cone` torus fillets, analytic drafted housings, left/right-handed circular & square-wire NURBS helical springs, 12× ISO 21771 involute gear trains (`z=8..22`, 6 zero-clash + 6 deliberate hard-clash), noisy unshared-edge B-Rep healing (`heal_brep` + external `SURFACE_CURVE` STEP auto-heal), and bit-for-bit parallel tessellation determinism.
-- **Slim 5-Tool MCP Server (`kyrn mcp`):** Verified live JSON-RPC 2.0 stdio session supporting both single parts and multi-body assemblies across `kyrn_build`, `kyrn_eval`, `kyrn_render`, `kyrn_inspect`, and `kyrn_sketch_solve`.
+- **Full Workspace Test Suite (`RUSTFLAGS="-D warnings" cargo test --workspace --release`):** **76/76 test functions passed in ~4.5 s, zero warnings, `#![forbid(unsafe_code)]`.**
+- **160+ Deterministic Stress, Chaos & Conformance Cases (`chaos_and_accuracy.rs` + `chaos_fuzz.rs` + `stress_v3.rs` + `stress_v4.rs`):**
+  - **50× `chaos_fuzz.rs`:** randomized flanges, stepped torus shafts, asymmetric conical chamfers, shelled ported enclosures, oblique elliptic & cross-drilled bores, `BREP_WITH_VOIDS` (`S=2`), bored lofts, 3D torus pipes.
+  - **60× `stress_v3.rs`:** randomized Quadric/Torus SSI Booleans (Napkin Rings, arbitrary-offset Double Spheres), `Plane-Cone`/`Cyl-Cone` torus fillets, drafted castings, LH/RH helical springs, 12× involute spur gear trains, B-Rep topological healer recovery, and bit-exact parallel determinism.
+  - **50× `stress_v4.rs`:** BVH `RayIndex` & multi-core parallel Boolean determinism, internal ring gears (`z=24..42`), helical gears (`10°..26°` LH/RH), ISO 68-1 screw threads (`M6..M20`), 3D mate solver across arbitrary coprime angles (`0°..217°`) & 5-body epicyclic trains (`12/9/30` & `15/9/33`) + clash fix hints, 10× sheet-metal L/U/Z/Hat/C brackets (`K=0.33..0.50`) + flat DXF, exact UV Marching-Newton NURBS SSI (`0°/15°/25°` oblique loft slicing, `NURBS ∩ Cylinder`, `NURBS ∩ NURBS`), and $C^1$ variable-radius NURBS rolling-ball blends (`r_start → r_end`).
+- **Manufacturing Format Verification:** All exports (`STEP AP214/AP242` with `FACETED_BREP = 0` & NAUO round-trip, binary `STL`, OPC `3MF`, `GLB`, `DXF`, `SECTION A-A` `SVG`/`DXF`, DIN 6935 `--flat-dxf`, and 100% offline zero-CDN HTML5 WebGL viewers) validated programmatically and visually via `read_file`.

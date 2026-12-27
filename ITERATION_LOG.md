@@ -398,3 +398,56 @@ Tracking every autonomous local milestone (`v0.1.0` → `v1.0.0` → `v2.0.0` �
     - Computes exact DIN 6935 neutral-axis Bend Allowance ($BA = |\theta| (R_{\text{in}} + K t)$) and exports CNC laser/punch-ready 2D AutoCAD DXF (`FlatPattern::to_dxf`) with `CUT` outer blank & holes, `BEND` dashed centerlines (`UP`/`DOWN` angle, radius, `BA`), and `DIM` blank size metadata.
   - `kyrn-dsl/src/eval.rs` & `kyrn-cli/src/main.rs`: Exposed `sheet_metal(width=..., t=..., bend_r=..., k=..., base=..., bends=[...], holes=[...])` and `--flat-dxf <out.dxf>` CLI flag.
 - **Checks:** `RUSTFLAGS="-D warnings" cargo test -p kyrn-ops --lib -p kyrn-dsl -p kyrn-cli --release` — all passed, zero warnings.
+
+
+## v4.0.0 — Orthogonal `SECTION A-A` ISO Drawings (SVG & DXF), 8-Body Epicyclic Planetary Gearbox, Helical/ISO-Thread & Sheet-Metal Showcases & Multi-Turn NURBS Fixes (`kyrn-geom`, `kyrn-brep`, `kyrn-io`, `kyrn-render`, `kyrn-cli`, `examples/`)
+- **Deliverables:**
+  - `kyrn-io/src/drawing.rs` & `kyrn-cli/src/main.rs`: Implemented exact orthogonal `SECTION A-A` views (`project_brep_section_aa`, `export_svg_4view_section`, `export_dxf_section`, CLI `--section-svg` & `--section-dxf`):
+    - Simulation-of-Simplicity mesh-plane cross-section contour extraction + exact 45° ISO 128 vector hatching (even-odd scanline parity handling nested bores, cavities & channels) + HLR-clipped rear geometry behind `Y = cut_y` (using 2D solid-section occlusion + cut-plane-started BVH shadow rays).
+    - Automatic ISO 128 `A ── ── A` cutting-plane arrows on `TOP VIEW (+Z)` with smart callout label dodging so no Ø/CBORE/dimension text collides with cutting arrows.
+  - `examples/06_planetary_gearbox_assembly.kyrn`: Upgraded to a **complete 8-body Epicyclic Planetary Gearbox** (512 analytic+NURBS faces: Steel Housing + `z=30` Internal Ring Gear + Titanium `z=12` Sun Gear + 3× shared-prototype Brass `z=9` Planet Gears placed purely via `mate_gear_mesh(0°/120°/240°)` + Stepped Steel Shaft + Anodized Blue Carrier, **0 hard clashes across 25 mating pairs**!).
+  - `examples/08_iso_bolt_and_helical_gear.kyrn`: 4-body precision helical drive & fastener showcase (Brass `18°` twisted bicubic-NURBS helical gear + anodized-blue thrust washer + Steel monolithic `G=0` ISO 68-1 M12×1.75 solid screw thread + Titanium hex head, **0 hard clashes**).
+  - `examples/09_sheet_metal_z_bracket.kyrn`: CNC 2-bend Sheet Metal Z-Bracket with 4 M5 holes (`edge-surf = 4.44e-15 mm`, DIN 6935 `K=0.44` flat blank `108.88 × 46.00 mm` via `--flat-dxf`).
+  - **Multi-Turn NURBS Kernel Bugs Caught & Permanently Fixed During Visual QA (`read_file`):**
+    1. `kyrn-geom/src/nurbs.rs`: Added $O(nu \cdot nv)$ Greville control-net seeding in `NurbsSurface::project` (eliminating multi-turn helical turn aliasing on 15-turn solid screw threads!).
+    2. `kyrn-geom/src/curve.rs`: Scaled `Curve3D::Nurbs::sample_adaptive` initial subdivisions (`init_n = ctrl_pts.len().clamp(8, 256)`) and tightened `unwrap_loop_uv_with_3d` in `kyrn-brep/src/topology.rs`.
+    3. `kyrn-brep/src/tessellate.rs`: Tightened `try_tessellate_rect_uv_grid` corner-chain tolerance (`2e-5`) and tie-breaking sort so 1000-point helical rail edges never alias into orthogonal boundary chains (producing razor-sharp 60° sawtooth profiles on the M12×1.75 thread cutaway!).
+  - **Visual QA (`read_file`):** Personally inspected all 5 new/updated high-res PNGs (`06`, `08`, `09` quad PNGs + `02` & `03` rasterized `SECTION A-A` drawings) — zero defects!
+- **Checks:** `RUSTFLAGS="-D warnings" cargo test --workspace --release` — 69/69 passed, zero warnings.
+
+
+## v4.1.0 — Multi-Level Feature-Tree Incremental `EvalCache` & Zero-Dependency Offline HTML5 WebGL 3D B-Rep Inspector (`kyrn-dsl`, `kyrn-io`, `kyrn-cli`)
+- **Deliverables:**
+  - `kyrn-dsl/src/eval.rs`: Implemented zero-dependency FNV-1a 64-bit `EvalCache` + global thread-safe `eval_script_cached`:
+    - Level 1: Full-script cache (`0.72 ms` repeat MCP `kyrn_inspect` — **30× faster**).
+    - Level 2: Top-level statement-prefix `EnvSnapshot` cache (editing trailing assembly mates/materials skips rebuilding all upstream `let` solids!).
+    - Level 3: Pipe-chain sub-expression cache (tweaking a trailing hole/chamfer/fillet reuses all upstream cached `BRep` steps — **5.6× faster**!).
+  - `kyrn-io/src/viewer.rs`: Implemented 100% offline, single-file, zero-CDN interactive HTML5 WebGL 3D B-Rep Inspector (`export_html_viewer` & `export_assembly_html_viewer`) with metallic PBR + crisp B-Rep feature edges, **live X/Y/Z cutaway sliders** with hatched back-face shading, **click-to-inspect exact B-Rep face picking** with copyable Kyrn DSL selector, BOM part visibility checkboxes, 0–100% assembly **Explode slider**, and automatic Canvas2D fallback.
+  - `kyrn-cli/src/{main.rs, mcp.rs}`: Added `kyrn view <file.kyrn> -o <viewer.html>` subcommand, `--html` flag on `build`, wired `eval_script_cached` into all MCP tools, and added `flat_dxf_path`, `section_svg_path`, and `html_path` to `kyrn_build`.
+- **Checks:** Verified zero external URLs and valid JSON payloads on generated HTML5 inspectors for Parts 01 (`544 KB`, 62 faces) & 06 (`3.1 MB`, 8 bodies, 512 faces); `RUSTFLAGS="-D warnings" cargo test -p kyrn-dsl -p kyrn-io -p kyrn-cli --release` — passed, zero warnings.
+
+
+## v4.2.0 — Exact UV Marching-Newton NURBS SSI, $C^1$ Variable-Radius NURBS Rolling-Ball Blends & 50-Case `stress_v4` Suite (`160+` Total Chaos/Stress Cases) (`kyrn-ops`, `kyrn-dsl`)
+- **Deliverables:**
+  - `kyrn-ops/src/ssi.rs`: Implemented dedicated high-precision NURBS SSI engines:
+    - `intersect_nurbs_plane`: UV marching-squares + 1D edge-Newton (`< 1e-12 mm`) + segment chaining (`chain_segments_3d`) + dense cubic interpolation (slicing C2 NURBS lofts cleanly with horizontal `0°` and oblique `15°`/`25°` planes into watertight B-Rep solids!).
+    - `intersect_nurbs_analytic_implicit`: Exact UV signed-distance marching-squares + 2-surface Newton relaxation + seam splitting for `NURBS ∩ Cylinder / Sphere / Cone / Torus`.
+    - `intersect_nurbs_nurbs`: Dual coarse quad-mesh triangle-triangle seeding (`tri_tri_midpoint`) + 2-surface Newton projection + bidirectional marching.
+  - `kyrn-ops/src/fillet.rs` & `kyrn-dsl/src/eval.rs`: Implemented `fillet_edge_variable_radius` (true watertight $C^1$ Hermite rolling-ball bicubic `B_SPLINE_SURFACE_WITH_KNOTS` blend morphing smoothly from `r_start` to `r_end` along an edge, exposed via `fillet(r_start=..., r_end=...)` in DSL!).
+  - `kyrn-ops/src/assembly.rs`: Fixed asymmetric bounding-box center offset on odd-toothed gears (`z=15`) in `mate_coaxial` & `mate_gear_mesh` by anchoring strictly to `mass_properties.centroid` (caught directly by `stress_v4`'s `15/9/33` epicyclic train!).
+  - `crates/kyrn-ops/tests/stress_v4.rs`: Added **50 deterministic `v4` stress cases** (bringing total chaos/stress/fuzz coverage to **160+ cases**) covering BVH & parallel Boolean determinism, internal ring / helical gears & ISO threads, 3D mate solver arbitrary angles & clash hints, 10 sheet-metal K-factor brackets, NURBS marching SSI (`Nurbs-Plane`/`Cylinder`/`Nurbs`), variable-radius NURBS blends, and 3-pass mixed blends (`Cylinder + Torus + Cone`).
+- **Checks:** `RUSTFLAGS="-D warnings" cargo test --workspace --release` — **76/76 test functions passed**, zero warnings.
+
+
+## v4.3.0 — Final v4 Benchmarks, Binary Size Audit, Bilingual Documentation & Final Local Gate (`BENCHMARK_REPORT.md`, `README.md`, `README_ZH.md`, `ITERATION_LOG.md`)
+- **Deliverables:**
+  - Verified final `v4.3.0` binary footprints & dynamic linkage (`otool -L` → `/usr/lib/libSystem.B.dylib` only, 0 external crates, `#![forbid(unsafe_code)]`):
+    - Full (`release-lite`): **1,092.5 KB (`1.07 MB`)** (`<= 2.50 MB` hard ceiling — **2.34× under**!)
+    - Lite (`--features lite`): **995.2 KB (`0.97 MB`)** (`<= 1.20 MB` hard ceiling — **still under 1 MB!**)
+    - Cold-start `--version`: **1.84 ms** full (min `1.63 ms`) / **1.55 ms** lite (min `1.47 ms`).
+  - Re-measured end-to-end `v4.3.0` timings across all 5 single industrial parts (`01..04`, `09`), all 3 multi-body assemblies (`06` 8-body / 512 faces, `07`, `08`), orthogonal `SECTION A-A` drawings (`29.8 ms` on Part 1), offline HTML5 WebGL viewers (`24.9 ms` on Part 1), and live JSON-RPC MCP `EvalCache` speedup (`30×` full hit, `5.6×` incremental pipe edit).
+  - Updated `BENCHMARK_REPORT.md`, `README.md`, `README_ZH.md`, and `ITERATION_LOG.md` with complete `v4.3.0` showcase gallery and freshly measured metrics.
+- **Final Gate Checks:**
+  - `RUSTFLAGS="-D warnings" cargo test --workspace --release` — **76/76 passed** (160+ chaos/stress/determinism cases), zero warnings.
+  - `git remote -v` empty (100% local only, zero pushes, zero remotes).
+  - Clean `git status` with **47 clean local version tags (`v0.1.0` → `v4.3.0`)**.

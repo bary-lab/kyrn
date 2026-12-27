@@ -2,30 +2,31 @@
 
 [中文文档 (README_ZH.md)](README_ZH.md) | [Competitor Analysis](COMPETITOR_ANALYSIS.md) | [Benchmark Report](BENCHMARK_REPORT.md) | [Iteration Log](ITERATION_LOG.md)
 
-**Kyrn** (`v3.5.0`, 39 iterative releases) is a zero-C++, zero-dependency, pure-Rust (`#![forbid(unsafe_code)]`) **true analytic B-Rep & NURBS parametric mechanical CAD engine** built from first principles to escape the 300+ MB OpenCASCADE C++ compilation nightmare while surpassing triangle-mesh OpenSCAD/CSG tools in precision, industrial STEP interoperability, multi-body assemblies, engineering drawings, and AI-agent workflow velocity.
+**Kyrn** (`v4.3.0`, 47 local iterative releases) is a zero-C++, zero-dependency, pure-Rust (`#![forbid(unsafe_code)]`) **true analytic B-Rep & NURBS parametric mechanical CAD engine** built from first principles to escape the 300+ MB OpenCASCADE C++ compilation nightmare while surpassing triangle-mesh OpenSCAD/CSG tools in precision, industrial STEP interoperability, multi-body mate-solved assemblies, sheet metal, orthogonal section drawings, offline 3D inspection, and AI-agent workflow velocity.
 
 ---
 
 ## Key Highlights
 
-- **930 KB Single Binary (`865 KB` `lite`):** Compiles with **zero external crates** (100% Rust `std`), links only against system libc (`libSystem.B.dylib`), boots in **1.66 ms**, scales across CPU cores with zero-dep `std::thread::scope`, and runs 100% offline with zero cloud lock-in.
+- **1.07 MB Full Single Binary (`995 KB` `lite`):** Compiles with **zero external crates** (100% Rust `std`), links only against system libc (`libSystem.B.dylib`), boots in **1.55–1.84 ms**, scales across CPU cores with zero-dep `std::thread::scope` + flat-array $O(\log F)$ BVH acceleration, and runs 100% offline with zero cloud lock-in.
 - **True Analytic B-Rep & Exact NURBS (Never Faked with Meshes):**
   - Arena-backed canonical topology (`Vertex / Edge / Wire / Loop / Face / Shell / Solid`) with generalized Euler-Poincaré validation ($V - E + F - R = 2(S - G)$), multi-shell internal voids ($S \ge 2$), feature provenance tags, and an automatic **B-Rep Topological Healer (`heal_brep`)**.
-  - Exact ISO-10303-42 analytic curves (`Line`, `Circle`, `Ellipse`, rational `NurbsCurve`) and surfaces (`Plane`, `Cylinder`, `Cone`, `Sphere`, `Torus`, `Extruded`, `Revolved`, rational `NurbsSurface`) with stack-allocated B-spline evaluation, origin-shifted quartic Torus raycasting, and an $O(N)$ edge-conformal structured UV grid tessellator.
-- **2D Parametric Constraint Solver & ISO 21771 Involute Gear Engine:**
-  - Levenberg-Marquardt 2D solver supporting 26 constraint types (`coincident`, `horizontal`, `vertical`, `parallel`, `perpendicular`, `tangent`, `distance`, `radius`, `angle`, `equal_length`, `midpoint`, `symmetric`, `concentric`) with DOF/Jacobian-rank diagnostics & SVG preview.
-  - Mathematical **ISO 21771 NURBS Involute Spur Gear Generator** (`involute_gear(m, z, alpha, shift, backlash)`) producing exact closed cubic `B_SPLINE_SURFACE_WITH_KNOTS` tooth flanks.
-- **True Analytic Solid Modeling & Multi-Body Assemblies:**
-  - `Extrude`, `Revolve`, `Sweep` (Bishop RMF + analytic torus elbows), $C^2$ NURBS `Loft`, **True Analytic Mold `draft`** (tilting cylinders into exact `CONICAL_SURFACE`s), and **Zero-Twist 3D NURBS Helical Sweep (`helix`)** for compression springs & threads.
-  - Complete **Quadric & Torus SSI + UV DCEL Booleans** (`Union / Subtract / Intersect`) across `Plane`, `Cylinder`, `Cone`, `Sphere` (with pole-singularity unfolding), `Torus`, and `NURBS`, plus multi-shell `BREP_WITH_VOIDS`.
-  - **Unified Rolling-Ball Fillets & Chamfers:** `Plane-Plane`, `Plane-Cylinder`, `Plane-Cone`, `Cylinder-Cone`, `Cone-Cone` exact `TOROIDAL_SURFACE` / `CYLINDRICAL_SURFACE` / `SPHERICAL_SURFACE` fillets and symmetric/asymmetric/angle `CONICAL_SURFACE` chamfers with G1 tangent edge-chain propagation (`chain=true`).
-  - **Multi-Body Mechanical Assemblies (`assembly { instance(...) }`):** Per-part metallic BOM with exact mass-weighted centroid, **exact pairwise B-Rep narrow-phase Clash Detection** (`Clear / FlushContact / HardClash` with exact overlap volume), multi-body STEP AP242 export/import, and multi-material ISO 128 alternating cutaway PBR rendering.
-- **Industrial Manufacturing Interchange (All Built-In, Zero Deps):**
-  - **ISO-10303-21 STEP AP214 & AP242 Export AND Hardened External Import** (`MANIFOLD_SOLID_BREP`, `BREP_WITH_VOIDS`, `SURFACE_CURVE`/`TRIMMED_CURVE`/`DEGENERATE_TOROIDAL_SURFACE`, auto-healing, `FACETED_BREP = 0`), verified to **`5.28e-14` – `1.72e-10` round-trip invariance**.
-  - Watertight **Binary/ASCII STL**, valid OPC **3MF**, and **glTF 2.0 (`.glb`)**.
-  - Multi-threaded Analytic HLR **AutoCAD DXF** & **4-View ISO Engineering Drawing SVG** with **ASME Y14.5 / ISO 1101 Vector GD&T Feature Control Frames** (`Flatness`, `Concentricity`, `True Position`, Datum `[A]`), equal-angle **Pitch Circles (`PCD Ø`)**, and composite **Counterbore (`CBORE`)** callouts.
-  - Multi-threaded Pure-Rust **2×2 SSAA Cook-Torrance GGX PBR Studio Renderer** with **exact 256×256 directional projected soft silhouette floor shadows**, CNC lathe anisotropic sheen, B-Rep feature edges, and ISO 128 **alternating 45°/135° hatched solid section cutaways**.
-- **AI-Native Closed Loop:** Compact `.kyrn` DSL (`sketch`, `part`, `assembly`, `fn`, `for`, units, semantic queries) + **Slim 5-Tool JSON-RPC 2.0 MCP Server** + Quantitative **DFM & Clash Audit (`eval`)**.
+  - Exact ISO-10303-42 analytic curves (`Line`, `Circle`, `Ellipse`, rational `NurbsCurve`) and surfaces (`Plane`, `Cylinder`, `Cone`, `Sphere`, `Torus`, `Extruded`, `Revolved`, rational `NurbsSurface`) with stack-allocated B-spline evaluation, Greville control-net NURBS projection, quartic Torus raycasting, and an $O(N)$ edge-conformal structured UV grid tessellator.
+- **Complete Mechanical Feature Kernel:**
+  - **2D Constraint Solver:** 26-constraint Levenberg-Marquardt solver with DOF/Jacobian-rank diagnostics & SVG preview.
+  - **Gears & Threads:** ISO 21771 NURBS **External Spur Gears**, **Internal Ring Gears** (`internal_ring_gear`), **Twisted Bicubic-NURBS Helical Gears** (`helical_gear`), and monolithic `G=0` **ISO 68-1 60° Solid Metric Screw Threads** (`iso_thread`).
+  - **Solid Modeling & Blends:** `Extrude`, `Revolve`, Bishop-RMF `Sweep` + analytic torus elbows, $C^2$ NURBS `Loft`, analytic mold **`draft`** (`CONICAL_SURFACE`), 3D zero-twist NURBS **`helix`** springs, **Unified Axisymmetric Fillets/Chamfers** (`Plane-Plane`, `Plane-Cylinder`, `Plane-Cone`, `Cylinder-Cone`, `Cone-Cone`), AND **$C^1$ Variable-Radius NURBS Rolling-Ball Blends** (`fillet(r_start=..., r_end=...)`).
+  - **BVH + Multi-Core Parallel Booleans & Complete SSI Matrix:** Exact Quadric/Torus SSI + **UV Marching-Newton NURBS SSI** (`Nurbs ∩ Plane` oblique slicing, `Nurbs ∩ Cylinder`, `Nurbs ∩ Nurbs`), UV DCEL splitting, and `BREP_WITH_VOIDS`.
+  - **Sheet Metal Bending & Flat Pattern (`sheet_metal`):** True analytic B-Rep bent brackets (`PLANE` + exact `CYLINDRICAL_SURFACE` bends + flange-normal holes) + DIN 6935 K-factor Bend Allowance ($BA = |\theta|(R_{\text{in}} + K t)$) CNC laser-cut DXF (`--flat-dxf` with `CUT`/`BEND`/`DIM` layers).
+- **3D Mate-Solved Multi-Body Assemblies & Colored NAUO STEP AP242:**
+  - Declarative **`mate_coaxial`**, **`mate_flush`**, and universal zero-clash **`mate_gear_mesh`** (handling arbitrary mounting angles, odd-toothed gears, and full epicyclic Sun + Planets + Internal Ring trains!).
+  - Exact pairwise B-Rep narrow-phase **Clash Audit** with **actionable separation hints** (`clash_centroid` + axis/mm fix suggestion).
+  - **ISO-10303-46 Colored + ISO-10303-44 NAUO Instanced STEP AP242/AP214** (`COLOUR_RGB`/`STYLED_ITEM`, `NEXT_ASSEMBLY_USAGE_OCCURRENCE` shared prototypes, `FACETED_BREP = 0`) + full NAUO-expanding round-trip `import_step`!
+- **Drawings, Offline 3D Inspector, PBR Renderer & AI-Native Closed Loop:**
+  - **Orthogonal `SECTION A-A` (`--section-svg` / `--section-dxf`)** + **4-View ISO Engineering Drawings** with cutting-plane arrows `A ── ── A`, 45° ISO 128 vector hatching, ASME Y14.5 / ISO 1101 vector GD&T frames (`Flatness`, `Concentricity`, `True Position`, Datum `[A]`), equal-angle `PCD Ø`, and composite `CBORE` callouts.
+  - **Zero-Dep Self-Contained HTML5 WebGL 3D B-Rep Inspector (`kyrn view <file.kyrn> -o viewer.html`):** 100% offline single file with orbit/pan/zoom, **live X/Y/Z cutaway sliders**, **click-to-inspect B-Rep face picking + copyable DSL selector**, part visibility toggles, and assembly **Explode slider**.
+  - **2×2 SSAA Cook-Torrance GGX PBR Renderer** with 256×256 directional projected soft floor shadows, CNC lathe sheen, B-Rep feature edges, and alternating 45°/135° ISO 128 multi-material section cutaways.
+  - **Feature-Tree Incremental `EvalCache` + Slim 5-Tool MCP Server (`kyrn mcp`):** `30×` faster repeat inspections and `5.6×` faster trailing-feature edits during iterative AI design loops!
 
 ---
 
@@ -34,16 +35,16 @@
 ```text
 kyrn/
 ├── crates/
-│   ├── kyrn-math    # Vec2/3/4, Mat3/4 + Jacobi eigen, Frame3, BBox, Predicates, LM Solver, GL8 quadrature
-│   ├── kyrn-geom    # Stack NURBS curves/surfaces, ISO-10303-42 analytic surfaces, quartic Torus raycast
-│   ├── kyrn-brep    # Arena B-Rep, Euler validator, B-Rep Healer, parallel RayIndex/tessellator, conformal UV grid
-│   ├── kyrn-sketch  # 2D parametric entities, 26-constraint LM solver, ISO 21771 NURBS involute spur gears
-│   ├── kyrn-ops     # Primitives, Extrude/Revolve/Sweep/Loft, Draft & Helix, Quadric SSI+DCEL Booleans, Axisymmetric Fillets, Assemblies & Clash Audit
-│   ├── kyrn-io      # Multi-body STEP AP214/AP242 exporter+hardened importer, zero-dep ZIP/STL/3MF/GLB, parallel HLR DXF & GD&T/PCD/CBORE 4-view SVG
+│   ├── kyrn-math    # Vec2/3/4, Mat3/4 + Jacobi eigen, Frame3, Transform::from_frame_to_frame, BBox, Predicates, LM Solver, GL8 quadrature
+│   ├── kyrn-geom    # Stack NURBS, Greville NURBS projection, ISO-10303-42 analytic surfaces, quartic Torus raycast
+│   ├── kyrn-brep    # Arena B-Rep, Euler validator, B-Rep Healer, flat-array O(log F) BVH RayIndex, conformal UV grid tessellator
+│   ├── kyrn-sketch  # 2D parametric entities, 26-constraint LM solver, ISO 21771 external & internal ring involute gears
+│   ├── kyrn-ops     # Primitives, Extrude/Revolve/Sweep/Loft, Draft/Helix/HelicalGear/ISOThread, SheetMetal, Quadric+NURBS Marching SSI, Parallel Booleans, Constant+Variable Fillets, 3D Assembly Mate Solver & Clash Audit
+│   ├── kyrn-io      # Colored NAUO STEP AP214/AP242 exporter+hardened importer, STL/3MF/GLB, parallel HLR DXF/SVG + SECTION A-A + GD&T, Offline HTML5 WebGL 3D Viewer
 │   ├── kyrn-render  # Pure-Rust PNG, multi-threaded 2x2 SSAA GGX PBR, directional soft floor shadows, ISO 128 multi-material cutaways
-│   ├── kyrn-dsl     # Lexer (units), Parser & Evaluator (`sketch`, `part`, `assembly`, `fn`, `for`, semantic pipes)
-│   └── kyrn-cli     # `kyrn` binary (`build`, `eval`, `render`, `inspect`, `sketch`, `mcp`, `bench`), DFM & clash audit, 5-tool MCP
-└── examples/        # 4 industrial mechanical parts + 2 multi-body mechanical assemblies + constrained 2D rocker sketch
+│   ├── kyrn-dsl     # Lexer, Parser, Evaluator & multi-level Feature-Tree Incremental EvalCache
+│   └── kyrn-cli     # `kyrn` binary (`build`, `eval`, `view`, `render`, `inspect`, `sketch`, `mcp`, `bench`), DFM & clash audit, 5-tool MCP
+└── examples/        # 5 industrial single parts (incl. CNC sheet metal) + 3 multi-body assemblies (up to 8 bodies) + constrained 2D rocker sketch
 ```
 
 ---
@@ -52,97 +53,79 @@ kyrn/
 
 All models below were compiled directly from `.kyrn` source, audited `VALID & WATERTIGHT` with `FACETED_BREP = 0` and zero hard clashes, and rendered by Kyrn's built-in pure-Rust multi-threaded PBR + HLR engines:
 
-### Multi-Body Assembly Showcase
+### Multi-Body Assembly Showcases
 
-#### 6. 7-Body Planetary Gearbox Reduction Assembly (`examples/06_planetary_gearbox_assembly.kyrn`)
-- **7 bodies | 406 analytic + NURBS faces (84 exact NURBS involute gear flanks) | `1,566.69 g` | 0 hard clashes across 18 proximal pairs | STEP AP242: 229 ms | Quad PNG: 313 ms**
-- Cast-steel stepped gearbox housing (`R3/R2` torus fillets, 6 cast ribs, dual M7 side ports), Titanium Sun Gear (`m=1.6, z=12`), 3× phased Brass Planet Gears (`m=1.6, z=10`, true tooth-to-valley meshing), Stepped Steel Sun Shaft, and Anodized Blue Carrier Plate + 3× Pins with ISO 128 alternating section-cut hatching.
+#### 6. Complete 8-Body Epicyclic Planetary Gearbox (`examples/06_planetary_gearbox_assembly.kyrn`)
+- **8 bodies | 512 analytic + NURBS faces | `1,599.60 g` | 0 hard clashes across 25 mating pairs | Colored NAUO STEP AP242: `198 ms` (`857 KB`, 3 planets share 1 prototype!) | Quad PNG: `335 ms`**
+- Cast-steel housing (`R3/R2` torus fillets, 6 ribs, dual M7 lube ports), **Internal Ring Gear (`m=1.6, z=30`, 60 NURBS internal tooth flanks)**, Titanium Sun Gear (`z=12`), **3× Brass Planet Gears (`z=9`) positioned & phase-locked purely via `mate_gear_mesh(0°/120°/240°)`**, Stepped Steel Shaft, and Anodized Blue Carrier + 3× Pins.
 
-![Planetary Gearbox Assembly Multi-Material Quad & Cutaway](docs/gallery/06_planetary_gearbox_assembly_quad.png)
+![8-Body Epicyclic Planetary Gearbox Assembly Quad & Cutaway](docs/gallery/06_planetary_gearbox_assembly_quad.png)
 
-#### 7. Drafted Die-Cast Poppet Valve & 4.5-Turn NURBS Helical Spring Assembly (`examples/07_helical_spring_valve_assembly.kyrn`)
-- **4 bodies | 59 analytic + NURBS faces | `173.53 g` | 0 hard clashes across 5 pairs | STEP AP242: 52 ms | Quad PNG: 184 ms**
-- Drafted `4°` `CONICAL_SURFACE` Aluminum valve turret with exact `Plane-Cone` `R2.5mm` `TOROIDAL_SURFACE` rim fillet, Anodized Blue spring seat collar, Brass 4.5-turn zero-twist NURBS helical compression spring, and Machined Steel poppet plunger.
+#### 8. 18° Helical Spur Gear & Monolithic ISO M12×1.75 Solid Threaded Bolt (`examples/08_iso_bolt_and_helical_gear.kyrn`)
+- **4 bodies | 115 analytic + NURBS faces | `87.78 g` | 0 hard clashes | Colored STEP AP242: `294 ms` | Quad PNG: `603 ms`**
+- 18° right-handed twisted bicubic-NURBS Brass helical gear (`m=2.0, z=14`), anodized-blue chamfered thrust washer (`mate_flush`), and monolithic `G=0` Steel 60° ISO 68-1 M12×1.75 solid screw thread (`iso_thread`) with titanium hex head (`mate_coaxial` + `mate_flush`), showing exact 60° sawtooth profiles in cross-section!
+
+![Helical Gear & ISO M12x1.75 Bolt Assembly Quad & Cutaway](docs/gallery/08_iso_bolt_and_helical_gear_quad.png)
+
+#### 7. Drafted Die-Cast Poppet Valve & 4.5-Turn NURBS Helical Spring (`examples/07_helical_spring_valve_assembly.kyrn`)
+- **4 bodies | 59 analytic + NURBS faces | `173.53 g` | 0 hard clashes | STEP AP242: `93 ms` | Quad PNG: `271 ms`**
 
 ![Helical Spring & Drafted Valve Assembly Multi-Material Quad & Cutaway](docs/gallery/07_helical_spring_valve_assembly_quad.png)
 
-### Four Single-Body Industrial Parts + ASME Y14.5 / ISO 1101 GD&T Engineering Drawings
+### Sheet Metal & Orthogonal `SECTION A-A` Engineering Drawings
 
-#### 1. CNC Servo Motor Mounting Flange (`examples/01_servo_motor_flange.kyrn`)
-- `V=88 E=142 F=62 G=7` | `89,116.51 mm³` | `STEP AP242: 21.7 ms` (`RT err 5.18e-12`) | `4-View SVG: 30.4 ms` | CNC Grade A
+#### 9. CNC 2-Bend Sheet Metal Z-Bracket (`examples/09_sheet_metal_z_bracket.kyrn`)
+- `V=40 E=60 F=22 G=4` | `edge-surf gap = 4.44e-15 mm` | `STEP AP242: 5.5 ms (RT err 0.0)` | **DIN 6935 Flat Blank (`K=0.44`): `108.88 × 46.00 mm`** exported directly to CNC laser-cut DXF (`--flat-dxf`).
 
-| Studio PBR + Directional Shadows + Cutaway | 4-View ISO Drawing (GD&T, `PCD Ø89.10`, `4× CBORE`) |
+![Sheet Metal Z-Bracket Quad & Cutaway](docs/gallery/09_sheet_metal_z_bracket_quad.png)
+
+#### Orthogonal Hatched `SECTION A-A` Engineering Drawings (`--section-svg` & `--section-dxf`)
+- Automatic ISO 128 cutting-plane indicator `A ── ── A` on `TOP VIEW (+Z)` with smart callout dodging + exact 45° vector hatching + HLR-clipped internal cavities & bores + ASME Y14.5 / ISO 1101 GD&T frames!
+
+| Planetary Gearbox Housing — `SECTION A-A` (`145 ms`) | Swept Hydraulic Fluid Valve Block — `SECTION A-A` (`95 ms`) |
 | :---: | :---: |
-| ![Servo Flange Quad](docs/gallery/01_servo_motor_flange_quad.png) | ![Servo Flange Drawing](docs/gallery/01_servo_motor_flange_drawing.png) |
+| ![Gearbox Housing Section A-A](docs/gallery/02_planetary_gearbox_housing_section_aa.png) | ![Valve Block Section A-A](docs/gallery/03_swept_fluid_valve_block_section_aa.png) |
 
-#### 2. Planetary Gearbox Housing (`examples/02_planetary_gearbox_housing.kyrn`)
-- `V=168 E=256 F=102 G=9` | `174,997.67 mm³` | `STEP AP242: 130.7 ms` (`RT err 1.72e-10`) | `4-View SVG: 174.7 ms` | CNC Grade A
+### Core 4 Industrial Parts + 4-View GD&T Engineering Drawings
 
-| Studio PBR + Directional Shadows + Cutaway | 4-View ISO Drawing (GD&T, `PCD Ø99.00`, `6× CBORE`) |
-| :---: | :---: |
-| ![Gearbox Housing Quad](docs/gallery/02_planetary_gearbox_housing_quad.png) | ![Gearbox Housing Drawing](docs/gallery/02_planetary_gearbox_housing_drawing.png) |
-
-#### 3. Multi-Section Swept Hydraulic Fluid Valve Block (`examples/03_swept_fluid_valve_block.kyrn`)
-- `V=100 E=166 F=72 G=9` | `217,175.67 mm³` | `STEP AP242: 79.1 ms` (`RT err 5.28e-14`) | `4-View SVG: 135.7 ms` | 6-Side 100% CNC
-
-| Studio PBR + Directional Shadows + Cutaway | 4-View ISO Drawing (GD&T, `2× SAE CBORE`, NURBS & Torus Silhouettes) |
-| :---: | :---: |
-| ![Valve Block Quad](docs/gallery/03_swept_fluid_valve_block_quad.png) | ![Valve Block Drawing](docs/gallery/03_swept_fluid_valve_block_drawing.png) |
-
-#### 4. Parametric Heatsink Finned Electronics Enclosure (`examples/04_heatsink_fin_enclosure.kyrn`)
-- `V=168 E=252 F=108 G=2` | `79,580.65 mm³` | `STEP AP242: 26.2 ms` (`RT err 1.69e-10`) | `4-View SVG: 31.3 ms` | CNC Grade A
-
-| Studio PBR + Directional Shadows + Cutaway | 4-View ISO Drawing (GD&T, `IP67 CBORE`) |
-| :---: | :---: |
-| ![Heatsink Enclosure Quad](docs/gallery/04_heatsink_fin_enclosure_quad.png) | ![Heatsink Enclosure Drawing](docs/gallery/04_heatsink_fin_enclosure_drawing.png) |
+| Part | Studio PBR + Directional Shadows + Cutaway | 4-View ISO Drawing (GD&T, `PCD Ø`, `CBORE`) |
+| :--- | :---: | :---: |
+| **1. Servo Motor Flange** (`18.2 ms` STEP / `27.7 ms` SVG) | ![Servo Flange Quad](docs/gallery/01_servo_motor_flange_quad.png) | ![Servo Flange Drawing](docs/gallery/01_servo_motor_flange_drawing.png) |
+| **2. Gearbox Housing** (`107.6 ms` STEP / `141.6 ms` SVG) | ![Gearbox Housing Quad](docs/gallery/02_planetary_gearbox_housing_quad.png) | ![Gearbox Housing Drawing](docs/gallery/02_planetary_gearbox_housing_drawing.png) |
+| **3. Fluid Valve Block** (`66.6 ms` STEP / `94.7 ms` SVG) | ![Valve Block Quad](docs/gallery/03_swept_fluid_valve_block_quad.png) | ![Valve Block Drawing](docs/gallery/03_swept_fluid_valve_block_drawing.png) |
+| **4. Heatsink Enclosure** (`22.9 ms` STEP / `25.9 ms` SVG) | ![Heatsink Enclosure Quad](docs/gallery/04_heatsink_fin_enclosure_quad.png) | ![Heatsink Enclosure Drawing](docs/gallery/04_heatsink_fin_enclosure_drawing.png) |
 
 ---
 
 ## Quick Start
 
 ```bash
-# Build full ultra-compact single binary (930 KB, zero external deps!)
+# Build full ultra-compact single binary (1.07 MB, zero external deps!)
 cargo build --profile release-lite --bin kyrn
 
-# Or build headless lite profile (865 KB)
+# Or build headless lite profile (995 KB, < 1 MB!)
 cargo build --profile release-lite --no-default-features --features lite --bin kyrn
 
-# Audit a single part (mass/inertia, Euler topology, live STEP RT, min wall, CNC DFM)
-./target/release-lite/kyrn eval examples/01_servo_motor_flange.kyrn
-
-# Audit a multi-body assembly (per-part BOM, weighted COM, multi-body STEP & exact B-Rep clash audit!)
+# Audit an 8-body epicyclic planetary gearbox (BOM, weighted COM, colored NAUO STEP & exact B-Rep clash audit!)
 ./target/release-lite/kyrn eval examples/06_planetary_gearbox_assembly.kyrn
 
-# Export multi-body STEP AP242 + 1600x1200 multi-material ISO 128 cutaway quad PNG
-./target/release-lite/kyrn build examples/06_planetary_gearbox_assembly.kyrn \
-  --step planetary_gearbox.step --quad planetary_gearbox_quad.png
+# Generate 100% offline interactive 3D HTML5 WebGL B-Rep Inspector (orbit, live X/Y/Z cutaway, click-to-inspect face DSL selector, explode!)
+./target/release-lite/kyrn view examples/06_planetary_gearbox_assembly.kyrn -o gearbox_inspector.html
 
-# Export full manufacturing package for a single part
-./target/release-lite/kyrn build examples/01_servo_motor_flange.kyrn \
-  --step flange.step --stl flange.stl --3mf flange.3mf --glb flange.glb \
-  --dxf flange.dxf --svg flange.svg --quad flange_quad.png --material aluminum
+# Export orthogonal hatched SECTION A-A ISO engineering drawings (SVG + DXF)
+./target/release-lite/kyrn build examples/02_planetary_gearbox_housing.kyrn \
+  --section-svg housing_section_aa.svg --section-dxf housing_section_aa.dxf
 
-# Inspect, auto-heal & round-trip verify any ISO-10303-21 STEP file
-./target/release-lite/kyrn inspect flange.step --step-audit
+# Export 3D Sheet Metal STEP + DIN 6935 K-factor laser-cut flat-pattern DXF
+./target/release-lite/kyrn build examples/09_sheet_metal_z_bracket.kyrn \
+  --step z_bracket.step --flat-dxf z_bracket_flat.dxf --quad z_bracket_quad.png
 
-# Start Slim 5-Tool JSON-RPC 2.0 MCP Server (stdio) for AI agents
+# Start Slim 5-Tool JSON-RPC 2.0 MCP Server (with incremental feature-tree cache!)
 ./target/release-lite/kyrn mcp
 
-# Run full zero-warning test suite (64 test suites, 110+ chaos/stress/determinism cases)
+# Run full zero-warning test suite (76 test suites, 160+ chaos/stress/determinism cases)
 RUSTFLAGS="-D warnings" cargo test --workspace --release
 ```
-
----
-
-## Benchmark Summary (See [`BENCHMARK_REPORT.md`](BENCHMARK_REPORT.md))
-
-| Metric | Kyrn (`v3.5.0`) | OpenSCAD (Mesh CSG) | CadQuery / FreeCAD (OCCT) |
-| :--- | :--- | :--- | :--- |
-| **Single Binary Size** | **930 KB** (`865 KB` lite) | ~30–80 MB | ~250–1,500 MB |
-| **Cold-Start Latency** | **1.66 ms** | ~120–400 ms | ~1,200–5,000 ms |
-| **Rounded Flange Volume Error** | **`1.47e-12`** (exact) | `3.65e-4` (`$fn=32`, 0.067mm flat spots) | `< 1e-10` |
-| **Multi-Body STEP AP214/AP242 + Healer** | **Yes** (`FACETED_BREP=0`, auto-heal) | **No** | Yes |
-| **Involute Gears + Clash Audit + GD&T + MCP** | **All Built-In (Zero Deps)** | No | External / heavy |
 
 ---
 
