@@ -6,15 +6,15 @@
 
 [中文文档 (README_ZH.md)](README_ZH.md) | [Competitor Analysis](COMPETITOR_ANALYSIS.md) | [Benchmark Report](BENCHMARK_REPORT.md) | [Iteration Log](ITERATION_LOG.md)
 
-**Kyrn** (`v4.4.0`, 48 iterative releases) is a zero-C++, zero-dependency, pure-Rust (`#![forbid(unsafe_code)]`) **true analytic B-Rep & NURBS parametric mechanical CAD engine** built from first principles to escape the 300+ MB OpenCASCADE C++ compilation nightmare while surpassing triangle-mesh OpenSCAD/CSG tools in precision, industrial STEP interoperability, multi-body mate-solved assemblies, sheet metal, orthogonal section drawings, offline 3D inspection, and AI-agent workflow velocity.
+**Kyrn** (`v4.5.0`, 49 iterative releases) is a zero-C++, zero-dependency, pure-Rust (`#![forbid(unsafe_code)]`) **true analytic B-Rep & NURBS parametric mechanical CAD engine** built from first principles to escape the 300+ MB OpenCASCADE C++ compilation nightmare while surpassing triangle-mesh OpenSCAD/CSG tools in precision, industrial STEP interoperability, multi-body mate-solved assemblies, sheet metal, orthogonal section drawings, offline 3D inspection, live hot-reload studio, and AI-agent workflow velocity.
 
 ---
 
 ## Key Highlights
 
-- **1.07 MB Full Single Binary (`0.99 MB` `lite`):** Compiles with **zero external crates** (100% Rust `std`), links only against system libc (`libSystem.B.dylib` on macOS), boots in **1.55–1.84 ms**, scales across CPU cores with zero-dep `std::thread::scope` + flat-array $O(\log F)$ BVH acceleration, passes zero-warning 3-OS CI (`Linux`, `macOS`, `Windows`), and runs 100% offline with zero cloud lock-in.
+- **1.13 MiB Full Single Binary (`1.02 MiB` `lite`):** Compiles with **zero external crates** (100% Rust `std`), links only against system libc (`libSystem.B.dylib` on macOS), boots in **1.55–1.84 ms**, scales across CPU cores with zero-dep `std::thread::scope` + flat-array $O(\log F)$ BVH acceleration, passes zero-warning 3-OS CI (`Linux`, `macOS`, `Windows`), and runs 100% offline with zero cloud lock-in.
 - **True Analytic B-Rep & Exact NURBS (Never Faked with Meshes):**
-  - Arena-backed canonical topology (`Vertex / Edge / Wire / Loop / Face / Shell / Solid`) with generalized Euler-Poincaré validation ($V - E + F - R = 2(S - G)$), multi-shell internal voids ($S \ge 2$), feature provenance tags, and an automatic **B-Rep Topological Healer (`heal_brep`)**.
+  - Arena-backed canonical topology (`Vertex / Edge / Wire / Loop / Face / Shell / Solid`) with generalized Euler-Poincaré validation ($V - E + F - R = 2(S - G)$), multi-shell internal voids ($S \ge 2$), exact closed-form analytic bounding-box extrema (`Circle`/`Ellipse`/`Cylinder`/`Cone`/`Sphere`/`Torus`, eliminating chord-sagitta dimension drift!), feature provenance tags, and an automatic **B-Rep Topological Healer (`heal_brep`)**.
   - Exact ISO-10303-42 analytic curves (`Line`, `Circle`, `Ellipse`, rational `NurbsCurve`) and surfaces (`Plane`, `Cylinder`, `Cone`, `Sphere`, `Torus`, `Extruded`, `Revolved`, rational `NurbsSurface`) with stack-allocated B-spline evaluation, Greville control-net NURBS projection, quartic Torus raycasting, and an $O(N)$ edge-conformal structured UV grid tessellator.
 - **Complete Mechanical Feature Kernel:**
   - **2D Constraint Solver:** 26-constraint Levenberg-Marquardt solver with DOF/Jacobian-rank diagnostics & SVG preview.
@@ -22,13 +22,14 @@
   - **Solid Modeling & Blends:** `Extrude`, `Revolve`, Bishop-RMF `Sweep` + analytic torus elbows, $C^2$ NURBS `Loft`, analytic mold **`draft`** (`CONICAL_SURFACE`), 3D zero-twist NURBS **`helix`** springs, **Unified Axisymmetric Fillets/Chamfers** (`Plane-Plane`, `Plane-Cylinder`, `Plane-Cone`, `Cylinder-Cone`, `Cone-Cone`), AND **$C^1$ Variable-Radius NURBS Rolling-Ball Blends** (`fillet(r_start=..., r_end=...)`).
   - **BVH + Multi-Core Parallel Booleans & Complete SSI Matrix:** Exact Quadric/Torus SSI + **UV Marching-Newton NURBS SSI** (`Nurbs ∩ Plane` oblique slicing, `Nurbs ∩ Cylinder`, `Nurbs ∩ Nurbs`), UV DCEL splitting, and `BREP_WITH_VOIDS`.
   - **Sheet Metal Bending & Flat Pattern (`sheet_metal`):** True analytic B-Rep bent brackets (`PLANE` + exact `CYLINDRICAL_SURFACE` bends + flange-normal holes) + DIN 6935 K-factor Bend Allowance ($BA = |\theta|(R_{\text{in}} + K t)$) CNC laser-cut DXF (`--flat-dxf` with `CUT`/`BEND`/`DIM` layers).
-- **3D Mate-Solved Multi-Body Assemblies & Colored NAUO STEP AP242:**
+- **3D Mate-Solved Multi-Body Assemblies, Exploded BOM & Colored NAUO STEP AP242:**
   - Declarative **`mate_coaxial`**, **`mate_flush`**, and universal zero-clash **`mate_gear_mesh`** (handling arbitrary mounting angles, odd-toothed gears, and full epicyclic Sun + Planets + Internal Ring trains!).
+  - **Kinematic Exploded Assemblies (`--explode 0.6`) & Engineering BOM (`--bom out.json|csv|md`):** Anchors housing bodies, telescopes coaxial parts along `±Z`, bursts gear-meshed satellites radially, and exports grouped BOM tables + **ISO 6433 ballooned exploded assembly SVG drawings** with true multi-body BVH HLR!
   - Exact pairwise B-Rep narrow-phase **Clash Audit** with **actionable separation hints** (`clash_centroid` + axis/mm fix suggestion).
   - **ISO-10303-46 Colored + ISO-10303-44 NAUO Instanced STEP AP242/AP214** (`COLOUR_RGB`/`STYLED_ITEM`, `NEXT_ASSEMBLY_USAGE_OCCURRENCE` shared prototypes, `FACETED_BREP = 0`) + full NAUO-expanding round-trip `import_step`!
-- **Drawings, Offline 3D Inspector, PBR Renderer & AI-Native Closed Loop:**
-  - **Orthogonal `SECTION A-A` (`--section-svg` / `--section-dxf`)** + **4-View ISO Engineering Drawings** with cutting-plane arrows `A ── ── A`, 45° ISO 128 vector hatching, ASME Y14.5 / ISO 1101 vector GD&T frames (`Flatness`, `Concentricity`, `True Position`, Datum `[A]`), equal-angle `PCD Ø`, and composite `CBORE` callouts.
-  - **Zero-Dep Self-Contained HTML5 WebGL 3D B-Rep Inspector (`kyrn view <file.kyrn> -o viewer.html`):** 100% offline single file with orbit/pan/zoom, **live X/Y/Z cutaway sliders**, **click-to-inspect B-Rep face picking + copyable DSL selector**, part visibility toggles, and assembly **Explode slider**.
+- **Drawings, Live Hot-Reload CAD Studio, Offline 3D Inspector, PBR Renderer & AI-Native Closed Loop:**
+  - **Orthogonal `SECTION A-A` (`--section-svg` / `--section-dxf`)** + **4-View ISO Engineering Drawings** with exact analytic extrema dimensions (`118.00 ±0.10` on both axes!), cutting-plane arrows `A ── ── A`, 45° ISO 128 vector hatching, ASME Y14.5 / ISO 1101 vector GD&T frames (`Flatness`, `Concentricity`, `True Position`, Datum `[A]`), equal-angle `PCD Ø`, and composite `CBORE` callouts.
+  - **Zero-Dep Live Hot-Reload CAD Studio (`kyrn watch part.kyrn --port 4175`) + Offline HTML5 WebGL 3D B-Rep Inspector (`kyrn view`):** Pure-`std` HTTP live-reload server with zero-flicker in-place WebGL GPU buffer hot-swap on save, `EvalCache` rebuild timing (ms), 1-click STEP/STL/GLB/SVG/BOM export, kinematic **Explode slider**, **translucent 3D X/Y/Z Section-Cut Plane** with live mm readout, and **click-to-inspect B-Rep face picking + copyable DSL selector**.
   - **2×2 SSAA Cook-Torrance GGX PBR Renderer** with 256×256 directional projected soft floor shadows, CNC lathe sheen, B-Rep feature edges, and alternating 45°/135° ISO 128 multi-material section cutaways.
   - **Feature-Tree Incremental `EvalCache` + Slim 5-Tool MCP Server (`kyrn mcp`):** `30×` faster repeat inspections and `5.6×` faster trailing-feature edits during iterative AI design loops!
 
@@ -64,6 +65,13 @@ All models below were compiled directly from `.kyrn` source, audited `VALID & WA
 - Cast-steel housing (`R3/R2` torus fillets, 6 ribs, dual M7 lube ports), **Internal Ring Gear (`m=1.6, z=30`, 60 NURBS internal tooth flanks)**, Titanium Sun Gear (`z=12`), **3× Brass Planet Gears (`z=9`) positioned & phase-locked purely via `mate_gear_mesh(0°/120°/240°)`**, Stepped Steel Shaft, and Anodized Blue Carrier + 3× Pins.
 
 ![8-Body Epicyclic Planetary Gearbox Assembly Quad & Cutaway](docs/gallery/06_planetary_gearbox_assembly_quad.png)
+
+#### 10. Exploded 8-Body Planetary Gearbox — ISO 6433 Ballooned BOM Drawing & PBR Exploded Quad (`--explode 0.6 --bom`)
+- **6 grouped BOM items / 8 bodies | `1,599.60 g` | 0 hard clashes | True multi-body BVH HLR exploded isometric + front elevation + kinematic dashed disassembly trails + ISO 6433 balloons (`①–⑥`) + Engineering BOM Table!**
+
+| Exploded ISO 6433 Ballooned BOM Drawing (`--svg --explode 0.6`) | Exploded 4-View PBR & Cutaway (`--quad --explode 0.6`) |
+| :---: | :---: |
+| ![Exploded Planetary Gearbox Ballooned BOM Drawing](docs/gallery/10_planetary_gearbox_exploded_bom.png) | ![Exploded Planetary Gearbox PBR Quad](docs/gallery/10_planetary_gearbox_exploded_quad.png) |
 
 #### 8. 18° Helical Spur Gear & Monolithic ISO M12×1.75 Solid Threaded Bolt (`examples/08_iso_bolt_and_helical_gear.kyrn`)
 - **4 bodies | 115 analytic + NURBS faces | `87.78 g` | 0 hard clashes | Colored STEP AP242: `294 ms` | Quad PNG: `603 ms`**
@@ -109,31 +117,38 @@ Download the latest single-binary archive (`kyrn` full + `kyrn-lite` headless + 
 
 ```bash
 # macOS (Apple Silicon)
-curl -LO https://github.com/bary-lab/kyrn/releases/download/v4.4.0/kyrn-v4.4.0-macos-arm64.tar.gz
-tar -xzf kyrn-v4.4.0-macos-arm64.tar.gz
-./kyrn-v4.4.0-macos-arm64/kyrn --version
+curl -LO https://github.com/bary-lab/kyrn/releases/download/v4.5.0/kyrn-v4.5.0-macos-arm64.tar.gz
+tar -xzf kyrn-v4.5.0-macos-arm64.tar.gz
+./kyrn-v4.5.0-macos-arm64/kyrn --version
 
 # Linux (x86_64)
-curl -LO https://github.com/bary-lab/kyrn/releases/download/v4.4.0/kyrn-v4.4.0-linux-x86_64.tar.gz
-tar -xzf kyrn-v4.4.0-linux-x86_64.tar.gz
-./kyrn-v4.4.0-linux-x86_64/kyrn --version
+curl -LO https://github.com/bary-lab/kyrn/releases/download/v4.5.0/kyrn-v4.5.0-linux-x86_64.tar.gz
+tar -xzf kyrn-v4.5.0-linux-x86_64.tar.gz
+./kyrn-v4.5.0-linux-x86_64/kyrn --version
 ```
 
 ```powershell
 # Windows (x86_64 PowerShell)
-Invoke-WebRequest -Uri https://github.com/bary-lab/kyrn/releases/download/v4.4.0/kyrn-v4.4.0-windows-x86_64.zip -OutFile kyrn.zip
+Invoke-WebRequest -Uri https://github.com/bary-lab/kyrn/releases/download/v4.5.0/kyrn-v4.5.0-windows-x86_64.zip -OutFile kyrn.zip
 Expand-Archive kyrn.zip -DestinationPath .
-.\kyrn-v4.4.0-windows-x86_64\kyrn.exe --version
+.\kyrn-v4.5.0-windows-x86_64\kyrn.exe --version
 ```
 
 ### Build from Source & Run
 
 ```bash
-# Build full ultra-compact single binary (1.07 MB, zero external deps!)
+# Build full ultra-compact single binary (1.13 MiB, zero external deps!)
 cargo build --profile release-lite --bin kyrn
 
-# Or build headless lite profile (0.99 MB, < 1 MB!)
+# Or build headless lite profile (1.02 MiB!)
 cargo build --profile release-lite --no-default-features --features lite --bin kyrn
+
+# Launch zero-dep Live Hot-Reload CAD Studio (in-place WebGL hot-swap on save + 1-click STEP/STL/GLB/SVG/BOM export!)
+./target/release-lite/kyrn watch examples/06_planetary_gearbox_assembly.kyrn --port 4175
+
+# Export Exploded Assembly Quad PNG + ISO 6433 Ballooned BOM SVG + CSV/JSON/Markdown BOM
+./target/release-lite/kyrn build examples/06_planetary_gearbox_assembly.kyrn \
+  --explode 0.6 --quad exploded_quad.png --svg exploded_bom.svg --bom bom.md --html exploded_viewer.html
 
 # Audit an 8-body epicyclic planetary gearbox (BOM, weighted COM, colored NAUO STEP & exact B-Rep clash audit!)
 ./target/release-lite/kyrn eval examples/06_planetary_gearbox_assembly.kyrn
@@ -152,7 +167,7 @@ cargo build --profile release-lite --no-default-features --features lite --bin k
 # Start Slim 5-Tool JSON-RPC 2.0 MCP Server (with incremental feature-tree cache!)
 ./target/release-lite/kyrn mcp
 
-# Run full zero-warning test suite (81 test suites, 240+ chaos/stress/adversarial/determinism cases)
+# Run full zero-warning test suite (85 test suites, 250+ chaos/stress/adversarial/analytic/watch cases)
 RUSTFLAGS="-D warnings" cargo test --workspace --release
 cargo clippy --workspace --all-targets -- -D warnings
 ```

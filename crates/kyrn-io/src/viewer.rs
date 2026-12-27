@@ -18,6 +18,18 @@ pub struct ViewerPart<'a> {
     pub material: &'a str,
     pub rgb: [f64; 3],
     pub brep: &'a BRep,
+    /// Kinematic full-explode (`factor = 1.0`) translation vector in mm (`Vec3::ZERO` uses radial fallback).
+    pub explode_offset: Vec3,
+    /// Analytic part mass in grams (for sidebar BOM table).
+    pub mass_g: f64,
+}
+
+/// Viewer configuration options (initial explode fraction & optional `kyrn watch` live-studio mode).
+#[derive(Debug, Clone, Default)]
+pub struct ViewerOptions {
+    pub initial_explode: f64,
+    pub live_studio: bool,
+    pub rebuild_ms: Option<f64>,
 }
 
 fn json_esc(s: &str) -> String {
@@ -54,10 +66,13 @@ fn axis_label(n: Vec3) -> Option<&'static str> {
     }
 }
 
-fn build_scene_json(
+/// Build the self-contained JSON scene payload consumed by the HTML5 WebGL B-Rep Inspector
+/// (and served dynamically by `kyrn watch` at `GET /api/scene` for zero-flicker hot-reload!).
+pub fn build_viewer_scene_json(
     title: &str,
     parts: &[ViewerPart<'_>],
     clash_summary: Option<&str>,
+    opts: &ViewerOptions,
 ) -> String {
     let mut global_bb = BBox3::EMPTY;
     for p in parts {
@@ -73,12 +88,14 @@ fn build_scene_json(
     } else {
         100.0
     };
+    let init_exp = opts.initial_explode.clamp(0.0, 1.0);
+    let rebuild_ms = opts.rebuild_ms.unwrap_or(0.0);
 
     let mut out = String::with_capacity(64 * 1024);
     out.push_str("{\"title\":\"");
     out.push_str(&json_esc(title));
     out.push_str(&format!(
-        "\",\"bbMin\":[{:.3},{:.3},{:.3}],\"bbMax\":[{:.3},{:.3},{:.3}],\"center\":[{:.3},{:.3},{:.3}],\"diag\":{:.3},",
+        "\",\"bbMin\":[{:.3},{:.3},{:.3}],\"bbMax\":[{:.3},{:.3},{:.3}],\"center\":[{:.3},{:.3},{:.3}],\"diag\":{:.3},\"initExplode\":{:.3},\"liveStudio\":{},\"rebuildMs\":{:.2},",
         global_bb.min.x,
         global_bb.min.y,
         global_bb.min.z,
@@ -88,7 +105,10 @@ fn build_scene_json(
         g_cen.x,
         g_cen.y,
         g_cen.z,
-        g_diag
+        g_diag,
+        init_exp,
+        opts.live_studio,
+        rebuild_ms
     ));
     if let Some(cs) = clash_summary {
         out.push_str("\"clash\":\"");
@@ -109,22 +129,36 @@ fn build_scene_json(
         let mesh = part.brep.tessellate(sid, TessellationConfig::default());
         let p_bb = part.brep.bbox();
         let p_cen = p_bb.center();
+        let p_sz = p_bb.size();
+        let mass_g = if part.mass_g > 0.0 {
+            part.mass_g
+        } else {
+            mp.volume * 0.00270
+        };
 
         out.push_str(&format!(
-            "{{\"name\":\"{}\",\"mat\":\"{}\",\"rgb\":[{:.3},{:.3},{:.3}],\"vol\":{:.2},\"faces\":{},\"edges\":{},\"genus\":{},\"valid\":{},\"center\":[{:.3},{:.3},{:.3}],",
+            "{{\"name\":\"{}\",\"mat\":\"{}\",\"rgb\":[{:.3},{:.3},{:.3}],\"vol\":{:.2},\"mass\":{:.2},\"bb\":[{:.2},{:.2},{:.2}],\"verts\":{},\"faces\":{},\"edges\":{},\"genus\":{},\"valid\":{},\"center\":[{:.3},{:.3},{:.3}],\"explode\":[{:.3},{:.3},{:.3}],",
             json_esc(part.name),
             json_esc(part.material),
             part.rgb[0],
             part.rgb[1],
             part.rgb[2],
             mp.volume,
+            mass_g,
+            p_sz.x,
+            p_sz.y,
+            p_sz.z,
+            topo.vertices,
             topo.faces,
             topo.edges,
             topo.genus,
             topo.valid,
             p_cen.x,
             p_cen.y,
-            p_cen.z
+            p_cen.z,
+            part.explode_offset.x,
+            part.explode_offset.y,
+            part.explode_offset.z
         ));
 
         // Flat positions (3 decimals)
@@ -258,28 +292,39 @@ pub fn export_html_viewer(
         material,
         rgb,
         brep,
+        explode_offset: Vec3::ZERO,
+        mass_g: 0.0,
     };
-    export_assembly_html_viewer(part_name, &[vp], None)
+    export_assembly_html_viewer_opts(part_name, &[vp], None, &ViewerOptions::default())
 }
 
-/// Export a multi-body `Assembly` into a 100% offline, single-file HTML5 WebGL B-Rep Inspector
-/// with interactive orbit/pan/zoom, live X/Y/Z cutaway sliders, click-to-inspect B-Rep faces,
-/// part visibility toggles, and assembly explode slider!
+/// Export a multi-body `Assembly` into a 100% offline, single-file HTML5 WebGL B-Rep Inspector.
 pub fn export_assembly_html_viewer(
     title: &str,
     parts: &[ViewerPart<'_>],
     clash_summary: Option<&str>,
 ) -> String {
-    let scene_json = build_scene_json(title, parts, clash_summary);
+    export_assembly_html_viewer_opts(title, parts, clash_summary, &ViewerOptions::default())
+}
+
+/// Export an HTML5 WebGL 3D B-Rep Inspector with configurable initial explode factor & optional
+/// `kyrn watch` live hot-reload CAD studio controls.
+pub fn export_assembly_html_viewer_opts(
+    title: &str,
+    parts: &[ViewerPart<'_>],
+    clash_summary: Option<&str>,
+    opts: &ViewerOptions,
+) -> String {
+    let scene_json = build_viewer_scene_json(title, parts, clash_summary, opts);
     let safe_title = json_esc(title);
-    let mut html = String::with_capacity(scene_json.len() + 16 * 1024);
+    let mut html = String::with_capacity(scene_json.len() + 18 * 1024);
     html.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\"/>\n");
     html.push_str("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"/>\n");
     html.push_str(&format!("<title>Kyrn 3D B-Rep Inspector — {safe_title}</title>\n"));
     html.push_str(VIEWER_CSS);
     html.push_str("</head>\n<body>\n");
     html.push_str(VIEWER_BODY);
-    html.push_str("\n<script>\nconst SCENE = ");
+    html.push_str("\n<script>\nlet SCENE = ");
     html.push_str(&scene_json);
     html.push_str(";\n");
     html.push_str(VIEWER_JS);
@@ -317,6 +362,11 @@ button.active{background:#2563eb;border-color:#60a5fa;color:#fff}
 .kv{display:flex;justify-content:space-between;padding:2px 0;font-size:11.5px}
 .kv span:first-child{color:#94a3b8}
 .kv span:last-child{font-family:monospace;color:#f1f5f9}
+.live-pill{display:inline-flex;align-items:center;gap:5px;font-size:10.5px;font-weight:700;padding:3px 8px;border-radius:99px;background:#064e3b;color:#6ee7b7}
+.live-pill.err{background:#7f1d1d;color:#fecaca}
+.err-banner{display:none;margin-top:6px;background:#450a0a;border:1px solid #dc2626;color:#fecaca;border-radius:6px;padding:7px;font-family:monospace;font-size:10.5px;white-space:pre-wrap;word-break:break-word}
+a.exp-btn{display:inline-block;text-decoration:none;background:#0f172a;color:#93c5fd;border:1px solid #334155;border-radius:5px;padding:4px 7px;font-size:10.5px;font-weight:700}
+a.exp-btn:hover{background:#2563eb;color:#fff;border-color:#3b82f6}
 #hud{position:absolute;left:14px;bottom:14px;background:rgba(15,23,42,.82);color:#e2e8f0;padding:7px 11px;border-radius:6px;font-size:11px;pointer-events:none;border:1px solid rgba(148,163,184,.25)}
 </style>
 "#;
@@ -326,6 +376,21 @@ const VIEWER_BODY: &str = r#"<div id="app">
     <div class="brand">
       <h1 id="partTitle">Kyrn Inspector</h1>
       <span class="badge">B-REP</span>
+    </div>
+    <div class="card" id="liveCard" style="display:none">
+      <h2>Live CAD Studio</h2>
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">
+        <span id="livePill" class="live-pill">&#9679; LIVE</span>
+        <span id="liveTiming" style="font-family:monospace;font-size:10.5px;color:#93c5fd">-</span>
+      </div>
+      <div class="btn-row">
+        <a class="exp-btn" href="/export/step">STEP</a>
+        <a class="exp-btn" href="/export/stl">STL</a>
+        <a class="exp-btn" href="/export/glb">GLB</a>
+        <a class="exp-btn" href="/export/svg">SVG</a>
+        <a class="exp-btn" href="/export/bom.csv">BOM CSV</a>
+      </div>
+      <div id="liveErr" class="err-banner"></div>
     </div>
     <div class="card">
       <h2>Camera &amp; Display</h2>
@@ -356,7 +421,7 @@ const VIEWER_BODY: &str = r#"<div id="app">
       <div class="slider-row">
         <label>Plane</label>
         <input id="slClip" type="range" min="0" max="100" value="50" oninput="onClipPos(this.value)"/>
-        <span id="valClip">50%</span>
+        <span id="valClip" style="width:66px">50%</span>
       </div>
     </div>
     <div class="card" id="faceCard">
@@ -391,14 +456,35 @@ const gl = canvas.getContext('webgl', {antialias:true, preserveDrawingBuffer:tru
 document.getElementById('partTitle').textContent = SCENE.title;
 
 let showEdges = true, wireframe = false, darkBg = false;
-let clipAxis = 'none', clipFrac = 0.5, clipSign = 1.0, explode = 0.0;
+let clipAxis = 'none', clipFrac = 0.5, clipSign = 1.0, explode = SCENE.initExplode || 0.0;
 let selected = null; // {pi, fid}
-const visible = SCENE.parts.map(() => true);
+let visible = SCENE.parts.map(() => true);
 
-// Populate BOM & summary
-(function initUI() {
+function updateClipReadout() {
+  if (clipAxis === 'none') {
+    document.getElementById('valClip').textContent = Math.round(clipFrac * 100) + '%';
+  } else {
+    const i = clipAxis === 'x' ? 0 : (clipAxis === 'y' ? 1 : 2);
+    const pos = SCENE.bbMin[i] + (SCENE.bbMax[i] - SCENE.bbMin[i]) * clipFrac;
+    document.getElementById('valClip').textContent = clipAxis.toUpperCase() + '=' + pos.toFixed(1) + 'mm';
+  }
+}
+
+function populateUI() {
+  document.getElementById('partTitle').textContent = SCENE.title;
+  const expPct = Math.round(explode * 100);
+  document.getElementById('slExplode').value = expPct;
+  document.getElementById('valExplode').textContent = expPct + '%';
+  updateClipReadout();
+  if (SCENE.liveStudio) {
+    document.getElementById('liveCard').style.display = 'block';
+    document.getElementById('liveTiming').textContent = (SCENE.rebuildMs || 0).toFixed(1) + ' ms';
+  }
   const totalVol = SCENE.parts.reduce((s, p) => s + p.vol, 0);
+  const totalMass = SCENE.parts.reduce((s, p) => s + (p.mass || 0), 0);
   const totalFaces = SCENE.parts.reduce((s, p) => s + p.faces, 0);
+  const totalVerts = SCENE.parts.reduce((s, p) => s + (p.verts || 0), 0);
+  const totalEdges = SCENE.parts.reduce((s, p) => s + p.edges, 0);
   const allValid = SCENE.parts.every(p => p.valid);
   const sz = [
     SCENE.bbMax[0] - SCENE.bbMin[0],
@@ -406,22 +492,25 @@ const visible = SCENE.parts.map(() => true);
     SCENE.bbMax[2] - SCENE.bbMin[2]
   ];
   document.getElementById('summaryKv').innerHTML =
-    `<div class="kv"><span>Bodies / Faces</span><span>${SCENE.parts.length} / ${totalFaces}</span></div>` +
-    `<div class="kv"><span>Envelope (mm)</span><span>${sz[0].toFixed(1)}x${sz[1].toFixed(1)}x${sz[2].toFixed(1)}</span></div>` +
-    `<div class="kv"><span>Volume</span><span>${totalVol.toFixed(1)} mm&sup3;</span></div>` +
+    `<div class="kv"><span>Bodies / V·E·F</span><span>${SCENE.parts.length} | ${totalVerts}/${totalEdges}/${totalFaces}</span></div>` +
+    `<div class="kv"><span>Envelope (mm)</span><span>${sz[0].toFixed(2)}×${sz[1].toFixed(2)}×${sz[2].toFixed(2)}</span></div>` +
+    `<div class="kv"><span>Volume / Mass</span><span>${totalVol.toFixed(1)} mm&sup3; / ${totalMass.toFixed(1)} g</span></div>` +
     `<div class="kv"><span>Audit</span><span style="color:${allValid?'#4ade80':'#f87171'}">${allValid?'WATERTIGHT':'CHECK'} | ${SCENE.clash}</span></div>`;
   const list = document.getElementById('partList');
+  list.innerHTML = '';
   SCENE.parts.forEach((p, idx) => {
     const row = document.createElement('div');
     row.className = 'part-item';
     const c = `rgb(${Math.round(p.rgb[0]*255)},${Math.round(p.rgb[1]*255)},${Math.round(p.rgb[2]*255)})`;
-    row.innerHTML = `<input type="checkbox" checked onchange="visible[${idx}]=this.checked;draw()"/>` +
+    const checked = visible[idx] !== false ? 'checked' : '';
+    row.innerHTML = `<input type="checkbox" ${checked} onchange="visible[${idx}]=this.checked;draw()"/>` +
       `<span class="swatch" style="background:${c}"></span>` +
-      `<span class="part-name" title="${p.name}">${p.name}</span>` +
-      `<span class="part-meta">F=${p.faces} G=${p.genus}</span>`;
+      `<span class="part-name" title="${p.name} (${p.mat})">${p.name}</span>` +
+      `<span class="part-meta">${(p.mass||0).toFixed(1)}g</span>`;
     list.appendChild(row);
   });
-})();
+}
+populateUI();
 
 // Camera state (Z-up CAD turntable)
 const cam = {
@@ -448,10 +537,11 @@ function setClipAxis(ax) {
   clipAxis = ax;
   ['Off','X','Y','Z'].forEach(k => document.getElementById('clip'+k).classList.remove('active'));
   document.getElementById('clip' + (ax==='none'?'Off':ax.toUpperCase())).classList.add('active');
+  updateClipReadout();
   draw();
 }
 function flipClip() { clipSign = -clipSign; draw(); }
-function onClipPos(v) { clipFrac = v / 100.0; document.getElementById('valClip').textContent = v + '%'; draw(); }
+function onClipPos(v) { clipFrac = v / 100.0; updateClipReadout(); draw(); }
 function copySel() {
   const txt = document.getElementById('fiSel').textContent;
   if (navigator.clipboard) navigator.clipboard.writeText(txt);
@@ -459,7 +549,11 @@ function copySel() {
 
 function partOffset(pi) {
   if (explode <= 1e-4 || SCENE.parts.length <= 1) return [0, 0, 0];
-  const p = SCENE.parts[pi], c = SCENE.center;
+  const p = SCENE.parts[pi];
+  if (p.explode && (Math.abs(p.explode[0]) + Math.abs(p.explode[1]) + Math.abs(p.explode[2])) > 1e-4) {
+    return [p.explode[0] * explode, p.explode[1] * explode, p.explode[2] * explode];
+  }
+  const c = SCENE.center;
   const dx = p.center[0] - c[0], dy = p.center[1] - c[1], dz = p.center[2] - c[2];
   const len = Math.hypot(dx, dy, dz);
   if (len < 1e-3) return [0, 0, (pi - SCENE.parts.length * 0.5) * SCENE.diag * 0.12 * explode];
@@ -520,7 +614,36 @@ function getClipParams() {
 }
 
 // WebGL setup
-let progSolid = null, progLine = null, gpuParts = [];
+let progSolid = null, progLine = null, progPlane = null, planeBuf = null, gpuParts = [];
+function uploadSceneBuffers() {
+  if (!gl) return;
+  gpuParts.forEach(g => {
+    gl.deleteBuffer(g.posBuf); gl.deleteBuffer(g.nrmBuf);
+    gl.deleteBuffer(g.fidBuf); gl.deleteBuffer(g.edgeBuf);
+  });
+  const mkBuf = data => { const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW); return b; };
+  gpuParts = SCENE.parts.map(p => {
+    const nTri = p.idx.length / 3;
+    const vPos = new Float32Array(nTri * 9);
+    const vNrm = new Float32Array(nTri * 9);
+    const vFid = new Float32Array(nTri * 3);
+    for (let t = 0; t < nTri; t++) {
+      const fid = p.tf[t];
+      for (let k = 0; k < 3; k++) {
+        const vi = p.idx[t*3 + k];
+        vPos[t*9+k*3]   = p.pos[vi*3];   vPos[t*9+k*3+1] = p.pos[vi*3+1]; vPos[t*9+k*3+2] = p.pos[vi*3+2];
+        vNrm[t*9+k*3]   = p.nrm[vi*3];   vNrm[t*9+k*3+1] = p.nrm[vi*3+1]; vNrm[t*9+k*3+2] = p.nrm[vi*3+2];
+        vFid[t*3+k] = fid;
+      }
+    }
+    const edgeData = new Float32Array(p.segs);
+    return {
+      posBuf: mkBuf(vPos), nrmBuf: mkBuf(vNrm), fidBuf: mkBuf(vFid), nVerts: nTri * 3,
+      edgeBuf: mkBuf(edgeData), nEdgeVerts: edgeData.length / 3
+    };
+  });
+}
+
 if (gl) {
   const mkShader = (type, src) => {
     const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return s;
@@ -570,29 +693,12 @@ if (gl) {
     `precision mediump float; varying vec3 vPos; uniform vec3 uClipN, uCol; uniform float uClipD;
      void main(){ if (dot(vPos, uClipN) > uClipD) discard; gl_FragColor = vec4(uCol, 1.0); }`
   );
-
-  // Build non-indexed per-triangle buffers so each triangle carries its exact B-Rep FaceId!
-  gpuParts = SCENE.parts.map(p => {
-    const nTri = p.idx.length / 3;
-    const vPos = new Float32Array(nTri * 9);
-    const vNrm = new Float32Array(nTri * 9);
-    const vFid = new Float32Array(nTri * 3);
-    for (let t = 0; t < nTri; t++) {
-      const fid = p.tf[t];
-      for (let k = 0; k < 3; k++) {
-        const vi = p.idx[t*3 + k];
-        vPos[t*9+k*3]   = p.pos[vi*3];   vPos[t*9+k*3+1] = p.pos[vi*3+1]; vPos[t*9+k*3+2] = p.pos[vi*3+2];
-        vNrm[t*9+k*3]   = p.nrm[vi*3];   vNrm[t*9+k*3+1] = p.nrm[vi*3+1]; vNrm[t*9+k*3+2] = p.nrm[vi*3+2];
-        vFid[t*3+k] = fid;
-      }
-    }
-    const mkBuf = data => { const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW); return b; };
-    const edgeData = new Float32Array(p.segs);
-    return {
-      posBuf: mkBuf(vPos), nrmBuf: mkBuf(vNrm), fidBuf: mkBuf(vFid), nVerts: nTri * 3,
-      edgeBuf: mkBuf(edgeData), nEdgeVerts: edgeData.length / 3
-    };
-  });
+  progPlane = mkProg(
+    `attribute vec3 aPos; uniform mat4 uVP; void main(){ gl_Position = uVP * vec4(aPos, 1.0); }`,
+    `precision mediump float; uniform vec4 uCol; void main(){ gl_FragColor = uCol; }`
+  );
+  planeBuf = gl.createBuffer();
+  uploadSceneBuffers();
 }
 
 function draw() {
@@ -647,6 +753,44 @@ function draw() {
       gl.bindBuffer(gl.ARRAY_BUFFER, g.edgeBuf); gl.enableVertexAttribArray(lPos); gl.vertexAttribPointer(lPos, 3, gl.FLOAT, false, 0, 0);
       gl.drawArrays(gl.LINES, 0, g.nEdgeVerts);
     });
+  }
+
+  // Render translucent 3D section-cut plane guide quad & crisp cyan border when clipping is active
+  if (clipAxis !== 'none' && progPlane && planeBuf) {
+    const pad = SCENE.diag * 0.14;
+    const x0 = SCENE.bbMin[0] - pad, x1 = SCENE.bbMax[0] + pad;
+    const y0 = SCENE.bbMin[1] - pad, y1 = SCENE.bbMax[1] + pad;
+    const z0 = SCENE.bbMin[2] - pad, z1 = SCENE.bbMax[2] + pad;
+    let q;
+    if (clipAxis === 'x') {
+      const px = SCENE.bbMin[0] + (SCENE.bbMax[0] - SCENE.bbMin[0]) * clipFrac;
+      q = [px,y0,z0, px,y1,z0, px,y1,z1, px,y0,z1];
+    } else if (clipAxis === 'y') {
+      const py = SCENE.bbMin[1] + (SCENE.bbMax[1] - SCENE.bbMin[1]) * clipFrac;
+      q = [x0,py,z0, x1,py,z0, x1,py,z1, x0,py,z1];
+    } else {
+      const pz = SCENE.bbMin[2] + (SCENE.bbMax[2] - SCENE.bbMin[2]) * clipFrac;
+      q = [x0,y0,pz, x1,y0,pz, x1,y1,pz, x0,y1,pz];
+    }
+    const triData = new Float32Array([q[0],q[1],q[2], q[3],q[4],q[5], q[6],q[7],q[8], q[0],q[1],q[2], q[6],q[7],q[8], q[9],q[10],q[11]]);
+    const rimData = new Float32Array([q[0],q[1],q[2], q[3],q[4],q[5], q[3],q[4],q[5], q[6],q[7],q[8], q[6],q[7],q[8], q[9],q[10],q[11], q[9],q[10],q[11], q[0],q[1],q[2]]);
+    gl.useProgram(progPlane);
+    const lPos = gl.getAttribLocation(progPlane, 'aPos');
+    gl.uniformMatrix4fv(gl.getUniformLocation(progPlane, 'uVP'), false, vp);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.depthMask(false);
+    gl.uniform4fv(gl.getUniformLocation(progPlane, 'uCol'), [0.06, 0.65, 0.91, 0.14]);
+    gl.bindBuffer(gl.ARRAY_BUFFER, planeBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, triData, gl.DYNAMIC_DRAW);
+    gl.enableVertexAttribArray(lPos);
+    gl.vertexAttribPointer(lPos, 3, gl.FLOAT, false, 0, 0);
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+    gl.uniform4fv(gl.getUniformLocation(progPlane, 'uCol'), [0.06, 0.72, 0.98, 0.85]);
+    gl.bufferData(gl.ARRAY_BUFFER, rimData, gl.DYNAMIC_DRAW);
+    gl.drawArrays(gl.LINES, 0, 8);
+    gl.depthMask(true);
+    gl.disable(gl.BLEND);
   }
 }
 
@@ -764,6 +908,50 @@ canvas.addEventListener('wheel', e => {
 }, {passive:false});
 window.addEventListener('resize', draw);
 draw();
+
+// Optional zero-dep Live Hot-Reload polling (enabled ONLY when served by `kyrn watch`)
+if (SCENE.liveStudio) {
+  let lastRev = 0;
+  async function pollStudio() {
+    try {
+      const r = await fetch('/api/status', {cache:'no-store'});
+      if (!r.ok) return;
+      const st = await r.json();
+      const pill = document.getElementById('livePill');
+      const errEl = document.getElementById('liveErr');
+      const timeEl = document.getElementById('liveTiming');
+      if (st.ok) {
+        pill.className = 'live-pill';
+        pill.innerHTML = '&#9679; LIVE &middot; rev #' + st.rev;
+        timeEl.textContent = st.rebuild_ms.toFixed(1) + ' ms';
+        errEl.style.display = 'none';
+      } else {
+        pill.className = 'live-pill err';
+        pill.innerHTML = '&#9679; ERROR &middot; rev #' + st.rev;
+        errEl.style.display = 'block';
+        errEl.textContent = st.error || 'Rebuild error';
+      }
+      if (st.rev !== lastRev) {
+        lastRev = st.rev;
+        if (st.ok) {
+          const sr = await fetch('/api/scene', {cache:'no-store'});
+          if (sr.ok) {
+            const nextScene = await sr.json();
+            const prevVis = visible;
+            SCENE = nextScene;
+            visible = SCENE.parts.map((_, i) => prevVis[i] !== false);
+            selected = null;
+            uploadSceneBuffers();
+            populateUI();
+            draw();
+          }
+        }
+      }
+    } catch (_) {}
+  }
+  setInterval(pollStudio, 450);
+  pollStudio();
+}
 "#;
 
 #[cfg(test)]

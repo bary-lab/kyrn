@@ -469,3 +469,23 @@ Tracking every autonomous local milestone (`v0.1.0` → `v1.0.0` → `v2.0.0` �
     - Lite (`--no-default-features --features lite`): **1,035,744 bytes (`0.99 MiB`)** (under 1 MiB!).
     - Added GitHub CI/Release/License badges and prebuilt download instructions to `README.md` and `README_ZH.md`.
 - **Checks:** `cargo clippy --workspace --all-targets -- -D warnings`, `cargo clippy -p kyrn-cli --no-default-features --features lite --all-targets -- -D warnings`, and `RUSTFLAGS="-D warnings" cargo test --workspace --quiet` — **81/81 tests passed**, zero warnings, zero hardcoded local path leaks.
+
+
+## v4.5.0 — Exact Analytic B-Rep Bounding-Box Extrema, Kinematic Exploded Assemblies & Engineering BOM (`--bom`, `--explode`), ISO 6433 Multi-Body HLR Drawings & Zero-Dep Live CAD Studio (`kyrn watch`)
+- **Deliverables:**
+  - **Exact Closed-Form Analytic B-Rep Bounding-Box Extrema (`kyrn-geom`, `kyrn-brep`, `kyrn-io`):**
+    - `kyrn-geom/src/{curve,surface}.rs`: Added `Curve3D::extrema_along_dir` & `Curve3D::bbox` (`atan2(d·B, d·A)` exact stationary extrema for `Circle` & `Ellipse` arcs in arbitrary 3D orientations) and `Surface::analytic_extrema` (`AnalyticSurfaceExtrema` for `Cylinder`, `Cone`, `Sphere`, `Torus`).
+    - `kyrn-brep/src/topology.rs`: Upgraded `edge_bbox`, `face_bbox`, and added `face_extrema_along_dir` using trimmed UV polygon-line intersection & periodic stationary-point checks — exact to `< 1e-11 mm` for rotated cylinders, spheres, tori, and cones!
+    - `kyrn-io/src/drawing.rs`: Eliminated the `117.92 ±0.10` chord-sagitta regression on `02_planetary_gearbox_housing` (`TOP VIEW` now prints exact **`118.00 ±0.10`** on BOTH horizontal and vertical axes!) and increased vertical dimension extension offset (`dim_x = x1 + 42.0`) with smart `A ── ── A` cutting-plane avoidance & clean knockout pill.
+  - **Exploded Assemblies, Engineering BOM & Enhanced Interactive WebGL Inspector (`kyrn-ops`, `kyrn-io`, `kyrn-cli`):**
+    - `kyrn-ops/src/assembly.rs`: Added grouped Engineering BOM (`BomItem`, `Assembly::bom`, `bom_to_json`/`csv`/`markdown`, `single_part_bom`) using canonical prototype volume/mass/bbox, plus physically principled kinematic disassembly (`explode_offsets`, `exploded`) anchoring housings, telescoping coaxial parts along `±Z`, and bursting `mate_gear_mesh` satellites radially!
+    - `kyrn-io/src/drawing.rs`: Added `export_assembly_exploded_bom_svg` — A3 landscape (1400×990) ISO drawing with metallic-shaded exploded isometric + front elevation, true multi-body $O(\log F)$ BVH HLR on sharp edges, dashed red kinematic disassembly trails, ISO 6433 numbered callout balloons (`①–⑥`), and full BOM table + title block.
+    - `kyrn-io/src/viewer.rs`: Upgraded HTML5 WebGL Inspector with kinematic per-part `explode` vectors, live mm coordinate readout + translucent cyan **3D section-cut plane guide quad** in WebGL, full BOM mass display, and optional `liveStudio` in-place WebGL buffer hot-swap hook (offline `kyrn view` remains 100% zero-URL self-contained!).
+  - **Zero-Dep Live Hot-Reload CAD Studio (`kyrn watch`, `crates/kyrn-cli/src/watch.rs`):**
+    - Pure-`std` `TcpListener` HTTP/1.1 studio server (`--port 4175`, supports `--port 0`) with portable file-change watcher, `EvalCache` incremental rebuild timing (ms), topology health (`V/E/F/G`), live zero-flicker WebGL hot-reload (`/api/status`, `/api/scene`, `/api/bom`), and 1-click downloads (`/export/step`, `/export/stl`, `/export/glb`, `/export/svg`, `/export/bom.csv`).
+    - Wired `--bom <out.json|csv|md>`, `--explode <factor>`, and `kyrn watch` in `crates/kyrn-cli/src/main.rs` (gating `watch` & assembly SVG behind feature flags so `kyrn-lite` stays compact!).
+  - **Refreshed Gallery Showcase & Footprints (`v4.5.0`):**
+    - Refreshed `docs/gallery/02_planetary_gearbox_housing_section_aa.png` & `02_planetary_gearbox_housing_drawing.png` (exact `118.00 ±0.10` on both axes!).
+    - Added `docs/gallery/10_planetary_gearbox_exploded_bom.png` (multi-body BVH HLR exploded isometric + ISO 6433 balloons + BOM table) & `docs/gallery/10_planetary_gearbox_exploded_quad.png` (4-view exploded PBR + cutaway).
+    - Binary footprints (`release-lite`, 0 external crates, `#![forbid(unsafe_code)]`, `libSystem.B.dylib` only): **1,186,064 bytes (`1.13 MiB`)** full / **1,068,992 bytes (`1.02 MiB`)** `kyrn-lite`.
+- **Checks:** Added `crates/kyrn-cli/tests/v45_engineering_suite.rs` (3 test suites) + `watch::tests::test_watch_server_endpoints_and_live_hot_reload` (1 test suite); `cargo clippy --workspace --all-targets -- -D warnings` (full + `--no-default-features --features lite`) and `RUSTFLAGS="-D warnings" cargo test --workspace --quiet` — **85/85 tests passed**, zero warnings, zero hardcoded local path leaks.

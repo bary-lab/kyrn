@@ -169,14 +169,21 @@ fn dispatch_tool(tool: &str, args: Option<&Json>) -> Result<String, String> {
             }
             if let Some(p) = args.get("html_path").and_then(|v| v.as_str()) {
                 let html = if let Some(ref asm) = out.assembly {
+                    let offsets = asm.explode_offsets(1.0);
                     let vp: Vec<ViewerPart<'_>> = asm
                         .parts
                         .iter()
-                        .map(|pt| ViewerPart {
-                            name: pt.name.as_str(),
-                            material: pt.material.as_str(),
-                            rgb: material_step_rgb(&pt.material),
-                            brep: &pt.brep,
+                        .enumerate()
+                        .map(|(idx, pt)| {
+                            let mp = pt.brep.mass_properties(Some(SolidId(0)));
+                            ViewerPart {
+                                name: pt.name.as_str(),
+                                material: pt.material.as_str(),
+                                rgb: material_step_rgb(&pt.material),
+                                brep: &pt.brep,
+                                explode_offset: offsets[idx],
+                                mass_g: mp.volume * 0.001 * kyrn_ops::density_g_cm3(&pt.material),
+                            }
                         })
                         .collect();
                     export_assembly_html_viewer(&asm.name, &vp, None)

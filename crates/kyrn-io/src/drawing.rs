@@ -4,7 +4,7 @@
 
 use kyrn_brep::{BRep, EdgeId, FaceId, RayIndex, SolidId, TessellationConfig};
 use kyrn_geom::{Curve3D, Surface};
-use kyrn_math::{BBox2, Vec2, Vec3};
+use kyrn_math::{BBox2, BBox3, Vec2, Vec3};
 use std::collections::HashSet;
 use std::f64::consts::FRAC_PI_2;
 
@@ -484,6 +484,13 @@ pub fn project_brep_hlr_indexed(
                 }
             }
 
+            // Exact analytic curve extrema along the 2D projection axes (prevents chord-sagitta bbox error!)
+            for axis in [view.right, view.up] {
+                for t in e.curve.extrema_along_dir(e.t_start, e.t_end, axis) {
+                    l_bb.expand_point(view.project(e.curve.point(t)));
+                }
+            }
+
             // Sample edge for crisp HLR visibility splitting
             let pts = match &e.curve {
                 Curve3D::Line { .. } => {
@@ -560,6 +567,14 @@ pub fn project_brep_hlr_indexed(
     for f_acc in &ray_idx.faces {
         let fid = f_acc.fid;
         let f = &brep.faces[fid.0];
+        // Include exact analytic interior surface extrema along the 2D view projection axes
+        if !matches!(f.surface, Surface::Plane { .. }) {
+            for axis in [view.right, view.up] {
+                for p in brep.face_extrema_along_dir(fid, axis) {
+                    bbox.expand_point(view.project(p));
+                }
+            }
+        }
         let outer_uv = &f_acc.outer_uv;
         if outer_uv.is_empty() {
             continue;
@@ -1013,7 +1028,7 @@ pub fn export_dxf(brep: &BRep, solid_id: Option<SolidId>, part_name: &str) -> St
         }
         // Overall width & height dimension lines for each view
         let sz = pv.bbox.size();
-        let dim_off = text_h * 2.5;
+        let dim_off = text_h * 3.0;
         let x0 = offset.x;
         let x1 = offset.x + sz.x;
         let y0 = offset.y;
@@ -1380,7 +1395,7 @@ fn export_svg_4view_inner(
             let (_, ty) = map(Vec2::new(0.0, cut_y_world));
             for dy in [-36.0_f64, -18.0, 0.0] {
                 placed_labels.push((bx0 - 24.0, ty + dy));
-                placed_labels.push((bx1 + 56.0, ty + dy));
+                placed_labels.push((bx1 + 66.0, ty + dy));
             }
         }
 
@@ -1412,9 +1427,9 @@ fn export_svg_4view_inner(
             let shelf = (max_chars as f64 * 6.2 + 10.0).clamp(56.0, 128.0);
             let y_pad = if sub_label.is_some() { 30.0 } else { 20.0 };
 
-            // Push elbow strictly outside BOTH the part geometry AND the right-side height dimension (`bx1 + 32`)!
+            // Push elbow strictly outside BOTH the part geometry AND the right-side height dimension (`bx1 + 42`)!
             let (target_x, hx) = if go_right {
-                let tx = (px + 20.0).max(bx1 + 48.0).min(qx1 - 60.0);
+                let tx = (px + 20.0).max(bx1 + 62.0).min(qx1 - 60.0);
                 let end_x = (tx + shelf).min(qx1 - 6.0);
                 (tx, end_x)
             } else {
@@ -1511,20 +1526,29 @@ fn export_svg_4view_inner(
             pv.bbox.size().x
         ));
 
-        let dim_x = x1 + 32.0;
+        let dim_x = x1 + 42.0;
+        let mut v_txt_y = 0.5 * (y_top + y_bot);
+        if let Some(cut_y_world) = avoid_cut_y {
+            let (_, cut_py) = map(Vec2::new(0.0, cut_y_world));
+            if (v_txt_y - cut_py).abs() < 34.0 {
+                // Shift vertical dimension label cleanly above the horizontal cutting-plane line A──A
+                v_txt_y = (cut_py - 40.0).max(y_top + 38.0);
+            }
+        }
         svg.push_str(&format!(
             "<line class=\"dim\" x1=\"{:.1}\" y1=\"{y_top:.1}\" x2=\"{:.1}\" y2=\"{y_top:.1}\"/>\n\
              <line class=\"dim\" x1=\"{:.1}\" y1=\"{y_bot:.1}\" x2=\"{:.1}\" y2=\"{y_bot:.1}\"/>\n\
              <line class=\"dim\" x1=\"{dim_x:.1}\" y1=\"{y_top:.1}\" x2=\"{dim_x:.1}\" y2=\"{y_bot:.1}\" marker-start=\"url(#arrow)\" marker-end=\"url(#arrow)\"/>\n\
-             <text class=\"dim-txt\" x=\"{:.1}\" y=\"{:.1}\" transform=\"rotate(-90,{:.1},{:.1})\" text-anchor=\"middle\">{:.2} ±0.10</text>\n",
-            x1 + 4.0,
-            dim_x + 6.0,
-            x1 + 4.0,
-            dim_x + 6.0,
-            dim_x - 6.0,
-            0.5 * (y_top + y_bot),
-            dim_x - 6.0,
-            0.5 * (y_top + y_bot),
+             <rect x=\"{:.1}\" y=\"{:.1}\" width=\"13\" height=\"68\" fill=\"#fcfcfd\" rx=\"2\"/>\n\
+             <text class=\"dim-txt\" x=\"{:.1}\" y=\"{v_txt_y:.1}\" transform=\"rotate(-90,{:.1},{v_txt_y:.1})\" text-anchor=\"middle\">{:.2} ±0.10</text>\n",
+            x1 + 5.0,
+            dim_x + 7.0,
+            x1 + 5.0,
+            dim_x + 7.0,
+            dim_x - 16.0,
+            v_txt_y - 34.0,
+            dim_x - 7.0,
+            dim_x - 7.0,
             pv.bbox.size().y
         ));
 
@@ -1551,8 +1575,8 @@ fn export_svg_4view_inner(
         let tx1 = 355.0 + (top.bbox.max.x - t_mid.x) * t_scale;
         let ty = 260.0 - (sec.cut_y - t_mid.y) * t_scale;
         let lx = (tx0 - 26.0).max(52.0);
-        // Extend cleanly PAST the right vertical height dimension line (`tx1 + 32.0`) so `A` never collides!
-        let rx = (tx1 + 56.0).min(676.0);
+        // Extend cleanly PAST the right vertical height dimension line (`tx1 + 42.0`) so `A` never collides!
+        let rx = (tx1 + 66.0).min(678.0);
         svg.push_str(&format!(
             "<g>\n\
                <line class=\"cut-plane\" x1=\"{lx:.1}\" y1=\"{ty:.1}\" x2=\"{rx:.1}\" y2=\"{ty:.1}\"/>\n\
@@ -1620,14 +1644,14 @@ fn export_svg_4view_inner(
             y_bot + 4.0, dim_y + 6.0, y_bot + 4.0, dim_y + 6.0,
             0.5 * (x0 + x1), dim_y - 5.0, front.bbox.size().x
         ));
-        let dim_x = x1 + 32.0;
+        let dim_x = x1 + 42.0;
         svg.push_str(&format!(
             "<line class=\"dim\" x1=\"{:.1}\" y1=\"{y_top:.1}\" x2=\"{:.1}\" y2=\"{y_top:.1}\"/>\n\
              <line class=\"dim\" x1=\"{:.1}\" y1=\"{y_bot:.1}\" x2=\"{:.1}\" y2=\"{y_bot:.1}\"/>\n\
              <line class=\"dim\" x1=\"{dim_x:.1}\" y1=\"{y_top:.1}\" x2=\"{dim_x:.1}\" y2=\"{y_bot:.1}\" marker-start=\"url(#arrow)\" marker-end=\"url(#arrow)\"/>\n\
              <text class=\"dim-txt\" x=\"{:.1}\" y=\"{:.1}\" transform=\"rotate(-90,{:.1},{:.1})\" text-anchor=\"middle\">{:.2} ±0.10</text>\n",
-            x1 + 4.0, dim_x + 6.0, x1 + 4.0, dim_x + 6.0,
-            dim_x - 6.0, 0.5 * (y_top + y_bot), dim_x - 6.0, 0.5 * (y_top + y_bot),
+            x1 + 5.0, dim_x + 7.0, x1 + 5.0, dim_x + 7.0,
+            dim_x - 7.0, 0.5 * (y_top + y_bot), dim_x - 7.0, 0.5 * (y_top + y_bot),
             front.bbox.size().y
         ));
         svg.push_str(&format!(
@@ -1821,6 +1845,464 @@ fn export_svg_4view_inner(
         topo.faces,
         topo.genus,
         if topo.valid { "VALID" } else { "CHECK" },
+    ));
+
+    svg.push_str("</svg>\n");
+    svg
+}
+
+/// One exploded (or assembled) body descriptor passed into `export_assembly_exploded_bom_svg`.
+pub struct AssemblyDrawingPart<'a> {
+    pub name: &'a str,
+    pub item_no: usize,
+    pub material: &'a str,
+    pub rgb: [f64; 3],
+    pub brep: &'a BRep,
+    /// Translation vector applied from assembled state to this exploded pose (used for dashed guide trails).
+    pub explode_offset: Vec3,
+}
+
+/// One grouped BOM table row for `export_assembly_exploded_bom_svg`.
+pub struct AssemblyBomRow<'a> {
+    pub item_no: usize,
+    pub part_name: &'a str,
+    pub material: &'a str,
+    pub quantity: usize,
+    pub unit_mass_g: f64,
+    pub total_mass_g: f64,
+    pub total_volume_mm3: f64,
+    pub bbox_size_mm: Vec3,
+    pub rgb: [f64; 3],
+}
+
+fn svg_esc(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// Export a publication-grade A3 Landscape (1400×990) ISO Exploded Assembly Engineering Drawing
+/// with metallic-shaded exploded isometric view, dashed kinematic explosion trails, ISO 6433
+/// numbered callout balloons, exploded front elevation, and a complete Engineering BOM table!
+pub fn export_assembly_exploded_bom_svg(
+    assembly_name: &str,
+    parts: &[AssemblyDrawingPart<'_>],
+    bom_rows: &[AssemblyBomRow<'_>],
+    explode_factor: f64,
+    clash_label: &str,
+) -> String {
+    let iso_view = OrthoView::isometric();
+    let front_view = OrthoView::FRONT;
+    let light = Vec3::new(0.42, -0.58, 0.70).normalize();
+
+    // Tessellate all parts & build O(log F) BVH RayIndex per body in parallel for true multi-body HLR!
+    let part_data: Vec<(kyrn_brep::TriMesh, BBox3, Vec3, RayIndex)> = std::thread::scope(|s| {
+        let handles: Vec<_> = parts
+            .iter()
+            .map(|p| {
+                s.spawn(move || {
+                    let mesh = p.brep.tessellate(Some(SolidId(0)), TessellationConfig::default());
+                    let bb = p.brep.bbox();
+                    let cen = bb.center();
+                    let ridx = p.brep.build_ray_index(Some(SolidId(0)));
+                    (mesh, bb, cen, ridx)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("Assembly drawing tess/BVH worker panicked"))
+            .collect()
+    });
+
+    let mut iso_bb = BBox2::EMPTY;
+    let mut front_bb = BBox2::EMPTY;
+    let mut global_bb3 = BBox3::EMPTY;
+    for (p, (mesh, bb, cen, _)) in parts.iter().zip(part_data.iter()) {
+        global_bb3.expand_bbox(bb);
+        for &v in &mesh.positions {
+            iso_bb.expand_point(iso_view.project(v));
+            front_bb.expand_point(front_view.project(v));
+        }
+        // Include explosion trail anchor point in bounds
+        let orig_cen = *cen - p.explode_offset;
+        iso_bb.expand_point(iso_view.project(orig_cen));
+        front_bb.expand_point(front_view.project(orig_cen));
+    }
+    if !iso_bb.min.x.is_finite() {
+        iso_bb = BBox2 {
+            min: Vec2::new(-50.0, -50.0),
+            max: Vec2::new(50.0, 50.0),
+        };
+        front_bb = iso_bb;
+    }
+
+    let mut svg = String::with_capacity(128 * 1024);
+    svg.push_str(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1400 990\" width=\"1400\" height=\"990\">\n\
+         <defs>\n\
+           <style>\n\
+             .bg { fill: #fcfcfd; }\n\
+             .border { fill: none; stroke: #0f172a; stroke-width: 2.2; }\n\
+             .grid-line { fill: none; stroke: #cbd5e1; stroke-width: 1.0; }\n\
+             .edge { fill: none; stroke: #0f172a; stroke-width: 0.9; stroke-linecap: round; stroke-linejoin: round; opacity: 0.72; }\n\
+             .trail { fill: none; stroke: #dc2626; stroke-width: 1.15; stroke-dasharray: 7,4; opacity: 0.85; }\n\
+             .leader { fill: none; stroke: #1e293b; stroke-width: 1.15; }\n\
+             .balloon { fill: #ffffff; stroke: #0f172a; stroke-width: 1.7; }\n\
+             .balloon-txt { font-family: 'Helvetica Neue', Arial, sans-serif; font-size: 12px; fill: #0f172a; font-weight: 800; }\n\
+             .dim { fill: none; stroke: #1d4ed8; stroke-width: 0.95; }\n\
+             .dim-txt { font-family: 'Helvetica Neue', Arial, sans-serif; font-size: 11px; fill: #1e3a8a; font-weight: 600; }\n\
+             .view-lbl { font-family: 'Helvetica Neue', Arial, sans-serif; font-size: 13px; fill: #0f172a; font-weight: 700; letter-spacing: 0.8px; }\n\
+             .bom-hdr { font-family: 'Helvetica Neue', Arial, sans-serif; font-size: 10px; fill: #ffffff; font-weight: 700; }\n\
+             .bom-cell { font-family: 'Menlo', 'Consolas', monospace; font-size: 10.5px; fill: #0f172a; }\n\
+             .bom-part { font-family: 'Helvetica Neue', Arial, sans-serif; font-size: 10.8px; fill: #0f172a; font-weight: 600; }\n\
+             .tb-hdr { font-family: 'Helvetica Neue', Arial, sans-serif; font-size: 9.5px; fill: #475569; font-weight: 600; }\n\
+             .tb-val { font-family: 'Menlo', 'Consolas', monospace; font-size: 11.5px; fill: #0f172a; font-weight: 700; }\n\
+           </style>\n\
+           <marker id=\"arrow\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"6\" markerHeight=\"6\" orient=\"auto-start-reverse\">\n\
+             <path d=\"M 0 1.5 L 10 5 L 0 8.5 z\" fill=\"#1d4ed8\"/>\n\
+           </marker>\n\
+         </defs>\n\
+         <rect class=\"bg\" x=\"0\" y=\"0\" width=\"1400\" height=\"990\"/>\n\
+         <rect class=\"border\" x=\"22\" y=\"22\" width=\"1356\" height=\"946\"/>\n\
+         <rect fill=\"none\" stroke=\"#94a3b8\" stroke-width=\"0.9\" x=\"30\" y=\"30\" width=\"1340\" height=\"930\"/>\n\
+         <line class=\"grid-line\" x1=\"736\" y1=\"30\" x2=\"736\" y2=\"960\"/>\n\
+         <line class=\"grid-line\" x1=\"736\" y1=\"452\" x2=\"1370\" y2=\"452\"/>\n",
+    );
+
+    // Helper: render depth-sorted metallic-shaded multi-body projection into a panel
+    let render_shaded_assembly = |svg: &mut String,
+                                  view: OrthoView,
+                                  bb2: BBox2,
+                                  cx: f64,
+                                  cy: f64,
+                                  max_w: f64,
+                                  max_h: f64,
+                                  draw_trails: bool|
+     -> (f64, Vec2) {
+        let scale = (max_w / bb2.size().x.max(1.0)).min(max_h / bb2.size().y.max(1.0));
+        let mid = bb2.center();
+        let map = |p: Vec2| -> (f64, f64) { (cx + (p.x - mid.x) * scale, cy - (p.y - mid.y) * scale) };
+
+        // Dashed kinematic explosion guide lines behind parts
+        if draw_trails && explode_factor > 1e-4 {
+            svg.push_str("<g>\n");
+            for (p, (_, _, cen, _)) in parts.iter().zip(part_data.iter()) {
+                if p.explode_offset.norm() > 0.5 {
+                    let (x0, y0) = map(view.project(*cen - p.explode_offset));
+                    let (x1, y1) = map(view.project(*cen));
+                    svg.push_str(&format!(
+                        "<line class=\"trail\" x1=\"{x0:.1}\" y1=\"{y0:.1}\" x2=\"{x1:.1}\" y2=\"{y1:.1}\"/>\n"
+                    ));
+                }
+            }
+            svg.push_str("</g>\n");
+        }
+
+        // Back-to-front painter-sorted metallic triangles across ALL assembly bodies
+        type ShadedTri = (f64, [Vec2; 3], [u8; 3]);
+        let mut tris: Vec<ShadedTri> = Vec::new();
+        for (p, (mesh, _, _, _)) in parts.iter().zip(part_data.iter()) {
+            let base_rgb = p.rgb;
+            for &[i0, i1, i2] in &mesh.indices {
+                let p0 = mesh.positions[i0 as usize];
+                let p1 = mesh.positions[i1 as usize];
+                let p2 = mesh.positions[i2 as usize];
+                let n = (p1 - p0).cross(p2 - p0).normalize();
+                if n.dot(view.view_dir) <= -0.02 {
+                    continue;
+                }
+                let depth = ((p0 + p1 + p2) / 3.0).dot(view.view_dir);
+                let ndl = n.dot(light).max(0.0);
+                let amb = 0.36;
+                let diff = 0.62 * ndl;
+                let half = (light + view.view_dir).normalize();
+                let spec = n.dot(half).max(0.0).powi(18) * 0.22;
+                let shade = |c: f64| -> u8 {
+                    ((c * (amb + diff) + spec).clamp(0.0, 1.0) * 255.0).round() as u8
+                };
+                tris.push((
+                    depth,
+                    [view.project(p0), view.project(p1), view.project(p2)],
+                    [shade(base_rgb[0]), shade(base_rgb[1]), shade(base_rgb[2])],
+                ));
+            }
+        }
+        tris.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+        svg.push_str("<g>\n");
+        for (_, pts, rgb) in tris {
+            let (x0, y0) = map(pts[0]);
+            let (x1, y1) = map(pts[1]);
+            let (x2, y2) = map(pts[2]);
+            svg.push_str(&format!(
+                "<polygon points=\"{x0:.1},{y0:.1} {x1:.1},{y1:.1} {x2:.1},{y2:.1}\" fill=\"rgb({},{},{})\" stroke=\"rgb({},{},{})\" stroke-width=\"0.75\"/>\n",
+                rgb[0], rgb[1], rgb[2], rgb[0], rgb[1], rgb[2]
+            ));
+        }
+
+        // True multi-body analytic BVH HLR on sharp feature edges (eliminates occluded ghost edges!)
+        let ray_back = global_bb3.diagonal() * 2.0 + 50.0;
+        let is_vis_multi = |pt: Vec3, owner_pi: usize, inc_faces: &[FaceId]| -> bool {
+            let origin = pt + view.view_dir * ray_back;
+            let dir = -view.view_dir;
+            for (pi, (part, (_, _, _, ridx))) in parts.iter().zip(part_data.iter()).enumerate() {
+                let ignore: &[FaceId] = if pi == owner_pi { inc_faces } else { &[] };
+                if part.brep.ray_occluded_indexed(ridx, origin, dir, ray_back, ignore) {
+                    return false;
+                }
+            }
+            true
+        };
+
+        for (pi, (p, (mesh, _, _, _))) in parts.iter().zip(part_data.iter()).enumerate() {
+            for (eid, pts) in &mesh.edge_polylines {
+                let inc: Vec<FaceId> = p
+                    .brep
+                    .edge_incident_faces(*eid)
+                    .into_iter()
+                    .map(|(f, _)| f)
+                    .collect();
+                if inc.len() == 2 {
+                    let mid3 = p.brep.edges[eid.0].midpoint();
+                    let (u0, v0, _) = p.brep.faces[inc[0].0].surface.project(mid3);
+                    let (u1, v1, _) = p.brep.faces[inc[1].0].surface.project(mid3);
+                    let n0 = p.brep.face_normal(inc[0], u0, v0);
+                    let n1 = p.brep.face_normal(inc[1], u1, v1);
+                    if n0.angle_to(n1) < 6.0_f64.to_radians() {
+                        continue;
+                    }
+                }
+                for w in pts.windows(2) {
+                    let (x0, y0) = map(view.project(w[0]));
+                    let (x1, y1) = map(view.project(w[1]));
+                    if (x1 - x0).hypot(y1 - y0) > 0.45 && is_vis_multi(w[0].lerp(w[1], 0.5), pi, &inc) {
+                        svg.push_str(&format!(
+                            "<line class=\"edge\" x1=\"{x0:.1}\" y1=\"{y0:.1}\" x2=\"{x1:.1}\" y2=\"{y1:.1}\"/>\n"
+                        ));
+                    }
+                }
+            }
+        }
+        svg.push_str("</g>\n");
+        (scale, mid)
+    };
+
+    // 1. Left Main Pane: Exploded Isometric Assembly + ISO 6433 Numbered Callout Balloons
+    let iso_cx = 384.0;
+    let iso_cy = 515.0;
+    let (iso_scale, iso_mid) =
+        render_shaded_assembly(&mut svg, iso_view, iso_bb, iso_cx, iso_cy, 490.0, 810.0, true);
+    let iso_map = |p: Vec2| -> (f64, f64) {
+        (
+            iso_cx + (p.x - iso_mid.x) * iso_scale,
+            iso_cy - (p.y - iso_mid.y) * iso_scale,
+        )
+    };
+
+    // Emit one ISO 6433 balloon per unique BOM item anchored cleanly on a visible front surface point
+    let mut balloon_targets: Vec<(usize, f64, f64, &str)> = Vec::new();
+    for row in bom_rows {
+        let mut best: Option<(f64, f64)> = None;
+        for (p, (_, bb, cen, _)) in parts.iter().zip(part_data.iter()) {
+            if p.item_no != row.item_no {
+                continue;
+            }
+            // Anchor on lower-front rim for bottom-exploded bodies, outer front rim otherwise
+            let z_anchor = if p.explode_offset.z < -5.0 {
+                bb.min.z + (bb.size().z * 0.22).min(5.0)
+            } else {
+                cen.z
+            };
+            let anchor3 = Vec3::new(cen.x + bb.size().x * 0.24, cen.y - bb.size().y * 0.14, z_anchor);
+            let (sx, sy) = iso_map(iso_view.project(anchor3));
+            if best.is_none_or(|(bx, _)| sx > bx) {
+                best = Some((sx, sy));
+            }
+        }
+        if let Some((sx, sy)) = best {
+            balloon_targets.push((row.item_no, sx, sy, row.part_name));
+        }
+    }
+    // Sort top-to-bottom in SVG screen Y so leader lines never cross!
+    balloon_targets.sort_by(|a, b| a.2.total_cmp(&b.2));
+
+    let mut left_ys: Vec<f64> = Vec::new();
+    let mut right_ys: Vec<f64> = Vec::new();
+    svg.push_str("<g>\n");
+    for (idx, (item_no, ax, ay, _name)) in balloon_targets.into_iter().enumerate() {
+        let go_right = idx % 2 == 0;
+        let bx = if go_right { 672.0 } else { 96.0 };
+        let used = if go_right { &mut right_ys } else { &mut left_ys };
+        let mut by = ay.clamp(92.0, 910.0);
+        while used.iter().any(|&py| (py - by).abs() < 42.0) {
+            by += 44.0;
+        }
+        by = by.clamp(92.0, 922.0);
+        used.push(by);
+
+        let r = 14.0_f64;
+        let lx = if go_right { bx - r } else { bx + r };
+        svg.push_str(&format!(
+            "<line class=\"leader\" x1=\"{ax:.1}\" y1=\"{ay:.1}\" x2=\"{lx:.1}\" y2=\"{by:.1}\"/>\n\
+             <circle cx=\"{ax:.1}\" cy=\"{ay:.1}\" r=\"2.6\" fill=\"#0f172a\"/>\n\
+             <circle class=\"balloon\" cx=\"{bx:.1}\" cy=\"{by:.1}\" r=\"{r:.1}\"/>\n\
+             <text class=\"balloon-txt\" x=\"{bx:.1}\" y=\"{:.1}\" text-anchor=\"middle\">{item_no}</text>\n",
+            by + 4.2
+        ));
+    }
+    svg.push_str(&format!(
+        "<text class=\"view-lbl\" x=\"48.0\" y=\"56.0\">EXPLODED ISOMETRIC ASSEMBLY (FACTOR {:.2}×, ISO 6433 BALLOONS)</text>\n</g>\n",
+        explode_factor
+    ));
+
+    // 2. Right-Top Pane: Exploded Front Elevation (-Y) with overall exploded dimensions
+    let f_cx = 1040.0;
+    let f_cy = 248.0;
+    let (f_scale, f_mid) =
+        render_shaded_assembly(&mut svg, front_view, front_bb, f_cx, f_cy, 440.0, 310.0, true);
+    let f_map = |p: Vec2| -> (f64, f64) {
+        (
+            f_cx + (p.x - f_mid.x) * f_scale,
+            f_cy - (p.y - f_mid.y) * f_scale,
+        )
+    };
+    let (fx0, fy_bot) = f_map(front_bb.min);
+    let (fx1, fy_top) = f_map(front_bb.max);
+    let f_dim_x = (fx1 + 38.0).min(1348.0);
+    let f_dim_y = (fy_bot + 26.0).min(440.0);
+    svg.push_str(&format!(
+        "<g>\n\
+           <line class=\"dim\" x1=\"{fx0:.1}\" y1=\"{:.1}\" x2=\"{fx0:.1}\" y2=\"{:.1}\"/>\n\
+           <line class=\"dim\" x1=\"{fx1:.1}\" y1=\"{:.1}\" x2=\"{fx1:.1}\" y2=\"{:.1}\"/>\n\
+           <line class=\"dim\" x1=\"{fx0:.1}\" y1=\"{f_dim_y:.1}\" x2=\"{fx1:.1}\" y2=\"{f_dim_y:.1}\" marker-start=\"url(#arrow)\" marker-end=\"url(#arrow)\"/>\n\
+           <text class=\"dim-txt\" x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"middle\">{:.2} mm</text>\n\
+           <line class=\"dim\" x1=\"{:.1}\" y1=\"{fy_top:.1}\" x2=\"{:.1}\" y2=\"{fy_top:.1}\"/>\n\
+           <line class=\"dim\" x1=\"{:.1}\" y1=\"{fy_bot:.1}\" x2=\"{:.1}\" y2=\"{fy_bot:.1}\"/>\n\
+           <line class=\"dim\" x1=\"{f_dim_x:.1}\" y1=\"{fy_top:.1}\" x2=\"{f_dim_x:.1}\" y2=\"{fy_bot:.1}\" marker-start=\"url(#arrow)\" marker-end=\"url(#arrow)\"/>\n\
+           <text class=\"dim-txt\" x=\"{:.1}\" y=\"{:.1}\" transform=\"rotate(-90,{:.1},{:.1})\" text-anchor=\"middle\">{:.2} mm</text>\n\
+           <text class=\"view-lbl\" x=\"754.0\" y=\"56.0\">EXPLODED FRONT ELEVATION (-Y)</text>\n\
+         </g>\n",
+        fy_bot + 4.0,
+        f_dim_y + 5.0,
+        fy_bot + 4.0,
+        f_dim_y + 5.0,
+        0.5 * (fx0 + fx1),
+        f_dim_y - 4.0,
+        front_bb.size().x,
+        fx1 + 5.0,
+        f_dim_x + 6.0,
+        fx1 + 5.0,
+        f_dim_x + 6.0,
+        f_dim_x - 6.0,
+        0.5 * (fy_top + fy_bot),
+        f_dim_x - 6.0,
+        0.5 * (fy_top + fy_bot),
+        front_bb.size().y
+    ));
+
+    // 3. Right-Bottom Pane: Engineering Bill of Materials (BOM) Table + ISO Title Block
+    let tx = 754.0_f64;
+    let ty = 486.0_f64;
+    let tw = 600.0_f64;
+    let row_h = 28.0_f64;
+    svg.push_str("<g>\n");
+    svg.push_str("<text class=\"view-lbl\" x=\"754.0\" y=\"476.0\">ENGINEERING BILL OF MATERIALS (BOM)</text>\n");
+    // Header bar
+    svg.push_str(&format!(
+        "<rect x=\"{tx:.1}\" y=\"{ty:.1}\" width=\"{tw:.1}\" height=\"24\" fill=\"#0f172a\"/>\n\
+         <text class=\"bom-hdr\" x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"middle\">ITEM</text>\n\
+         <text class=\"bom-hdr\" x=\"{:.1}\" y=\"{:.1}\">PART NAME</text>\n\
+         <text class=\"bom-hdr\" x=\"{:.1}\" y=\"{:.1}\">MATERIAL</text>\n\
+         <text class=\"bom-hdr\" x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"middle\">QTY</text>\n\
+         <text class=\"bom-hdr\" x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"end\">UNIT (g)</text>\n\
+         <text class=\"bom-hdr\" x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"end\">TOTAL (g)</text>\n\
+         <text class=\"bom-hdr\" x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"end\">ENVELOPE (mm)</text>\n",
+        tx + 20.0, ty + 16.0,
+        tx + 54.0, ty + 16.0,
+        tx + 216.0, ty + 16.0,
+        tx + 306.0, ty + 16.0,
+        tx + 382.0, ty + 16.0,
+        tx + 456.0, ty + 16.0,
+        tx + 592.0, ty + 16.0,
+    ));
+
+    let mut cur_y = ty + 24.0;
+    let total_qty: usize = bom_rows.iter().map(|r| r.quantity).sum();
+    let total_mass: f64 = bom_rows.iter().map(|r| r.total_mass_g).sum();
+    let total_vol: f64 = bom_rows.iter().map(|r| r.total_volume_mm3).sum();
+    for (idx, r) in bom_rows.iter().take(10).enumerate() {
+        let bg = if idx % 2 == 0 { "#ffffff" } else { "#f1f5f9" };
+        let sw_r = (r.rgb[0] * 255.0).round() as u8;
+        let sw_g = (r.rgb[1] * 255.0).round() as u8;
+        let sw_b = (r.rgb[2] * 255.0).round() as u8;
+        svg.push_str(&format!(
+            "<rect x=\"{tx:.1}\" y=\"{cur_y:.1}\" width=\"{tw:.1}\" height=\"{row_h:.1}\" fill=\"{bg}\" stroke=\"#cbd5e1\" stroke-width=\"0.7\"/>\n\
+             <circle cx=\"{:.1}\" cy=\"{:.1}\" r=\"9.5\" fill=\"#ffffff\" stroke=\"#0f172a\" stroke-width=\"1.2\"/>\n\
+             <text class=\"bom-part\" x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"middle\">{}</text>\n\
+             <rect x=\"{:.1}\" y=\"{:.1}\" width=\"9\" height=\"9\" rx=\"2\" fill=\"rgb({sw_r},{sw_g},{sw_b})\" stroke=\"#475569\" stroke-width=\"0.6\"/>\n\
+             <text class=\"bom-part\" x=\"{:.1}\" y=\"{:.1}\">{}</text>\n\
+             <text class=\"bom-cell\" x=\"{:.1}\" y=\"{:.1}\">{}</text>\n\
+             <text class=\"bom-cell\" x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"middle\">{}</text>\n\
+             <text class=\"bom-cell\" x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"end\">{:.1}</text>\n\
+             <text class=\"bom-cell\" x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"end\">{:.1}</text>\n\
+             <text class=\"bom-cell\" x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"end\">{:.1}×{:.1}×{:.1}</text>\n",
+            tx + 20.0, cur_y + 14.0,
+            tx + 20.0, cur_y + 18.0, r.item_no,
+            tx + 40.0, cur_y + 9.5,
+            tx + 54.0, cur_y + 18.0, svg_esc(r.part_name),
+            tx + 216.0, cur_y + 18.0, svg_esc(r.material),
+            tx + 306.0, cur_y + 18.0, r.quantity,
+            tx + 382.0, cur_y + 18.0, r.unit_mass_g,
+            tx + 456.0, cur_y + 18.0, r.total_mass_g,
+            tx + 592.0, cur_y + 18.0, r.bbox_size_mm.x, r.bbox_size_mm.y, r.bbox_size_mm.z,
+        ));
+        cur_y += row_h;
+    }
+    // Totals bar
+    svg.push_str(&format!(
+        "<rect x=\"{tx:.1}\" y=\"{cur_y:.1}\" width=\"{tw:.1}\" height=\"26\" fill=\"#e2e8f0\" stroke=\"#0f172a\" stroke-width=\"1.1\"/>\n\
+         <text class=\"bom-part\" x=\"{:.1}\" y=\"{:.1}\">TOTAL ({} UNIQUE / {} BODIES)</text>\n\
+         <text class=\"bom-cell\" x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"middle\">{total_qty}</text>\n\
+         <text class=\"bom-part\" x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"end\">{total_mass:.1} g</text>\n\
+         <text class=\"bom-cell\" x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"end\">{total_vol:.0} mm³</text>\n",
+        tx + 12.0, cur_y + 17.0, bom_rows.len(), parts.len(),
+        tx + 306.0, cur_y + 17.0,
+        tx + 456.0, cur_y + 17.0,
+        tx + 592.0, cur_y + 17.0,
+    ));
+    svg.push_str("</g>\n");
+
+    // Compact ISO Title Block at bottom-right
+    let tb_y = 832.0_f64;
+    let sz3 = global_bb3.size();
+    svg.push_str(&format!(
+        "<g transform=\"translate({tx:.1}, {tb_y:.1})\">\n\
+           <rect x=\"0\" y=\"0\" width=\"{tw:.1}\" height=\"118\" fill=\"#f8fafc\" stroke=\"#0f172a\" stroke-width=\"1.8\"/>\n\
+           <line x1=\"0\" y1=\"40\" x2=\"{tw:.1}\" y2=\"40\" stroke=\"#0f172a\" stroke-width=\"1.1\"/>\n\
+           <line x1=\"0\" y1=\"79\" x2=\"{tw:.1}\" y2=\"79\" stroke=\"#0f172a\" stroke-width=\"1.0\"/>\n\
+           <line x1=\"300\" y1=\"0\" x2=\"300\" y2=\"118\" stroke=\"#0f172a\" stroke-width=\"1.1\"/>\n\
+           <text class=\"tb-hdr\" x=\"10\" y=\"14\">ASSEMBLY NAME</text>\n\
+           <text class=\"tb-val\" x=\"10\" y=\"32\">{}</text>\n\
+           <text class=\"tb-hdr\" x=\"310\" y=\"14\">STANDARD / FORMAT</text>\n\
+           <text class=\"tb-val\" x=\"310\" y=\"32\">KYRN B-REP / ISO-10303-44 NAUO</text>\n\
+           <text class=\"tb-hdr\" x=\"10\" y=\"53\">EXPLODED ENVELOPE (MM)</text>\n\
+           <text class=\"tb-val\" x=\"10\" y=\"71\">{:.1} × {:.1} × {:.1}</text>\n\
+           <text class=\"tb-hdr\" x=\"310\" y=\"53\">CLASH AUDIT</text>\n\
+           <text class=\"tb-val\" x=\"310\" y=\"71\">{}</text>\n\
+           <text class=\"tb-hdr\" x=\"10\" y=\"92\">TOTAL MASS / BODIES</text>\n\
+           <text class=\"tb-val\" x=\"10\" y=\"110\">{total_mass:.2} g | {} bodies</text>\n\
+           <text class=\"tb-hdr\" x=\"310\" y=\"92\">GENERAL TOLERANCE</text>\n\
+           <text class=\"tb-val\" x=\"310\" y=\"110\">ISO 2768-mK | ISO 6433 BOM</text>\n\
+         </g>\n",
+        svg_esc(assembly_name),
+        sz3.x,
+        sz3.y,
+        sz3.z,
+        svg_esc(clash_label),
+        parts.len(),
     ));
 
     svg.push_str("</svg>\n");

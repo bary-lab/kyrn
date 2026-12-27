@@ -1,7 +1,7 @@
 use crate::nurbs::NurbsCurve;
 use kyrn_math::quadrature::integrate_composite_gl8;
-use kyrn_math::{normalize_angle, Frame3, Transform, Vec2, Vec3, EPS};
-use std::f64::consts::TAU;
+use kyrn_math::{normalize_angle, BBox3, Frame3, Transform, Vec2, Vec3, EPS};
+use std::f64::consts::{PI, TAU};
 
 /// 2D exact analytic / NURBS curve (used for 2D profiles and p-curves).
 #[derive(Debug, Clone, PartialEq)]
@@ -457,5 +457,78 @@ impl Curve3D {
             Self::Circle { .. } | Self::Ellipse { .. } => normalize_angle(t),
             _ => t,
         }
+    }
+
+    /// Return exact parameter values in `[t_start, t_end]` where `dir · C(t)` achieves
+    /// its analytic extrema (stationary points + endpoints). Exact to machine precision for
+    /// `Line`, `Circle`, and `Ellipse`; uses adaptive sampling for `Nurbs`.
+    pub fn extrema_along_dir(&self, t_start: f64, t_end: f64, dir: Vec3) -> Vec<f64> {
+        let mut ts = vec![t_start, t_end];
+        let (t_lo, t_hi) = if t_start <= t_end {
+            (t_start, t_end)
+        } else {
+            (t_end, t_start)
+        };
+        let push_periodic = |theta: f64, out: &mut Vec<f64>| {
+            let k = ((t_lo - 1e-12 - theta) / TAU).ceil();
+            let cand = theta + k * TAU;
+            if cand >= t_lo - 1e-12 && cand <= t_hi + 1e-12 {
+                out.push(cand.clamp(t_lo, t_hi));
+            }
+        };
+        match self {
+            Self::Line { .. } => {}
+            Self::Circle { frame, radius } => {
+                let da = dir.dot(frame.x) * *radius;
+                let db = dir.dot(frame.y) * *radius;
+                if da.hypot(db) > 1e-15 {
+                    let th = db.atan2(da);
+                    push_periodic(th, &mut ts);
+                    push_periodic(th + PI, &mut ts);
+                }
+            }
+            Self::Ellipse {
+                frame,
+                major,
+                minor,
+            } => {
+                let da = dir.dot(frame.x) * *major;
+                let db = dir.dot(frame.y) * *minor;
+                if da.hypot(db) > 1e-15 {
+                    let th = db.atan2(da);
+                    push_periodic(th, &mut ts);
+                    push_periodic(th + PI, &mut ts);
+                }
+            }
+            Self::Nurbs(_) => {
+                for (t, _) in self.sample_adaptive(t_start, t_end, 0.02, 0.12) {
+                    ts.push(t);
+                }
+            }
+        }
+        ts
+    }
+
+    /// Exact analytic 3D axis-aligned bounding box of the trimmed curve `[t_start, t_end]`.
+    pub fn bbox(&self, t_start: f64, t_end: f64) -> BBox3 {
+        let mut bb = BBox3::EMPTY;
+        bb.expand_point(self.point(t_start));
+        bb.expand_point(self.point(t_end));
+        match self {
+            Self::Line { .. } => {}
+            Self::Circle { .. } | Self::Ellipse { .. } => {
+                for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
+                    for t in self.extrema_along_dir(t_start, t_end, axis) {
+                        bb.expand_point(self.point(t));
+                    }
+                }
+            }
+            Self::Nurbs(_) => {
+                for (_, p) in self.sample_adaptive(t_start, t_end, 0.02, 0.12) {
+                    bb.expand_point(p);
+                }
+            }
+        }
+        bb
     }
 }

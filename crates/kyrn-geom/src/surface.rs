@@ -1,7 +1,23 @@
 use crate::curve::Curve3D;
 use crate::nurbs::NurbsSurface;
 use kyrn_math::{normalize_angle, Frame3, Transform, Vec3, EPS};
-use std::f64::consts::{FRAC_PI_2, TAU};
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
+
+/// Exact stationary extremum locus of an analytic surface along a query direction `dir`.
+#[derive(Debug, Clone)]
+pub enum AnalyticSurfaceExtrema {
+    /// Planar surface: extrema lie exclusively on trimming boundary curves.
+    BoundaryOnly,
+    /// Constant-`u` generators (Cylinder, Cone) where `∂_u (dir · S(u, v)) = 0` (`u` mod `2π`).
+    ConstantU(Vec<f64>),
+    /// Discrete stationary `(u, v)` points (Sphere, Torus) and optional constant-`v` isolines (Torus poles).
+    PointsAndConstV {
+        points: Vec<(f64, f64)>,
+        const_v: Vec<f64>,
+    },
+    /// Freeform / general surface requiring interior UV sampling.
+    General,
+}
 
 /// High-level analytic surface classification (used by semantic selectors & STEP audits).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -734,6 +750,67 @@ impl Surface {
         match self {
             Self::Sphere { .. } => v.clamp(-FRAC_PI_2, FRAC_PI_2),
             _ => v,
+        }
+    }
+
+    /// Compute the exact closed-form stationary extremum locus of `dir · S(u, v)` for analytic
+    /// surfaces (`Plane`, `Cylinder`, `Cone`, `Sphere`, `Torus`).
+    pub fn analytic_extrema(&self, dir: Vec3) -> AnalyticSurfaceExtrema {
+        let Some(u_dir) = dir.try_normalize() else {
+            return AnalyticSurfaceExtrema::BoundaryOnly;
+        };
+        match self {
+            Self::Plane { .. } => AnalyticSurfaceExtrema::BoundaryOnly,
+            Self::Cylinder { frame, .. } | Self::Cone { frame, .. } => {
+                let dx = u_dir.dot(frame.x);
+                let dy = u_dir.dot(frame.y);
+                if dx.hypot(dy) > 1e-12 {
+                    let u0 = dy.atan2(dx);
+                    AnalyticSurfaceExtrema::ConstantU(vec![u0, u0 + PI])
+                } else {
+                    AnalyticSurfaceExtrema::BoundaryOnly
+                }
+            }
+            Self::Sphere { frame, .. } => {
+                let d = frame.vector_to_local(u_dir);
+                let u_pos = d.y.atan2(d.x);
+                let v_pos = d.z.clamp(-1.0, 1.0).asin();
+                let u_neg = (-d.y).atan2(-d.x);
+                let v_neg = (-d.z).clamp(-1.0, 1.0).asin();
+                AnalyticSurfaceExtrema::PointsAndConstV {
+                    points: vec![(u_pos, v_pos), (u_neg, v_neg)],
+                    const_v: Vec::new(),
+                }
+            }
+            Self::Torus { frame, .. } => {
+                let d = frame.vector_to_local(u_dir);
+                let rho = d.x.hypot(d.y);
+                if rho > 1e-12 {
+                    let u_pos = d.y.atan2(d.x);
+                    let u_neg = u_pos + PI;
+                    let v1 = d.z.atan2(rho);
+                    let v2 = v1 + PI;
+                    let v3 = d.z.atan2(-rho);
+                    let v4 = v3 + PI;
+                    AnalyticSurfaceExtrema::PointsAndConstV {
+                        points: vec![
+                            (u_pos, v1),
+                            (u_pos, v2),
+                            (u_neg, v3),
+                            (u_neg, v4),
+                        ],
+                        const_v: Vec::new(),
+                    }
+                } else {
+                    AnalyticSurfaceExtrema::PointsAndConstV {
+                        points: Vec::new(),
+                        const_v: vec![FRAC_PI_2, -FRAC_PI_2],
+                    }
+                }
+            }
+            Self::Extruded { .. } | Self::Revolved { .. } | Self::Nurbs(_) => {
+                AnalyticSurfaceExtrema::General
+            }
         }
     }
 }

@@ -16,7 +16,8 @@ pub mod ssi;
 pub mod sweep_loft;
 
 pub use assembly::{
-    density_g_cm3, material_step_rgb, Assembly, AssemblyPart, ClashReport, ClashStatus,
+    bom_items_to_csv, bom_items_to_json, bom_items_to_markdown, density_g_cm3, material_step_rgb,
+    single_part_bom, Assembly, AssemblyPart, BomItem, ClashReport, ClashStatus,
 };
 pub use boolean::{boolean_op, intersect, subtract, union, BoolOp};
 pub use draft_helix::{

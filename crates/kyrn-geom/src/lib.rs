@@ -8,4 +8,4 @@ pub mod surface;
 
 pub use curve::{Curve2D, Curve3D};
 pub use nurbs::{NurbsCurve, NurbsSurface};
-pub use surface::{Surface, SurfaceKind};
+pub use surface::{AnalyticSurfaceExtrema, Surface, SurfaceKind};

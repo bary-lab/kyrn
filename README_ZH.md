@@ -6,15 +6,15 @@
 
 [English README](README.md) | [竞品深度调研](COMPETITOR_ANALYSIS.md) | [性能与精度基准报告](BENCHMARK_REPORT.md) | [版本迭代日志](ITERATION_LOG.md)
 
-**Kyrn**（`v4.4.0`，48 个完整迭代版本）是一个从零打造的 **100% 纯 Rust、零外部 Crate、零 C++（`#![forbid(unsafe_code)]`）真解析 B-Rep / NURBS 参数化机械 CAD 内核**，旨在彻底摆脱数百 MB 的 OpenCASCADE (OCCT) C++ 编译与部署地狱，并在解析精度、多体配合装配、钣金折弯展开、正交 `SECTION A-A` 剖视工程图、离线 3D WebGL B-Rep 检查器、STEP NAUO 彩色互通以及 AI Agent 增量缓存闭环上全面超越三角网 OpenSCAD / Mesh CSG 引擎。
+**Kyrn**（`v4.5.0`，49 个完整迭代版本）是一个从零打造的 **100% 纯 Rust、零外部 Crate、零 C++（`#![forbid(unsafe_code)]`）真解析 B-Rep / NURBS 参数化机械 CAD 内核**，旨在彻底摆脱数百 MB 的 OpenCASCADE (OCCT) C++ 编译与部署地狱，并在解析精度、多体配合装配、爆炸图与工程 BOM、钣金折弯展开、正交 `SECTION A-A` 剖视工程图、零依赖热重载 CAD Studio、离线 3D WebGL B-Rep 检查器、STEP NAUO 彩色互通以及 AI Agent 增量缓存闭环上全面超越三角网 OpenSCAD / Mesh CSG 引擎。
 
 ---
 
 ## 核心工程能力
 
-- **1.07 MB 极致单二进制（`lite` 档仅 `0.99 MB`，不足 1 MB）：** 零第三方依赖（100% Rust `std`）、零 OCCT、零 CGAL、零 Python，冷启动仅 **1.55–1.84 ms**，内置平坦数组 $O(\log F)$ BVH + `std::thread::scope` 多核并行加速，全面通过 `Linux / macOS / Windows` 三平台零警告 CI，100% 本地离线运行。
+- **1.13 MiB 极致单二进制（`lite` 档仅 `1.02 MiB`）：** 零第三方依赖（100% Rust `std`）、零 OCCT、零 CGAL、零 Python，冷启动仅 **1.55–1.84 ms**，内置平坦数组 $O(\log F)$ BVH + `std::thread::scope` 多核并行加速，全面通过 `Linux / macOS / Windows` 三平台零警告 CI，100% 本地离线运行。
 - **真解析 B-Rep 与精确 NURBS 拓扑引擎（绝不用三角网冒充 B-Rep）：**
-  - Arena 规范拓扑结构（`Vertex / Edge / Wire / Loop / Face / Shell / Solid`），严格校验广义欧拉-庞加莱公式（$V - E + F - R = 2(S - G)$）、多壳内腔（$S \ge 2$）与特征语义血缘，内置 **B-Rep 拓扑自愈器（`heal_brep`）**。
+  - Arena 规范拓扑结构（`Vertex / Edge / Wire / Loop / Face / Shell / Solid`），严格校验广义欧拉-庞加莱公式（$V - E + F - R = 2(S - G)$）、多壳内腔（$S \ge 2$）、**精确解析极值包围盒**（对圆/椭圆/圆柱/圆锥/球/环面闭式求解极值，彻底消除工程图弦高误差！）与特征语义血缘，内置 **B-Rep 拓扑自愈器（`heal_brep`）**。
   - 完整 ISO-10303-42 解析曲线与曲面：栈上零堆分配 NURBS 求值、Greville 控制网多圈螺旋投影、无 `sqrt` 四次多项式环面光线求交、以及 $O(N)$ 边共形结构化 UV 网格剖分。
 - **完整机械特征造型引擎：**
   - **2D 参数化约束求解器：** 26 种工程约束的 Levenberg-Marquardt 求解器（含 DOF / 雅可比秩诊断与 SVG 预览）。
@@ -22,13 +22,14 @@
   - **实体造型与变半径过渡：** 拉伸、旋转、扫掠（Bishop 标架 + 解析环面弯管）、$C^2$ NURBS 放样、**真解析拔模（`draft`）**、零扭转 3D 螺旋弹簧（`helix`）、**统一子午面解析倒圆角/倒斜角**、以及 **$C^1$ 变半径滚球 NURBS 倒圆角（`fillet(r_start=..., r_end=...)`）**。
   - **BVH + 多核并行布尔与全矩阵 SSI：** 完整二次曲面/环面精确求交 + **UV 步进-牛顿 NURBS 求交**（`NURBS ∩ Plane` 任意斜切放样体、`NURBS ∩ Cylinder`、`NURBS ∩ NURBS`）与多壳 `BREP_WITH_VOIDS`。
   - **钣金折弯与 K 因子展平（`sheet_metal`）：** 真解析 `PLANE` + `CYLINDRICAL_SURFACE` 折弯支架与法向冲孔，按 DIN 6935 公式 $BA = |\theta|(R_{\text{in}} + K t)$ 自动输出激光切割展平 DXF（`--flat-dxf`，含 `CUT`/`BEND`/`DIM` 图层）。
-- **3D 机械配合求解器与彩色 NAUO 实例化 STEP AP242：**
+- **3D 机械配合求解器、运动学爆炸图 + 工程 BOM 与彩色 NAUO 实例化 STEP AP242：**
   - 声明式 **`mate_coaxial`**（同轴）、**`mate_flush`**（贴合）、以及通用零干涉 **`mate_gear_mesh`**（任意角度、奇齿数齿轮、完整太阳轮+行星轮+内齿圈周转轮系自动锁定啮合相位！）。
+  - **运动学爆炸装配（`--explode 0.6`）与工程 BOM（`--bom out.json|csv|md`）：** 自动锚定壳体、沿 `±Z` 同轴分解并径向展开行星齿轮，支持多体真 BVH HLR 消隐爆炸图 + **ISO 6433 编号指引气泡** + 完整 BOM 明细表！
   - 精确两两 B-Rep 干涉碰撞检测，发生干涉时自动输出**干涉质心坐标与可执行的分离修正建议**。
   - **ISO-10303-46 金属着色 + ISO-10303-44 NAUO 共享原型 STEP AP242/AP214**（重复零件仅写出一次实体定义，严格 `FACETED_BREP = 0`）+ 支持 NAUO 完整展开的 `import_step` 往返验证。
-- **正交剖视工程图、离线 3D WebGL 检查器、PBR 渲染与 AI 增量缓存 MCP：**
-  - **正交 `SECTION A-A` 剖视工程图（`--section-svg` / `--section-dxf`）** 与 **四视图 ISO 工程图**：自动绘制 `A ── ── A` 剖切符号与自动避让标注、45° ISO 128 纯矢量剖面线、ASME Y14.5 / ISO 1101 GD&T 框格、等分节圆 `PCD Ø` 与复合沉头孔 `CBORE` 标注。
-  - **零依赖单文件离线 HTML5 WebGL 3D B-Rep 检查器（`kyrn view <file.kyrn> -o viewer.html`）：** 无任何 CDN/外部脚本，内置鼠标轨道/平移/缩放、**实时 X/Y/Z 剖切滑块**、**点击 B-Rep 曲面拾取并一键复制 Kyrn DSL 选择器**、装配 BOM 显隐勾选与 **0–100% 爆炸图滑块**！
+- **正交剖视工程图、零依赖热重载 Studio、离线 3D WebGL 检查器、PBR 渲染与 AI 增量缓存 MCP：**
+  - **正交 `SECTION A-A` 剖视工程图（`--section-svg` / `--section-dxf`）** 与 **四视图 ISO 工程图**：精确解析极值标注（双轴严格 `118.00 ±0.10`）、自动避让 `A ── ── A` 剖切符号、45° ISO 128 纯矢量剖面线、ASME Y14.5 / ISO 1101 GD&T 框格、等分节圆 `PCD Ø` 与复合沉头孔 `CBORE` 标注。
+  - **零依赖实时热重载 CAD Studio（`kyrn watch part.kyrn --port 4175`）与离线 HTML5 WebGL 检查器（`kyrn view`）：** 纯 Rust `std` HTTP 热重载服务，保存即原地无闪烁更新 WebGL 缓冲（保留视角/剖切/爆炸状态），实时显示 `EvalCache` 重建耗时与拓扑健康，内置**一键导出 STEP/STL/GLB/SVG/BOM**、**半透明 3D X/Y/Z 实时剖切引导面 + 毫米坐标读数**及**点击查面复制 DSL 选择器**！
   - **2×2 SSAA Cook-Torrance GGX PBR 渲染器：** 256×256 精确方向投影软阴影、数控车削各向异性高光与 ISO 128 多材质交替 45°/135° 剖切渲染。
   - **特征树多级增量求值缓存（`EvalCache`）+ Slim 5 工具 MCP：** 重复检查提速 **30×**（`0.72 ms`），微调末端孔/圆角提速 **5.6×**（`3.85 ms`）！
 
@@ -43,6 +44,13 @@
 - 钢制阶梯壳体 + **精确 ISO 21771 内齿圈（`m=1.6, z=30`，60 张 NURBS 内齿面）** + 钛合金太阳轮（`z=12`）+ **3× 黄铜行星轮（`z=9`，纯声明式 `mate_gear_mesh(0°/120°/240°)` 自动相位啮合）** + 钢制主轴 + 阳极蓝行星架。
 
 ![八体周转行星齿轮箱多体装配渲染](docs/gallery/06_planetary_gearbox_assembly_quad.png)
+
+#### 10. 八体行星齿轮箱爆炸图 — ISO 6433 气泡 BOM 工程图与爆炸 PBR 四视图（`--explode 0.6 --bom`）
+- **6 组 BOM 明细 / 8 个实体 | 总重 `1,599.60 g` | `0 硬干涉` | 真多体 BVH HLR 消隐爆炸轴测图 + 正视爆炸图 + 虚线运动学拆解轨迹 + ISO 6433 编号气泡（`①–⑥`）+ 完整工程 BOM 表！**
+
+| 爆炸图 ISO 6433 气泡 BOM 工程图（`--svg --explode 0.6`） | 爆炸四视图 PBR 与剖切渲染（`--quad --explode 0.6`） |
+| :---: | :---: |
+| ![行星齿轮箱爆炸气泡BOM工程图](docs/gallery/10_planetary_gearbox_exploded_bom.png) | ![行星齿轮箱爆炸PBR四视图](docs/gallery/10_planetary_gearbox_exploded_quad.png) |
 
 #### 8. 18° 扭转 NURBS 斜齿轮与单体 3D ISO M12×1.75 实体螺纹螺栓总成（`examples/08_iso_bolt_and_helical_gear.kyrn`）
 - **4 个独立实体 | 115 张解析/NURBS 曲面 | 总重 `87.78 g` | `0 硬干涉` | 彩色 STEP AP242: `294 ms` | 渲染: `603 ms`**
@@ -87,31 +95,38 @@
 
 ```bash
 # macOS (Apple Silicon)
-curl -LO https://github.com/bary-lab/kyrn/releases/download/v4.4.0/kyrn-v4.4.0-macos-arm64.tar.gz
-tar -xzf kyrn-v4.4.0-macos-arm64.tar.gz
-./kyrn-v4.4.0-macos-arm64/kyrn --version
+curl -LO https://github.com/bary-lab/kyrn/releases/download/v4.5.0/kyrn-v4.5.0-macos-arm64.tar.gz
+tar -xzf kyrn-v4.5.0-macos-arm64.tar.gz
+./kyrn-v4.5.0-macos-arm64/kyrn --version
 
 # Linux (x86_64)
-curl -LO https://github.com/bary-lab/kyrn/releases/download/v4.4.0/kyrn-v4.4.0-linux-x86_64.tar.gz
-tar -xzf kyrn-v4.4.0-linux-x86_64.tar.gz
-./kyrn-v4.4.0-linux-x86_64/kyrn --version
+curl -LO https://github.com/bary-lab/kyrn/releases/download/v4.5.0/kyrn-v4.5.0-linux-x86_64.tar.gz
+tar -xzf kyrn-v4.5.0-linux-x86_64.tar.gz
+./kyrn-v4.5.0-linux-x86_64/kyrn --version
 ```
 
 ```powershell
 # Windows (x86_64 PowerShell)
-Invoke-WebRequest -Uri https://github.com/bary-lab/kyrn/releases/download/v4.4.0/kyrn-v4.4.0-windows-x86_64.zip -OutFile kyrn.zip
+Invoke-WebRequest -Uri https://github.com/bary-lab/kyrn/releases/download/v4.5.0/kyrn-v4.5.0-windows-x86_64.zip -OutFile kyrn.zip
 Expand-Archive kyrn.zip -DestinationPath .
-.\kyrn-v4.4.0-windows-x86_64\kyrn.exe --version
+.\kyrn-v4.5.0-windows-x86_64\kyrn.exe --version
 ```
 
 ### 从源码编译与运行
 
 ```bash
-# 编译全功能单二进制（1.07 MB，零外部依赖！）
+# 编译全功能单二进制（1.13 MiB，零外部依赖！）
 cargo build --profile release-lite --bin kyrn
 
-# 编译极简 lite 档（0.99 MB，不足 1 MB！）
+# 编译极简 lite 档（1.02 MiB！）
 cargo build --profile release-lite --no-default-features --features lite --bin kyrn
+
+# 启动零依赖实时热重载 CAD Studio（保存即原地刷新 WebGL + 一键下载 STEP/STL/GLB/SVG/BOM！）
+./target/release-lite/kyrn watch examples/06_planetary_gearbox_assembly.kyrn --port 4175
+
+# 导出多体爆炸四视图 PBR + ISO 6433 气泡 BOM 工程图 + Markdown/CSV/JSON BOM
+./target/release-lite/kyrn build examples/06_planetary_gearbox_assembly.kyrn \
+  --explode 0.6 --quad exploded_quad.png --svg exploded_bom.svg --bom bom.md --html exploded_viewer.html
 
 # 审计八体周转行星齿轮箱（多材质 BOM、加权质心、彩色 NAUO STEP 与 25 组精确 B-Rep 干涉检测）
 ./target/release-lite/kyrn eval examples/06_planetary_gearbox_assembly.kyrn
@@ -130,7 +145,7 @@ cargo build --profile release-lite --no-default-features --features lite --bin k
 # 启动内置特征树增量缓存的 Slim 5 工具 MCP 服务器（stdio）
 ./target/release-lite/kyrn mcp
 
-# 运行全量零警告测试与 Clippy 门禁（81 组测试函数，240+ 组混沌/压力/对抗/往返验证）
+# 运行全量零警告测试与 Clippy 门禁（85 组测试函数，250+ 组混沌/压力/对抗/解析/热重载验证）
 RUSTFLAGS="-D warnings" cargo test --workspace --release
 cargo clippy --workspace --all-targets -- -D warnings
 ```

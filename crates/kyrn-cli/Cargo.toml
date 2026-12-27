@@ -10,11 +10,12 @@ name = "kyrn"
 path = "src/main.rs"
 
 [features]
-default = ["render", "mcp", "drawings"]
+default = ["render", "mcp", "drawings", "watch"]
 lite = []
 render = ["dep:kyrn-render"]
 mcp = ["dep:kyrn-sketch"]
 drawings = []
+watch = []
 
 [dependencies]
 kyrn-math = { path = "../kyrn-math" }

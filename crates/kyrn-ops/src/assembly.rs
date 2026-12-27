@@ -18,6 +18,24 @@ pub struct AssemblyPart {
     pub proto_brep: Option<BRep>,
     /// Rigid world placement frame mapping `proto_brep` -> `brep`.
     pub placement: Frame3,
+    /// Optional radial mate unit direction + target part index (recorded by `mate_gear_mesh` for kinematic explode).
+    pub mate_radial: Option<(usize, Vec3)>,
+}
+
+/// One grouped line item in an Engineering Bill of Materials (BOM).
+#[derive(Debug, Clone)]
+pub struct BomItem {
+    pub item_no: usize,
+    pub part_name: String,
+    pub instance_names: Vec<String>,
+    pub material: String,
+    pub quantity: usize,
+    pub unit_volume_mm3: f64,
+    pub total_volume_mm3: f64,
+    pub unit_mass_g: f64,
+    pub total_mass_g: f64,
+    pub bbox_size_mm: Vec3,
+    pub rgb: [f64; 3],
 }
 
 #[derive(Debug, Clone)]
@@ -84,6 +102,7 @@ impl Assembly {
             proto_key: None,
             proto_brep: None,
             placement: Frame3::WORLD,
+            mate_radial: None,
         });
     }
 
@@ -120,6 +139,7 @@ impl Assembly {
             proto_key: Some(proto_key.into()),
             proto_brep: Some(proto_brep),
             placement,
+            mate_radial: None,
         });
     }
 
@@ -211,6 +231,7 @@ impl Assembly {
         let phase_z = mount_angle_rad + PI + (zt * rel_mount - PI) / zp;
 
         let (sm, cm) = mount_angle_rad.sin_cos();
+        let radial_dir = Vec3::new(cm, sm, 0.0);
         let target_origin = Vec3::new(tc.x + cd * cm, tc.y + cd * sm, bbt.min.z);
 
         // Re-place cleanly from prototype if available (exact rigid transform!), else transform current brep
@@ -228,6 +249,7 @@ impl Assembly {
                 y: Vec3::new(-sr, cr, 0.0),
                 z: Vec3::Z,
             };
+            p.mate_radial = Some((it, radial_dir));
         } else {
             let bbp = self.parts[ip].brep.bbox();
             let pc = bbp.center();
@@ -236,6 +258,7 @@ impl Assembly {
             let to_dst = Transform::translate(target_origin);
             let xf = to_dst.then(&rot.then(&to_origin));
             self.apply_delta_transform(ip, &xf);
+            self.parts[ip].mate_radial = Some((it, radial_dir));
         }
         Ok(())
     }
@@ -338,6 +361,342 @@ impl Assembly {
             .iter()
             .any(|r| r.status == ClashStatus::HardClash)
     }
+
+    /// Generate a grouped Engineering Bill of Materials (BOM) with 1-based balloon item numbers,
+    /// combining identical shared-prototype (`proto_key` + `material`) instances into quantity rows
+    /// while preserving exact analytic volume, mass, and analytic bounding-box dimensions.
+    pub fn bom(&self) -> Vec<BomItem> {
+        let mut items: Vec<BomItem> = Vec::new();
+        let mut group_keys: Vec<(Option<String>, String)> = Vec::new();
+        for p in &self.parts {
+            let ref_brep = p.proto_brep.as_ref().unwrap_or(&p.brep);
+            let mp = ref_brep.mass_properties(Some(SolidId(0)));
+            let unit_vol = mp.volume;
+            let unit_mass = unit_vol * 0.001 * density_g_cm3(&p.material);
+            let bb_sz = ref_brep.bbox().size();
+
+            if let Some(ref pk) = p.proto_key {
+                if let Some(existing_idx) = group_keys.iter().position(|(k, m)| {
+                    k.as_deref() == Some(pk.as_str()) && m.eq_ignore_ascii_case(&p.material)
+                }) {
+                    let item = &mut items[existing_idx];
+                    item.quantity += 1;
+                    item.instance_names.push(p.name.clone());
+                    item.total_volume_mm3 += unit_vol;
+                    item.total_mass_g += unit_mass;
+                    continue;
+                }
+                let item_no = items.len() + 1;
+                group_keys.push((Some(pk.clone()), p.material.clone()));
+                items.push(BomItem {
+                    item_no,
+                    part_name: pk.clone(),
+                    instance_names: vec![p.name.clone()],
+                    material: p.material.clone(),
+                    quantity: 1,
+                    unit_volume_mm3: unit_vol,
+                    total_volume_mm3: unit_vol,
+                    unit_mass_g: unit_mass,
+                    total_mass_g: unit_mass,
+                    bbox_size_mm: bb_sz,
+                    rgb: material_step_rgb(&p.material),
+                });
+            } else {
+                let item_no = items.len() + 1;
+                group_keys.push((None, p.material.clone()));
+                items.push(BomItem {
+                    item_no,
+                    part_name: p.name.clone(),
+                    instance_names: vec![p.name.clone()],
+                    material: p.material.clone(),
+                    quantity: 1,
+                    unit_volume_mm3: unit_vol,
+                    total_volume_mm3: unit_vol,
+                    unit_mass_g: unit_mass,
+                    total_mass_g: unit_mass,
+                    bbox_size_mm: bb_sz,
+                    rgb: material_step_rgb(&p.material),
+                });
+            }
+        }
+        items
+    }
+
+    /// Map each part index `0..self.parts.len()` to its 1-based BOM balloon item number.
+    pub fn part_bom_item_numbers(&self) -> Vec<usize> {
+        let bom = self.bom();
+        self.parts
+            .iter()
+            .map(|p| {
+                bom.iter()
+                    .find(|b| b.instance_names.iter().any(|n| n == &p.name))
+                    .map(|b| b.item_no)
+                    .unwrap_or(1)
+            })
+            .collect()
+    }
+
+    /// Export Engineering BOM as structured JSON.
+    pub fn bom_to_json(&self) -> String {
+        bom_items_to_json(&self.name, &self.bom())
+    }
+
+    /// Export Engineering BOM as RFC-4180 CSV.
+    pub fn bom_to_csv(&self) -> String {
+        bom_items_to_csv(&self.bom())
+    }
+
+    /// Export Engineering BOM as a clean Markdown table.
+    pub fn bom_to_markdown(&self) -> String {
+        bom_items_to_markdown(&self.name, &self.bom())
+    }
+
+    /// Compute physically principled kinematic explode translation offsets for every part in the
+    /// assembly at scale `factor` (`0.0` = assembled, `0.6` = crisp studio exploded view, `1.0` = full).
+    ///
+    /// Anchors the largest housing/base body, telescopes coaxial parts cleanly along `±Z` with
+    /// non-overlapping clearances, and expands gear-meshed satellite bodies radially along their
+    /// mate vectors at the same axial elevation as their mating gear!
+    pub fn explode_offsets(&self, factor: f64) -> Vec<Vec3> {
+        let n = self.parts.len();
+        if n <= 1 || factor.abs() <= 1e-9 {
+            return vec![Vec3::ZERO; n];
+        }
+        let bbs: Vec<BBox3> = self.parts.iter().map(|p| p.brep.bbox()).collect();
+        let centroids: Vec<Vec3> = self
+            .parts
+            .iter()
+            .map(|p| p.brep.mass_properties(Some(SolidId(0))).centroid)
+            .collect();
+        let mut asm_bb = BBox3::EMPTY;
+        for bb in &bbs {
+            asm_bb.expand_bbox(bb);
+        }
+        let asm_sz = asm_bb.size();
+        let xy_span = asm_sz.x.max(asm_sz.y).max(10.0);
+        let z_span = asm_sz.z.max(10.0);
+
+        // Anchor = largest bounding-box volume body (housing/baseplate)
+        let anchor_idx = (0..n)
+            .max_by(|&a, &b| {
+                let va = bbs[a].size().x * bbs[a].size().y * bbs[a].size().z;
+                let vb = bbs[b].size().x * bbs[b].size().y * bbs[b].size().z;
+                va.total_cmp(&vb)
+            })
+            .unwrap_or(0);
+        let ac = bbs[anchor_idx].center();
+        let anchor_bb = bbs[anchor_idx];
+
+        let mut base_offsets = vec![Vec3::ZERO; n];
+        let mut up_parts: Vec<usize> = Vec::new();
+        let mut down_parts: Vec<usize> = Vec::new();
+        let mut radial_parts: Vec<(usize, usize, Vec3)> = Vec::new();
+
+        for i in 0..n {
+            if i == anchor_idx {
+                continue;
+            }
+            if let Some((target_idx, r_dir)) = self.parts[i].mate_radial {
+                radial_parts.push((i, target_idx, r_dir));
+                continue;
+            }
+            let c = centroids[i];
+            let xy_dist = (c.x - ac.x).hypot(c.y - ac.y);
+            let dz_from_anchor = (c.z - ac.z).abs();
+            // Side-by-side non-coaxial parts explode radially along their XY offset
+            if xy_dist > xy_span * 0.25 && dz_from_anchor < z_span * 0.25 {
+                let r_dir = Vec3::new(c.x - ac.x, c.y - ac.y, 0.0)
+                    .try_normalize()
+                    .unwrap_or(Vec3::X);
+                base_offsets[i] = r_dir * (xy_span * 0.45);
+                continue;
+            }
+            // Coaxial parts: pull down (-Z) if centroid sits notably below anchor center and top lies inside anchor
+            if c.z < ac.z - 0.12 * z_span && bbs[i].max.z < anchor_bb.max.z - 1e-3 {
+                down_parts.push(i);
+            } else {
+                up_parts.push(i);
+            }
+        }
+
+        // Order coaxial +Z parts from bottom-most/widest-ring upward so internal rings clear first,
+        // followed by sun gears and top shafts!
+        up_parts.sort_by(|&a, &b| {
+            let max_cmp = bbs[a].max.z.total_cmp(&bbs[b].max.z);
+            if (bbs[a].max.z - bbs[b].max.z).abs() > 1.0 {
+                max_cmp
+            } else {
+                let xy_a = bbs[a].size().x.max(bbs[a].size().y);
+                let xy_b = bbs[b].size().x.max(bbs[b].size().y);
+                xy_b.total_cmp(&xy_a)
+            }
+        });
+        down_parts.sort_by(|&a, &b| bbs[b].min.z.total_cmp(&bbs[a].min.z));
+
+        let gap_base = (z_span * 0.48).clamp(28.0, 52.0);
+        let mut cursor_up = anchor_bb.max.z + gap_base * 1.35;
+        for &idx in &up_parts {
+            let dz = cursor_up - bbs[idx].min.z;
+            base_offsets[idx] = Vec3::new(0.0, 0.0, dz);
+            cursor_up += bbs[idx].size().z + gap_base;
+        }
+
+        let mut cursor_down = anchor_bb.min.z - gap_base * 1.45;
+        for &idx in &down_parts {
+            let dz = cursor_down - bbs[idx].max.z;
+            base_offsets[idx] = Vec3::new(0.0, 0.0, dz);
+            cursor_down -= bbs[idx].size().z + gap_base;
+        }
+
+        // Radial gear-meshed satellites inherit their mating gear's axial Z shift + radial burst
+        let radial_burst = (xy_span * 0.34).clamp(20.0, 42.0);
+        for (idx, target_idx, r_dir) in radial_parts {
+            let axial_z = base_offsets[target_idx].z;
+            base_offsets[idx] = Vec3::new(r_dir.x * radial_burst, r_dir.y * radial_burst, axial_z);
+        }
+
+        base_offsets.into_iter().map(|v| v * factor).collect()
+    }
+
+    /// Return a new exploded copy of this assembly with every part rigidly translated by its
+    /// kinematic explode offset at scale `factor`.
+    pub fn exploded(&self, factor: f64) -> Self {
+        let offsets = self.explode_offsets(factor);
+        let mut out = self.clone();
+        for (i, off) in offsets.into_iter().enumerate() {
+            if off.norm_sq() > 1e-18 {
+                out.apply_delta_transform(i, &Transform::translate(off));
+            }
+        }
+        out
+    }
+}
+
+/// Build a 1-row `BomItem` list for a single standalone `BRep` solid.
+pub fn single_part_bom(brep: &BRep, part_name: &str, material: &str) -> Vec<BomItem> {
+    let mp = brep.mass_properties(Some(SolidId(0)));
+    let mass = mp.volume * 0.001 * density_g_cm3(material);
+    vec![BomItem {
+        item_no: 1,
+        part_name: part_name.to_string(),
+        instance_names: vec![part_name.to_string()],
+        material: material.to_string(),
+        quantity: 1,
+        unit_volume_mm3: mp.volume,
+        total_volume_mm3: mp.volume,
+        unit_mass_g: mass,
+        total_mass_g: mass,
+        bbox_size_mm: brep.bbox().size(),
+        rgb: material_step_rgb(material),
+    }]
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+pub fn bom_items_to_json(title: &str, items: &[BomItem]) -> String {
+    let total_qty: usize = items.iter().map(|i| i.quantity).sum();
+    let total_vol: f64 = items.iter().map(|i| i.total_volume_mm3).sum();
+    let total_mass: f64 = items.iter().map(|i| i.total_mass_g).sum();
+    let mut rows = Vec::with_capacity(items.len());
+    for it in items {
+        let insts = it
+            .instance_names
+            .iter()
+            .map(|n| format!("\"{}\"", json_escape(n)))
+            .collect::<Vec<_>>()
+            .join(",");
+        rows.push(format!(
+            "    {{\"item\":{},\"part\":\"{}\",\"instances\":[{insts}],\"material\":\"{}\",\"qty\":{},\"unit_volume_mm3\":{:.3},\"total_volume_mm3\":{:.3},\"unit_mass_g\":{:.3},\"total_mass_g\":{:.3},\"bbox_mm\":[{:.2},{:.2},{:.2}]}}",
+            it.item_no,
+            json_escape(&it.part_name),
+            json_escape(&it.material),
+            it.quantity,
+            it.unit_volume_mm3,
+            it.total_volume_mm3,
+            it.unit_mass_g,
+            it.total_mass_g,
+            it.bbox_size_mm.x,
+            it.bbox_size_mm.y,
+            it.bbox_size_mm.z
+        ));
+    }
+    format!(
+        "{{\n  \"assembly\": \"{}\",\n  \"unique_parts\": {},\n  \"total_instances\": {total_qty},\n  \"total_volume_mm3\": {total_vol:.3},\n  \"total_mass_g\": {total_mass:.3},\n  \"items\": [\n{}\n  ]\n}}\n",
+        json_escape(title),
+        items.len(),
+        rows.join(",\n")
+    )
+}
+
+pub fn bom_items_to_csv(items: &[BomItem]) -> String {
+    let mut out = String::from(
+        "item,part,instances,material,qty,unit_volume_mm3,total_volume_mm3,unit_mass_g,total_mass_g,bbox_x_mm,bbox_y_mm,bbox_z_mm\n",
+    );
+    for it in items {
+        let insts = it.instance_names.join(";");
+        out.push_str(&format!(
+            "{},\"{}\",\"{}\",\"{}\",{},{:.3},{:.3},{:.3},{:.3},{:.2},{:.2},{:.2}\n",
+            it.item_no,
+            it.part_name.replace('"', "\"\""),
+            insts.replace('"', "\"\""),
+            it.material.replace('"', "\"\""),
+            it.quantity,
+            it.unit_volume_mm3,
+            it.total_volume_mm3,
+            it.unit_mass_g,
+            it.total_mass_g,
+            it.bbox_size_mm.x,
+            it.bbox_size_mm.y,
+            it.bbox_size_mm.z
+        ));
+    }
+    out
+}
+
+pub fn bom_items_to_markdown(title: &str, items: &[BomItem]) -> String {
+    let total_qty: usize = items.iter().map(|i| i.quantity).sum();
+    let total_vol: f64 = items.iter().map(|i| i.total_volume_mm3).sum();
+    let total_mass: f64 = items.iter().map(|i| i.total_mass_g).sum();
+    let mut out = format!(
+        "# Bill of Materials — `{title}`\n\n\
+         | Item | Part | Material | Qty | Unit Vol (mm³) | Unit Mass (g) | Total Mass (g) | Envelope (mm) |\n\
+         | :---: | :--- | :--- | :---: | :---: | :---: | :---: | :---: |\n"
+    );
+    for it in items {
+        out.push_str(&format!(
+            "| {} | `{}` | {} | {} | {:.1} | {:.2} | {:.2} | {:.2} × {:.2} × {:.2} |\n",
+            it.item_no,
+            it.part_name,
+            it.material,
+            it.quantity,
+            it.unit_volume_mm3,
+            it.unit_mass_g,
+            it.total_mass_g,
+            it.bbox_size_mm.x,
+            it.bbox_size_mm.y,
+            it.bbox_size_mm.z
+        ));
+    }
+    out.push_str(&format!(
+        "| **TOTAL** | **{} unique parts** | — | **{}** | **{:.1}** | — | **{:.2} g** | — |\n",
+        items.len(),
+        total_qty,
+        total_vol,
+        total_mass
+    ));
+    out
 }
 
 #[cfg(test)]

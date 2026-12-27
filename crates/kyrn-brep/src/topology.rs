@@ -1,4 +1,4 @@
-use kyrn_geom::{Curve3D, Surface};
+use kyrn_geom::{AnalyticSurfaceExtrema, Curve3D, Surface};
 use kyrn_math::predicates::{point_in_polygon_2d, polygon_area_2d};
 use kyrn_math::{angle_diff, BBox3, Transform, Vec2, Vec3, DIST_TOL};
 
@@ -739,42 +739,181 @@ impl BRep {
 
     pub fn edge_bbox(&self, edge_id: EdgeId) -> BBox3 {
         let e = &self.edges[edge_id.0];
-        let mut bb = BBox3::EMPTY;
-        for (_, p) in e.curve.sample_adaptive(e.t_start, e.t_end, 0.05, 0.25) {
-            bb.expand_point(p);
-        }
+        let mut bb = e.curve.bbox(e.t_start, e.t_end);
         bb.expand_point(self.vertices[e.start.0].point);
         bb.expand_point(self.vertices[e.end.0].point);
         bb
     }
 
+    /// Evaluate exact analytic interior extremum points of `face_id` along `dir` (within its
+    /// trimmed UV boundary `outer_uv`), exact to machine precision for `Cylinder`, `Cone`,
+    /// `Sphere`, and `Torus`.
+    fn collect_face_extrema_along_dir(
+        &self,
+        face_id: FaceId,
+        outer_uv: &[Vec2],
+        dir: Vec3,
+        out: &mut Vec<Vec3>,
+    ) {
+        let f = &self.faces[face_id.0];
+        if outer_uv.is_empty() || matches!(f.surface, Surface::Plane { .. }) {
+            return;
+        }
+        let mut min_u = f64::INFINITY;
+        let mut max_u = f64::NEG_INFINITY;
+        let mut min_v = f64::INFINITY;
+        let mut max_v = f64::NEG_INFINITY;
+        for &p in outer_uv {
+            min_u = min_u.min(p.x);
+            max_u = max_u.max(p.x);
+            min_v = min_v.min(p.y);
+            max_v = max_v.max(p.y);
+        }
+
+        let periodic_values = |base: f64, lo: f64, hi: f64, period: Option<f64>| -> Vec<f64> {
+            let mut vals = Vec::new();
+            if let Some(p) = period {
+                let k0 = ((lo - 1e-6 - base) / p).ceil() as i64;
+                let k1 = ((hi + 1e-6 - base) / p).floor() as i64;
+                for k in k0..=k1 {
+                    vals.push(base + (k as f64) * p);
+                }
+            } else if base >= lo - 1e-6 && base <= hi + 1e-6 {
+                vals.push(base.clamp(lo, hi));
+            }
+            vals
+        };
+
+        let intersect_const_u = |u_line: f64| -> Vec<f64> {
+            let mut vs = Vec::new();
+            let n = outer_uv.len();
+            for k in 0..n {
+                let a = outer_uv[k];
+                let b = outer_uv[(k + 1) % n];
+                let da = a.x - u_line;
+                let db = b.x - u_line;
+                if da.abs() <= 1e-7 {
+                    vs.push(a.y);
+                }
+                if (da < 0.0 && db > 0.0) || (da > 0.0 && db < 0.0) {
+                    let t = -da / (db - da);
+                    vs.push(a.y + t * (b.y - a.y));
+                }
+            }
+            vs.sort_by(|x, y| x.total_cmp(y));
+            vs
+        };
+
+        let intersect_const_v = |v_line: f64| -> Vec<f64> {
+            let mut us = Vec::new();
+            let n = outer_uv.len();
+            for k in 0..n {
+                let a = outer_uv[k];
+                let b = outer_uv[(k + 1) % n];
+                let da = a.y - v_line;
+                let db = b.y - v_line;
+                if da.abs() <= 1e-7 {
+                    us.push(a.x);
+                }
+                if (da < 0.0 && db > 0.0) || (da > 0.0 && db < 0.0) {
+                    let t = -da / (db - da);
+                    us.push(a.x + t * (b.x - a.x));
+                }
+            }
+            us.sort_by(|x, y| x.total_cmp(y));
+            us
+        };
+
+        match f.surface.analytic_extrema(dir) {
+            AnalyticSurfaceExtrema::BoundaryOnly => {}
+            AnalyticSurfaceExtrema::ConstantU(us) => {
+                let period_u = f.surface.is_u_periodic();
+                for u0 in us {
+                    for u in periodic_values(u0, min_u, max_u, period_u) {
+                        let vs = intersect_const_u(u);
+                        for &v in &vs {
+                            out.push(f.surface.point(u, v));
+                        }
+                        if vs.len() >= 2 {
+                            let vm = 0.5 * (vs[0] + vs[vs.len() - 1]);
+                            if point_in_polygon_2d(Vec2::new(u, vm), outer_uv, 1e-5) >= 0 {
+                                out.push(f.surface.point(u, vm));
+                            }
+                        } else {
+                            let vm = 0.5 * (min_v + max_v);
+                            if point_in_polygon_2d(Vec2::new(u, vm), outer_uv, 1e-5) >= 0 {
+                                out.push(f.surface.point(u, vm));
+                            }
+                        }
+                    }
+                }
+            }
+            AnalyticSurfaceExtrema::PointsAndConstV { points, const_v } => {
+                let period_u = f.surface.is_u_periodic();
+                let period_v = f.surface.is_v_periodic();
+                for (u0, v0) in points {
+                    let us = periodic_values(u0, min_u, max_u, period_u);
+                    let vs = periodic_values(v0, min_v, max_v, period_v);
+                    for &u in &us {
+                        for &v in &vs {
+                            if point_in_polygon_2d(Vec2::new(u, v), outer_uv, 1e-5) >= 0 {
+                                out.push(f.surface.point(u, v));
+                            }
+                        }
+                    }
+                }
+                for v0 in const_v {
+                    for v in periodic_values(v0, min_v, max_v, period_v) {
+                        let us = intersect_const_v(v);
+                        for &u in &us {
+                            out.push(f.surface.point(u, v));
+                        }
+                        if us.len() >= 2 {
+                            let um = 0.5 * (us[0] + us[us.len() - 1]);
+                            if point_in_polygon_2d(Vec2::new(um, v), outer_uv, 1e-5) >= 0 {
+                                out.push(f.surface.point(um, v));
+                            }
+                        }
+                    }
+                }
+            }
+            AnalyticSurfaceExtrema::General => {
+                for i in 1..6 {
+                    let u = min_u + (max_u - min_u) * (i as f64) / 6.0;
+                    for j in 1..6 {
+                        let v = min_v + (max_v - min_v) * (j as f64) / 6.0;
+                        if point_in_polygon_2d(Vec2::new(u, v), outer_uv, 1e-6) >= 0 {
+                            out.push(f.surface.point(u, v));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Return exact analytic interior extremum 3D points of `face_id` along an arbitrary
+    /// projection direction `dir` (used by 2D HLR drawings for exact orthographic/isometric bounds).
+    pub fn face_extrema_along_dir(&self, face_id: FaceId, dir: Vec3) -> Vec<Vec3> {
+        let mut pts = Vec::new();
+        let (outer_uv, _) = self.face_uv_polygons(face_id, 0.05, 0.25);
+        self.collect_face_extrema_along_dir(face_id, &outer_uv, dir, &mut pts);
+        pts
+    }
+
     pub fn face_bbox(&self, face_id: FaceId) -> BBox3 {
         let f = &self.faces[face_id.0];
-        let (outer_uv, _) = self.face_uv_polygons(face_id, 0.05, 0.25);
         let mut bb = BBox3::EMPTY;
         for oe in self.face_oriented_edges(face_id) {
             bb.expand_bbox(&self.edge_bbox(oe.edge));
         }
-        // Sample interior UV grid to capture spherical/cylindrical/toroidal bulges
-        if !outer_uv.is_empty() && !matches!(f.surface, Surface::Plane { .. }) {
-            let mut min_u = f64::INFINITY;
-            let mut max_u = f64::NEG_INFINITY;
-            let mut min_v = f64::INFINITY;
-            let mut max_v = f64::NEG_INFINITY;
-            for &p in &outer_uv {
-                min_u = min_u.min(p.x);
-                max_u = max_u.max(p.x);
-                min_v = min_v.min(p.y);
-                max_v = max_v.max(p.y);
+        if !matches!(f.surface, Surface::Plane { .. }) {
+            let (outer_uv, _) = self.face_uv_polygons(face_id, 0.05, 0.25);
+            let mut pts = Vec::new();
+            for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
+                self.collect_face_extrema_along_dir(face_id, &outer_uv, axis, &mut pts);
             }
-            for i in 1..4 {
-                let u = min_u + (max_u - min_u) * (i as f64) / 4.0;
-                for j in 1..4 {
-                    let v = min_v + (max_v - min_v) * (j as f64) / 4.0;
-                    if point_in_polygon_2d(Vec2::new(u, v), &outer_uv, 1e-6) >= 0 {
-                        bb.expand_point(f.surface.point(u, v));
-                    }
-                }
+            for p in pts {
+                bb.expand_point(p);
             }
         }
         bb

@@ -2,17 +2,24 @@ mod audit;
 mod json;
 #[cfg(feature = "mcp")]
 mod mcp;
+#[cfg(feature = "watch")]
+mod watch;
 
 use audit::run_engineering_audit;
 use kyrn_brep::{SolidId, TessellationConfig, TriMesh};
 use kyrn_dsl::eval_script;
+#[cfg(feature = "drawings")]
+use kyrn_io::{export_assembly_exploded_bom_svg, AssemblyBomRow, AssemblyDrawingPart};
 use kyrn_io::{
-    export_3mf, export_assembly_html_viewer, export_dxf, export_dxf_section, export_glb,
+    export_3mf, export_assembly_html_viewer_opts, export_dxf, export_dxf_section, export_glb,
     export_html_viewer, export_step, export_step_assembly_styled, export_stl_binary,
     export_svg_4view, export_svg_4view_section, import_step, validate_step, StepAssemblyPart,
-    StepSchema, ViewerPart,
+    StepSchema, ViewerOptions, ViewerPart,
 };
-use kyrn_ops::{density_g_cm3, material_step_rgb, Assembly, ClashStatus};
+use kyrn_ops::{
+    bom_items_to_csv, bom_items_to_json, bom_items_to_markdown, density_g_cm3, material_step_rgb,
+    single_part_bom, Assembly, ClashStatus,
+};
 use std::env;
 use std::fs;
 use std::path::Path;
@@ -27,12 +34,14 @@ fn print_help() {
                                   [--3mf out.3mf] [--glb out.glb] [--dxf out.dxf]\n\
                                   [--section-dxf out_sec.dxf] [--flat-dxf flat.dxf]\n\
                                   [--svg out.svg] [--section-svg out_sec.svg]\n\
+                                  [--bom out.json|csv|md] [--explode 0.6]\n\
                                   [--html viewer.html]\n\
                                   [--png out.png] [--quad out_quad.png]\n\
                                   [--material aluminum|steel|titanium|blue|brass]\n\
            kyrn eval  <file.kyrn> [--material aluminum|steel|titanium] [--min-wall 1.5] [--json]\n\
-           kyrn view  <file.kyrn> -o <viewer.html> [--material aluminum|steel|titanium|blue|brass]\n\
-           kyrn render <file.kyrn> -o <out.png> [--quad] [--width 800] [--height 600]\n\
+           kyrn view  <file.kyrn> -o <viewer.html> [--explode 0.6] [--material aluminum|...]\n\
+           kyrn watch <file.kyrn> [--port 4175] [--explode 0.0] [--material aluminum|...]\n\
+           kyrn render <file.kyrn> -o <out.png> [--quad] [--explode 0.6] [--width 800] [--height 600]\n\
                                   [--camera hero|rear|plan|front|top|right|bottom]\n\
                                   [--material aluminum|steel|titanium|blue|brass]\n\
            kyrn inspect <file.kyrn> [--step-audit]\n\
@@ -54,6 +63,7 @@ fn main() {
         "build" => cmd_build(&args[1..]),
         "eval" => cmd_eval(&args[1..]),
         "view" => cmd_view(&args[1..]),
+        "watch" => cmd_watch(&args[1..]),
         "render" => cmd_render(&args[1..]),
         "inspect" => cmd_inspect(&args[1..]),
         "sketch" => cmd_sketch(&args[1..]),
@@ -98,11 +108,13 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     let mut flat_dxf_out: Option<String> = None;
     let mut svg_out: Option<String> = None;
     let mut section_svg_out: Option<String> = None;
+    let mut bom_out: Option<String> = None;
     let mut html_out: Option<String> = None;
     let mut png_out: Option<String> = None;
     let mut quad_out: Option<String> = None;
     let mut schema = StepSchema::Ap242;
     let mut material = "aluminum".to_string();
+    let mut explode: f64 = 0.0;
 
     let mut i = 1;
     while i < args.len() {
@@ -145,6 +157,16 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
                 i += 1;
                 section_svg_out = args.get(i).cloned();
             }
+            "--bom" => {
+                i += 1;
+                bom_out = args.get(i).cloned();
+            }
+            "--explode" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    explode = v.parse().map_err(|_| "invalid --explode factor")?;
+                }
+            }
             "--html" => {
                 i += 1;
                 html_out = args.get(i).cloned();
@@ -170,7 +192,7 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
 
     if let Some(ref asm) = out.assembly {
         if let Some(ref p) = html_out {
-            write_assembly_viewer(asm, p)?;
+            write_assembly_viewer(asm, p, explode)?;
         }
         return finish_assembly_build(
             asm,
@@ -180,8 +202,11 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
             stl_out.as_deref(),
             tmf_out.as_deref(),
             glb_out.as_deref(),
+            svg_out.as_deref(),
+            bom_out.as_deref(),
             png_out.as_deref(),
             quad_out.as_deref(),
+            explode,
         );
     }
 
@@ -268,6 +293,12 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         fs::write(p, &s).map_err(|e| e.to_string())?;
         println!("  SSVG -> {p} ({} bytes, SECTION A-A)", s.len());
     }
+    if let Some(ref p) = bom_out {
+        let items = single_part_bom(&out.solid, &out.part_name, &material);
+        let text = format_bom_by_ext(p, &out.part_name, &items);
+        fs::write(p, &text).map_err(|e| e.to_string())?;
+        println!("  BOM  -> {p} ({} bytes, {} item)", text.len(), items.len());
+    }
     if let Some(ref p) = html_out {
         let html = export_html_viewer(
             &out.solid,
@@ -316,24 +347,50 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn write_assembly_viewer(asm: &Assembly, out_path: &str) -> Result<(), String> {
+fn format_bom_by_ext(path: &str, title: &str, items: &[kyrn_ops::BomItem]) -> String {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("json");
+    if ext.eq_ignore_ascii_case("csv") {
+        bom_items_to_csv(items)
+    } else if ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown") {
+        bom_items_to_markdown(title, items)
+    } else {
+        bom_items_to_json(title, items)
+    }
+}
+
+fn write_assembly_viewer(asm: &Assembly, out_path: &str, initial_explode: f64) -> Result<(), String> {
     let clashes = asm.check_clashes();
     let hard = clashes
         .iter()
         .filter(|c| c.status == ClashStatus::HardClash)
         .count();
     let clash_str = format!("{hard} hard clashes ({} pairs checked)", clashes.len());
+    let offsets = asm.explode_offsets(1.0);
     let vparts: Vec<ViewerPart<'_>> = asm
         .parts
         .iter()
-        .map(|pt| ViewerPart {
-            name: pt.name.as_str(),
-            material: pt.material.as_str(),
-            rgb: material_step_rgb(&pt.material),
-            brep: &pt.brep,
+        .enumerate()
+        .map(|(idx, pt)| {
+            let mp = pt.brep.mass_properties(Some(SolidId(0)));
+            ViewerPart {
+                name: pt.name.as_str(),
+                material: pt.material.as_str(),
+                rgb: material_step_rgb(&pt.material),
+                brep: &pt.brep,
+                explode_offset: offsets[idx],
+                mass_g: mp.volume * 0.001 * density_g_cm3(&pt.material),
+            }
         })
         .collect();
-    let html = export_assembly_html_viewer(&asm.name, &vparts, Some(&clash_str));
+    let opts = ViewerOptions {
+        initial_explode: initial_explode.clamp(0.0, 1.0),
+        live_studio: false,
+        rebuild_ms: None,
+    };
+    let html = export_assembly_html_viewer_opts(&asm.name, &vparts, Some(&clash_str), &opts);
     fs::write(out_path, &html).map_err(|e| e.to_string())?;
     println!(
         "  HTML -> {out_path} ({} bytes, {} bodies, offline WebGL B-Rep inspector)",
@@ -345,11 +402,12 @@ fn write_assembly_viewer(asm: &Assembly, out_path: &str) -> Result<(), String> {
 
 fn cmd_view(args: &[String]) -> Result<(), String> {
     if args.is_empty() {
-        return Err("Usage: kyrn view <file.kyrn> -o <viewer.html> [--material aluminum]".to_string());
+        return Err("Usage: kyrn view <file.kyrn> -o <viewer.html> [--explode 0.6] [--material aluminum]".to_string());
     }
     let src = load_script(&args[0])?;
     let mut out_path = "kyrn_viewer.html".to_string();
     let mut material = "aluminum".to_string();
+    let mut explode = 0.0_f64;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -363,13 +421,19 @@ fn cmd_view(args: &[String]) -> Result<(), String> {
                     material = m.clone();
                 }
             }
+            "--explode" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    explode = v.parse().map_err(|_| "invalid --explode factor")?;
+                }
+            }
             other => return Err(format!("Unknown view flag '{other}'")),
         }
         i += 1;
     }
     let out = eval_script(&src)?;
     if let Some(ref asm) = out.assembly {
-        return write_assembly_viewer(asm, &out_path);
+        return write_assembly_viewer(asm, &out_path, explode);
     }
     let html = export_html_viewer(
         &out.solid,
@@ -383,6 +447,52 @@ fn cmd_view(args: &[String]) -> Result<(), String> {
         html.len()
     );
     Ok(())
+}
+
+fn cmd_watch(args: &[String]) -> Result<(), String> {
+    #[cfg(not(feature = "watch"))]
+    {
+        let _ = args;
+        Err("kyrn was compiled in lite mode without --features watch".to_string())
+    }
+    #[cfg(feature = "watch")]
+    {
+        if args.is_empty() {
+            return Err("Usage: kyrn watch <file.kyrn> [--port 4175] [--explode 0.0] [--material aluminum]".to_string());
+        }
+        let path = Path::new(&args[0]);
+        let mut port = 4175u16;
+        let mut material = "aluminum".to_string();
+        let mut explode = 0.0_f64;
+        let mut i = 1;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--port" | "-p" => {
+                    i += 1;
+                    port = args
+                        .get(i)
+                        .ok_or("Missing --port value")?
+                        .parse()
+                        .map_err(|_| "Invalid --port number")?;
+                }
+                "--material" => {
+                    i += 1;
+                    if let Some(m) = args.get(i) {
+                        material = m.clone();
+                    }
+                }
+                "--explode" => {
+                    i += 1;
+                    if let Some(v) = args.get(i) {
+                        explode = v.parse().map_err(|_| "Invalid --explode factor")?;
+                    }
+                }
+                other => return Err(format!("Unknown watch flag '{other}'")),
+            }
+            i += 1;
+        }
+        watch::run_watch_cli(path, port, &material, explode)
+    }
 }
 
 fn cmd_eval(args: &[String]) -> Result<(), String> {
@@ -442,6 +552,7 @@ fn cmd_render(args: &[String]) -> Result<(), String> {
         let src = load_script(&args[0])?;
         let mut out_path = "render.png".to_string();
         let mut quad = false;
+        let mut explode = 0.0_f64;
         let mut width = 800u32;
         let mut height = 600u32;
         let mut camera = kyrn_render::CameraPreset::HeroIso;
@@ -455,6 +566,12 @@ fn cmd_render(args: &[String]) -> Result<(), String> {
                     out_path = args.get(i).cloned().ok_or("Missing -o path")?;
                 }
                 "--quad" => quad = true,
+                "--explode" => {
+                    i += 1;
+                    if let Some(v) = args.get(i) {
+                        explode = v.parse().map_err(|_| "Invalid --explode factor")?;
+                    }
+                }
                 "--width" => {
                     i += 1;
                     width = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(800);
@@ -485,13 +602,23 @@ fn cmd_render(args: &[String]) -> Result<(), String> {
         }
         let out = eval_script(&src)?;
         let img = if let Some(ref asm) = out.assembly {
-            let render_parts: Vec<(&str, &kyrn_brep::BRep, kyrn_render::MaterialPreset)> = asm
+            let view_asm = if explode.abs() > 1e-6 {
+                asm.exploded(explode)
+            } else {
+                asm.clone()
+            };
+            let title = if explode.abs() > 1e-6 {
+                format!("{} (EXPLODED {:.1}x)", asm.name, explode)
+            } else {
+                asm.name.clone()
+            };
+            let render_parts: Vec<(&str, &kyrn_brep::BRep, kyrn_render::MaterialPreset)> = view_asm
                 .parts
                 .iter()
                 .map(|p| (p.name.as_str(), &p.brep, parse_material(&p.material)))
                 .collect();
             if quad {
-                kyrn_render::render_assembly_quad_sheet(&render_parts, &asm.name)
+                kyrn_render::render_assembly_quad_sheet(&render_parts, &title)
             } else {
                 kyrn_render::render_assembly_view(
                     &render_parts,
@@ -499,7 +626,7 @@ fn cmd_render(args: &[String]) -> Result<(), String> {
                     height,
                     camera,
                     None,
-                    Some(&asm.name),
+                    Some(&title),
                 )
             }
         } else if quad {
@@ -704,14 +831,22 @@ fn finish_assembly_build(
     stl_out: Option<&str>,
     tmf_out: Option<&str>,
     glb_out: Option<&str>,
+    svg_out: Option<&str>,
+    bom_out: Option<&str>,
     png_out: Option<&str>,
     quad_out: Option<&str>,
+    explode: f64,
 ) -> Result<(), String> {
     let (total_vol, total_mass, _com) = asm.mass_summary();
     let all_valid = asm
         .parts
         .iter()
         .all(|p| p.brep.validate(Some(SolidId(0))).valid);
+    let view_asm = if explode.abs() > 1e-6 {
+        asm.exploded(explode)
+    } else {
+        asm.clone()
+    };
     println!(
         "Built assembly '{}' ({} bodies) in {:.1} ms | vol={:.2} mm3 | mass={:.2} g | {}",
         asm.name,
@@ -725,6 +860,19 @@ fn finish_assembly_build(
             "CHECK TOPOLOGY"
         }
     );
+
+    if let Some(p) = bom_out {
+        let items = asm.bom();
+        let text = format_bom_by_ext(p, &asm.name, &items);
+        fs::write(p, &text).map_err(|e| e.to_string())?;
+        println!(
+            "  BOM  -> {p} ({} bytes, {} unique items / {} instances, {:.2} g)",
+            text.len(),
+            items.len(),
+            asm.parts.len(),
+            total_mass
+        );
+    }
 
     if let Some(p) = step_out {
         let styled_parts: Vec<StepAssemblyPart<'_>> = asm
@@ -752,8 +900,60 @@ fn finish_assembly_build(
         );
     }
 
+    #[cfg(feature = "drawings")]
+    if let Some(p) = svg_out {
+        let clashes = asm.check_clashes();
+        let hard = clashes
+            .iter()
+            .filter(|c| c.status == ClashStatus::HardClash)
+            .count();
+        let clash_lbl = format!("{hard} HARD CLASHES ({} PAIRS)", clashes.len());
+        let offsets = asm.explode_offsets(explode);
+        let bom = asm.bom();
+        let item_nos = asm.part_bom_item_numbers();
+        let dparts: Vec<AssemblyDrawingPart<'_>> = view_asm
+            .parts
+            .iter()
+            .enumerate()
+            .map(|(idx, pt)| AssemblyDrawingPart {
+                name: pt.name.as_str(),
+                item_no: item_nos[idx],
+                material: pt.material.as_str(),
+                rgb: material_step_rgb(&pt.material),
+                brep: &pt.brep,
+                explode_offset: offsets[idx],
+            })
+            .collect();
+        let drows: Vec<AssemblyBomRow<'_>> = bom
+            .iter()
+            .map(|b| AssemblyBomRow {
+                item_no: b.item_no,
+                part_name: b.part_name.as_str(),
+                material: b.material.as_str(),
+                quantity: b.quantity,
+                unit_mass_g: b.unit_mass_g,
+                total_mass_g: b.total_mass_g,
+                total_volume_mm3: b.total_volume_mm3,
+                bbox_size_mm: b.bbox_size_mm,
+                rgb: b.rgb,
+            })
+            .collect();
+        let s = export_assembly_exploded_bom_svg(&asm.name, &dparts, &drows, explode, &clash_lbl);
+        fs::write(p, &s).map_err(|e| e.to_string())?;
+        println!(
+            "  SVG  -> {p} ({} bytes, exploded={:.2}x, {} BOM items with ISO 6433 balloons)",
+            s.len(),
+            explode,
+            bom.len()
+        );
+    }
+    #[cfg(not(feature = "drawings"))]
+    if svg_out.is_some() {
+        return Err("kyrn was compiled in lite mode without --features drawings".to_string());
+    }
+
     if stl_out.is_some() || tmf_out.is_some() || glb_out.is_some() {
-        let mesh = merge_assembly_meshes(asm, TessellationConfig::fine());
+        let mesh = merge_assembly_meshes(&view_asm, TessellationConfig::fine());
         if let Some(p) = stl_out {
             let bytes = export_stl_binary(&mesh, &asm.name);
             fs::write(p, &bytes).map_err(|e| e.to_string())?;
@@ -773,7 +973,12 @@ fn finish_assembly_build(
 
     #[cfg(feature = "render")]
     {
-        let render_parts: Vec<(&str, &kyrn_brep::BRep, kyrn_render::MaterialPreset)> = asm
+        let title = if explode.abs() > 1e-6 {
+            format!("{} (EXPLODED {:.1}x)", asm.name, explode)
+        } else {
+            asm.name.clone()
+        };
+        let render_parts: Vec<(&str, &kyrn_brep::BRep, kyrn_render::MaterialPreset)> = view_asm
             .parts
             .iter()
             .map(|p| (p.name.as_str(), &p.brep, parse_material(&p.material)))
@@ -785,14 +990,14 @@ fn finish_assembly_build(
                 600,
                 kyrn_render::CameraPreset::HeroIso,
                 None,
-                Some(&asm.name),
+                Some(&title),
             );
             let bytes = img.to_png_bytes();
             fs::write(p, &bytes).map_err(|e| e.to_string())?;
             println!("  PNG  -> {p} ({}x{}, {} bytes)", img.width, img.height, bytes.len());
         }
         if let Some(p) = quad_out {
-            let img = kyrn_render::render_assembly_quad_sheet(&render_parts, &asm.name);
+            let img = kyrn_render::render_assembly_quad_sheet(&render_parts, &title);
             let bytes = img.to_png_bytes();
             fs::write(p, &bytes).map_err(|e| e.to_string())?;
             println!("  QUAD -> {p} ({}x{}, {} bytes)", img.width, img.height, bytes.len());
