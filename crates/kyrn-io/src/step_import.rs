@@ -9,7 +9,7 @@
 
 use kyrn_brep::{heal_brep, BRep, EdgeId, FaceId, FeatureTag, OrientedEdge as OE, SolidId, VertexId};
 use kyrn_geom::{Curve3D, NurbsCurve, NurbsSurface, Surface};
-use kyrn_math::{Frame3, Vec3};
+use kyrn_math::{Frame3, Transform, Vec3};
 use std::collections::HashMap;
 use std::f64::consts::TAU;
 
@@ -99,36 +99,101 @@ pub fn import_step(content: &str) -> Result<BRep, String> {
         return Err("No MANIFOLD_SOLID_BREP / BREP_WITH_VOIDS entity found in STEP data".to_string());
     }
 
-    for msb_id in msb_ids {
-        let (name, args) = loader.get_simple(msb_id)?;
-        let solid_name = args
-            .first()
-            .and_then(|v| v.as_str().ok())
-            .unwrap_or("step_solid")
-            .to_string();
-        let shell_id = args
-            .get(1)
-            .ok_or("Solid missing outer shell ref")?
-            .as_ref()?;
-        let faces = loader.load_closed_shell(shell_id)?;
-        let sh = loader.brep.add_shell(faces, true);
-        let sid = loader.brep.add_solid(sh, solid_name);
-        if name == "BREP_WITH_VOIDS" {
-            if let Some(void_list) = args.get(2).and_then(|v| v.as_list().ok()) {
-                for vr in void_list {
-                    let ocs_id = vr.as_ref()?;
-                    let (ocs_name, ocs_args) = loader.get_simple(ocs_id)?;
-                    let inner_cs_id = if ocs_name == "ORIENTED_CLOSED_SHELL" {
-                        ocs_args.get(2).ok_or("ORIENTED_CLOSED_SHELL missing ref")?.as_ref()?
-                    } else {
-                        ocs_id
-                    };
-                    let ifaces = loader.load_closed_shell(inner_cs_id)?;
-                    let ish = loader.brep.add_shell(ifaces, true);
-                    loader.brep.solids[sid.0].inner_shells.push(ish);
+    // Collect NAUO shared-prototype occurrences: child_abrep_id -> Vec<(occ_name, from_ax, to_ax)>
+    let mut abrep_solids: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (&id, ent) in &entities {
+        if let StepEntity::Simple { name, args } = ent {
+            if name == "ADVANCED_BREP_SHAPE_REPRESENTATION" || name == "SHAPE_REPRESENTATION" {
+                if let Some(items) = args.get(1).and_then(|v| v.as_list().ok()) {
+                    let mut sols = Vec::new();
+                    for item in items {
+                        if let Ok(r) = item.as_ref() {
+                            if msb_ids.contains(&r) {
+                                sols.push(r);
+                            }
+                        }
+                    }
+                    if !sols.is_empty() {
+                        abrep_solids.insert(id, sols);
+                    }
                 }
             }
         }
+    }
+
+    let mut nauo_occurrences: Vec<(usize, String, Frame3, Frame3)> = Vec::new();
+    let mut instanced_proto_msbs: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut cdsr_ids: Vec<usize> = entities
+        .iter()
+        .filter_map(|(&id, ent)| match ent {
+            StepEntity::Simple { name, .. } if name == "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION" => {
+                Some(id)
+            }
+            _ => None,
+        })
+        .collect();
+    cdsr_ids.sort_unstable();
+
+    for cdsr_id in cdsr_ids {
+        if let Ok((_, args)) = loader.get_simple(cdsr_id) {
+            let Ok(rr_id) = args.first().ok_or("").and_then(|v| v.as_ref().map_err(|_| "")) else {
+                continue;
+            };
+            let occ_name = args
+                .get(1)
+                .and_then(|v| v.as_ref().ok())
+                .and_then(|pds_id| loader.get_simple(pds_id).ok())
+                .and_then(|(_, pa)| pa.get(2).and_then(|v| v.as_ref().ok()))
+                .and_then(|nauo_id| loader.get_simple(nauo_id).ok())
+                .and_then(|(_, na)| na.get(1).and_then(|v| v.as_str().ok()))
+                .unwrap_or("instance")
+                .to_string();
+
+            if let Ok(StepEntity::Complex(parts)) = loader.get_entity(rr_id) {
+                let mut child_rep_id = None;
+                let mut idt_id = None;
+                for (pname, pargs) in parts {
+                    if pname == "REPRESENTATION_RELATIONSHIP" {
+                        child_rep_id = pargs.get(2).and_then(|v| v.as_ref().ok());
+                    } else if pname == "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION" {
+                        idt_id = pargs.first().and_then(|v| v.as_ref().ok());
+                    }
+                }
+                if let (Some(crep), Some(iid)) = (child_rep_id, idt_id) {
+                    if let (Some(sols), Ok((_, iargs))) =
+                        (abrep_solids.get(&crep), loader.get_simple(iid))
+                    {
+                        let from_ax = iargs
+                            .get(2)
+                            .and_then(|v| v.as_ref().ok())
+                            .and_then(|r| loader.load_axis2(r).ok())
+                            .unwrap_or(Frame3::WORLD);
+                        let to_ax = iargs
+                            .get(3)
+                            .and_then(|v| v.as_ref().ok())
+                            .and_then(|r| loader.load_axis2(r).ok())
+                            .unwrap_or(Frame3::WORLD);
+                        for &msb_id in sols {
+                            instanced_proto_msbs.insert(msb_id);
+                            nauo_occurrences.push((msb_id, occ_name.clone(), from_ax, to_ax));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Load all direct (non-prototype-only) solids first
+    for &msb_id in &msb_ids {
+        if instanced_proto_msbs.contains(&msb_id) {
+            continue;
+        }
+        loader.load_solid_entity(msb_id, None, None)?;
+    }
+    // Instantiate every NAUO occurrence at its exact world placement transform!
+    for (msb_id, occ_name, from_ax, to_ax) in nauo_occurrences {
+        let xf = Transform::from_frame_to_frame(&from_ax, &to_ax);
+        loader.load_solid_entity(msb_id, Some(occ_name), Some(&xf))?;
     }
 
     // Auto-heal external STEP files that emit unshared duplicate vertices/edges or flipped shells!
@@ -168,6 +233,121 @@ impl<'a> StepLoader<'a> {
         match self.get_entity(id)? {
             StepEntity::Simple { name, args } => Ok((name.as_str(), args.as_slice())),
             StepEntity::Complex(_) => Err(format!("Expected simple entity at #{id}, found complex")),
+        }
+    }
+
+    fn load_solid_entity(
+        &mut self,
+        msb_id: usize,
+        override_name: Option<String>,
+        xf: Option<&Transform>,
+    ) -> Result<(), String> {
+        let (name, args) = self.get_simple(msb_id)?;
+        let solid_name = override_name.unwrap_or_else(|| {
+            args.first()
+                .and_then(|v| v.as_str().ok())
+                .unwrap_or("step_solid")
+                .to_string()
+        });
+        let shell_id = args
+            .get(1)
+            .ok_or("Solid missing outer shell ref")?
+            .as_ref()?;
+
+        if let Some(t) = xf {
+            // Load into an isolated temp BRep, transform rigidly to world placement, then append!
+            let mut tmp = StepLoader {
+                entities: self.entities,
+                brep: BRep::new(),
+                vert_cache: HashMap::new(),
+                edge_cache: HashMap::new(),
+            };
+            tmp.load_solid_entity(msb_id, Some(solid_name), None)?;
+            let placed = tmp.brep.transformed(t);
+            self.append_brep(&placed);
+            return Ok(());
+        }
+
+        let faces = self.load_closed_shell(shell_id)?;
+        let sh = self.brep.add_shell(faces, true);
+        let sid = self.brep.add_solid(sh, solid_name);
+        if name == "BREP_WITH_VOIDS" {
+            if let Some(void_list) = args.get(2).and_then(|v| v.as_list().ok()) {
+                for vr in void_list {
+                    let ocs_id = vr.as_ref()?;
+                    let (ocs_name, ocs_args) = self.get_simple(ocs_id)?;
+                    let inner_cs_id = if ocs_name == "ORIENTED_CLOSED_SHELL" {
+                        ocs_args
+                            .get(2)
+                            .ok_or("ORIENTED_CLOSED_SHELL missing ref")?
+                            .as_ref()?
+                    } else {
+                        ocs_id
+                    };
+                    let ifaces = self.load_closed_shell(inner_cs_id)?;
+                    let ish = self.brep.add_shell(ifaces, true);
+                    self.brep.solids[sid.0].inner_shells.push(ish);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn append_brep(&mut self, src: &BRep) {
+        let v_off = self.brep.vertices.len();
+        let e_off = self.brep.edges.len();
+        let l_off = self.brep.loops.len();
+        let f_off = self.brep.faces.len();
+        let sh_off = self.brep.shells.len();
+
+        for v in &src.vertices {
+            self.brep.add_vertex(v.point);
+        }
+        for e in &src.edges {
+            self.brep.add_edge(
+                VertexId(e.start.0 + v_off),
+                VertexId(e.end.0 + v_off),
+                e.curve.clone(),
+                e.t_start,
+                e.t_end,
+            );
+        }
+        for lp in &src.loops {
+            let oes: Vec<OE> = lp
+                .edges
+                .iter()
+                .map(|oe| OE::new(EdgeId(oe.edge.0 + e_off), oe.forward))
+                .collect();
+            self.brep.add_loop(oes, lp.is_outer);
+        }
+        for f in &src.faces {
+            let ol = kyrn_brep::LoopId(f.outer_loop.0 + l_off);
+            let ils: Vec<kyrn_brep::LoopId> = f
+                .inner_loops
+                .iter()
+                .map(|il| kyrn_brep::LoopId(il.0 + l_off))
+                .collect();
+            self.brep.add_face(
+                f.surface.clone(),
+                ol,
+                ils,
+                f.same_sense,
+                f.feature.clone(),
+            );
+        }
+        for sh in &src.shells {
+            let fs: Vec<FaceId> = sh.faces.iter().map(|fid| FaceId(fid.0 + f_off)).collect();
+            self.brep.add_shell(fs, sh.closed);
+        }
+        for s in &src.solids {
+            let sid = self
+                .brep
+                .add_solid(kyrn_brep::ShellId(s.outer_shell.0 + sh_off), s.name.clone());
+            for ish in &s.inner_shells {
+                self.brep.solids[sid.0]
+                    .inner_shells
+                    .push(kyrn_brep::ShellId(ish.0 + sh_off));
+            }
         }
     }
 

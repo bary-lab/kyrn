@@ -14,7 +14,9 @@ pub mod select;
 pub mod ssi;
 pub mod sweep_loft;
 
-pub use assembly::{density_g_cm3, Assembly, AssemblyPart, ClashReport, ClashStatus};
+pub use assembly::{
+    density_g_cm3, material_step_rgb, Assembly, AssemblyPart, ClashReport, ClashStatus,
+};
 pub use boolean::{boolean_op, intersect, subtract, union, BoolOp};
 pub use draft_helix::{
     draft_solid, make_helical_gear, make_helical_spring, make_internal_ring_gear,

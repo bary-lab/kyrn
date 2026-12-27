@@ -4,7 +4,11 @@
 
 use kyrn_brep::SolidId;
 use kyrn_dsl::eval_script;
-use kyrn_io::{export_step, export_step_assembly, import_step, validate_step, StepSchema};
+use kyrn_io::{
+    export_step, export_step_assembly, export_step_assembly_styled, import_step, validate_step,
+    StepAssemblyPart, StepSchema,
+};
+use kyrn_ops::material_step_rgb;
 use std::fs;
 use std::path::Path;
 
@@ -221,4 +225,91 @@ fn test_industrial_assemblies_6_and_7_zero_clash_and_step_roundtrip() {
             assert!(err < 1e-4, "{rel} body {} STEP vol err {err:.2e}", part.name);
         }
     }
+}
+
+#[test]
+fn test_nauo_colored_step_assembly_instance_sharing_and_3d_mate_roundtrip() {
+    // 3D mate-solved 5-body epicyclic planetary assembly (Sun + 3x identical shared-prototype Planets + Ring)!
+    // NAUO instance sharing must emit planet prototype ONCE (5 bodies -> 3 MANIFOLD_SOLID_BREPs + 3 NAUOs)
+    // with COLOUR_RGB / STYLED_ITEM, and round-trip back through `import_step` into all 5 exact bodies!
+    let src = r#"
+        let m = 1.6mm
+        let sun = involute_gear(m=m, z=12) | extrude(h=10mm)
+        let planet = involute_gear(m=m, z=9) | extrude(h=10mm)
+        let ring = internal_ring_gear(m=m, z=30, outer_d=60mm, h=10mm)
+
+        assembly epicyclic_nauo_demo {
+            instance(sun,    name="sun_gear",  material="titanium")
+            instance(ring,   name="ring_gear", material="steel")
+            instance(planet, name="planet_1",  material="brass")
+            instance(planet, name="planet_2",  material="brass")
+            instance(planet, name="planet_3",  material="brass")
+            mate_gear_mesh(part="planet_1", target="sun_gear", m=m, z1=9, z2=12, angle=0deg)
+            mate_gear_mesh(part="planet_2", target="sun_gear", m=m, z1=9, z2=12, angle=120deg)
+            mate_gear_mesh(part="planet_3", target="sun_gear", m=m, z1=9, z2=12, angle=240deg)
+        }
+    "#;
+    let out = eval_script(src).expect("eval epicyclic mate assembly");
+    let asm = out.assembly.expect("expected Assembly");
+    assert_eq!(asm.parts.len(), 5);
+    assert!(
+        !asm.has_hard_clash(),
+        "3D mate-solved epicyclic sun+3x planet+ring must have ZERO hard clashes: {:?}",
+        asm.check_clashes()
+    );
+
+    let styled: Vec<StepAssemblyPart<'_>> = asm
+        .parts
+        .iter()
+        .map(|p| StepAssemblyPart {
+            name: p.name.as_str(),
+            brep: &p.brep,
+            rgb: material_step_rgb(&p.material),
+            proto_key: p.proto_key.as_deref(),
+            proto_brep: p.proto_brep.as_ref(),
+            placement: p.placement,
+        })
+        .collect();
+    let step_nauo = export_step_assembly_styled(&styled, &asm.name, StepSchema::Ap242);
+    let plain_refs: Vec<(&str, &kyrn_brep::BRep)> = asm
+        .parts
+        .iter()
+        .map(|p| (p.name.as_str(), &p.brep))
+        .collect();
+    let step_plain = export_step_assembly(&plain_refs, &asm.name, StepSchema::Ap242);
+
+    assert!(step_nauo.contains("NEXT_ASSEMBLY_USAGE_OCCURRENCE("));
+    assert!(step_nauo.contains("ITEM_DEFINED_TRANSFORMATION("));
+    assert!(step_nauo.contains("COLOUR_RGB("));
+    assert!(step_nauo.contains("STYLED_ITEM("));
+    assert!(
+        step_nauo.len() < step_plain.len() * 85 / 100,
+        "NAUO instancing must meaningfully shrink STEP size: nauo={} vs plain={}",
+        step_nauo.len(),
+        step_plain.len()
+    );
+
+    let audit = validate_step(&step_nauo);
+    assert!(audit.valid_iso_10303_21, "NAUO STEP invalid: {:?}", audit.issues);
+    assert_eq!(audit.faceted_breps, 0);
+    // 2 unique solids (sun, ring) + 1 shared prototype (planet) = 3 MANIFOLD_SOLID_BREP!
+    assert_eq!(audit.manifold_solid_breps, 3);
+
+    // Import back via `import_step`: must expand all 3 NAUO occurrences -> 5 valid world-space bodies!
+    let imp = import_step(&step_nauo).expect("import NAUO STEP failed");
+    assert_eq!(imp.solids.len(), 5, "Expected 5 expanded bodies from NAUO STEP");
+    let orig_total_vol: f64 = asm
+        .parts
+        .iter()
+        .map(|p| p.brep.mass_properties(Some(SolidId(0))).volume)
+        .sum();
+    let imp_total_vol: f64 = (0..imp.solids.len())
+        .map(|i| {
+            let sid = SolidId(i);
+            assert!(imp.validate(Some(sid)).valid, "NAUO imported solid #{i} invalid");
+            imp.mass_properties(Some(sid)).volume
+        })
+        .sum();
+    let err = (imp_total_vol - orig_total_vol).abs() / orig_total_vol;
+    assert!(err < 1e-4, "NAUO STEP total volume roundtrip err {err:.2e}");
 }

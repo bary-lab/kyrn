@@ -683,18 +683,27 @@ impl Env {
                 Ok(Value::Solid(s))
             }
             "instance" | "add_part" => {
-                let mut solid = pos
+                let proto_solid = pos
                     .first()
                     .or_else(|| kw.get("part"))
                     .ok_or("instance() requires a solid part argument")?
                     .as_solid()?
                     .clone();
-                if let Some(rot_ang) = kw.get("rotate_z").and_then(|v| v.as_num().ok()) {
-                    solid = solid.transformed(&Transform::rotate_axis(Vec3::ZERO, Vec3::Z, rot_ang));
-                }
-                if let Some(at) = kw.get("at").and_then(|v| v.as_vec3().ok()) {
-                    solid = solid.transformed(&Transform::translate(at));
-                }
+                // Extract variable identifier name when passed directly (enables automatic STEP NAUO instancing!)
+                let proto_var_name = call.args.first().and_then(|a| {
+                    let ok_key = a.name.is_none() || a.name.as_deref() == Some("part");
+                    if ok_key {
+                        if let Expr::Ident(s) = &a.value {
+                            return Some(s.clone());
+                        }
+                    }
+                    None
+                });
+                let rot_ang = kw.get("rotate_z").and_then(|v| v.as_num().ok()).unwrap_or(0.0);
+                let at = kw
+                    .get("at")
+                    .and_then(|v| v.as_vec3().ok())
+                    .unwrap_or(Vec3::ZERO);
                 let inst_name = kw
                     .get("name")
                     .and_then(|v| v.as_str().ok())
@@ -705,10 +714,110 @@ impl Env {
                     .and_then(|v| v.as_str().ok())
                     .unwrap_or("aluminum")
                     .to_string();
-                if let Some(ref mut asm) = self.assembly {
-                    asm.add_part(inst_name, solid.clone(), material);
+                let mut placed = proto_solid.clone();
+                if rot_ang.abs() > 1e-12 {
+                    placed = placed.transformed(&Transform::rotate_axis(Vec3::ZERO, Vec3::Z, rot_ang));
                 }
-                Ok(Value::Solid(solid))
+                if at.norm_sq() > 1e-18 {
+                    placed = placed.transformed(&Transform::translate(at));
+                }
+                if let Some(ref mut asm) = self.assembly {
+                    if let Some(pk) = proto_var_name {
+                        asm.add_instanced_part(inst_name, pk, proto_solid, material, rot_ang, at);
+                    } else {
+                        asm.add_part(inst_name, placed.clone(), material);
+                    }
+                }
+                Ok(Value::Solid(placed))
+            }
+            "mate_coaxial" => {
+                let part = kw
+                    .get("part")
+                    .or_else(|| pos.first())
+                    .ok_or("mate_coaxial requires part")?
+                    .as_str()?
+                    .to_string();
+                let target = kw
+                    .get("target")
+                    .or_else(|| pos.get(1))
+                    .ok_or("mate_coaxial requires target")?
+                    .as_str()?
+                    .to_string();
+                if let Some(ref mut asm) = self.assembly {
+                    asm.mate_coaxial(&part, &target)?;
+                }
+                Ok(Value::Bool(true))
+            }
+            "mate_flush" => {
+                let part = kw
+                    .get("part")
+                    .or_else(|| pos.first())
+                    .ok_or("mate_flush requires part")?
+                    .as_str()?
+                    .to_string();
+                let target = kw
+                    .get("target")
+                    .or_else(|| pos.get(1))
+                    .ok_or("mate_flush requires target")?
+                    .as_str()?
+                    .to_string();
+                let p_face = kw
+                    .get("face")
+                    .and_then(|v| v.as_str().ok())
+                    .unwrap_or("bottom")
+                    .to_string();
+                let t_face = kw
+                    .get("target_face")
+                    .and_then(|v| v.as_str().ok())
+                    .unwrap_or("top")
+                    .to_string();
+                let offset = kw
+                    .get("offset")
+                    .and_then(|v| v.as_num().ok())
+                    .unwrap_or(0.0);
+                if let Some(ref mut asm) = self.assembly {
+                    asm.mate_flush(&part, &target, &p_face, &t_face, offset)?;
+                }
+                Ok(Value::Bool(true))
+            }
+            "mate_gear_mesh" => {
+                let part = kw
+                    .get("part")
+                    .or_else(|| pos.first())
+                    .ok_or("mate_gear_mesh requires part")?
+                    .as_str()?
+                    .to_string();
+                let target = kw
+                    .get("target")
+                    .or_else(|| pos.get(1))
+                    .ok_or("mate_gear_mesh requires target")?
+                    .as_str()?
+                    .to_string();
+                let m = kw
+                    .get("m")
+                    .or_else(|| kw.get("module"))
+                    .and_then(|v| v.as_num().ok())
+                    .ok_or("mate_gear_mesh requires m=<module>")?;
+                let z_part = kw
+                    .get("z_part")
+                    .or_else(|| kw.get("z1"))
+                    .and_then(|v| v.as_num().ok())
+                    .ok_or("mate_gear_mesh requires z_part (or z1)")?
+                    .round() as usize;
+                let z_target = kw
+                    .get("z_target")
+                    .or_else(|| kw.get("z2"))
+                    .and_then(|v| v.as_num().ok())
+                    .ok_or("mate_gear_mesh requires z_target (or z2)")?
+                    .round() as usize;
+                let angle = kw
+                    .get("angle")
+                    .and_then(|v| v.as_num().ok())
+                    .unwrap_or(0.0);
+                if let Some(ref mut asm) = self.assembly {
+                    asm.mate_gear_mesh(&part, &target, m, z_part, z_target, angle)?;
+                }
+                Ok(Value::Bool(true))
             }
             "intersect" => {
                 let a = pos[0].as_solid()?;

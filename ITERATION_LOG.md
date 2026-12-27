@@ -377,3 +377,15 @@ Tracking every autonomous local milestone (`v0.1.0` → `v1.0.0` → `v2.0.0` �
     - `make_iso_metric_thread`: Monolithic watertight `G=0` ISO 68-1 60° metric solid screw threads (exact $H = \frac{\sqrt{3}}{2}P$, flat `P/8` crest & root, zero self-intersections).
   - `kyrn-dsl/src/eval.rs`: Exposed `internal_ring_gear(...)`, `helical_gear(...)`, and `iso_thread(...)`.
 - **Checks:** `RUSTFLAGS="-D warnings" cargo test -p kyrn-sketch -p kyrn-ops --lib -p kyrn-dsl --release` — all passed, zero warnings.
+
+
+## v3.8.0 — 3D Mechanical Assembly Mate Solver (`coaxial`/`flush`/`gear_mesh`), Actionable Clash Hints & NAUO Colored STEP AP242 (`kyrn-math`, `kyrn-ops`, `kyrn-io`, `kyrn-dsl`, `kyrn-cli`)
+- **Deliverables:**
+  - `kyrn-ops/src/assembly.rs`:
+    - Implemented declarative 3D Assembly Mate Constraint Solver: `mate_coaxial`, `mate_flush`, and `mate_gear_mesh` (universal closed-form tooth-to-valley meshing phase formula $\theta_p = \alpha + \pi + (z_t \alpha_{\text{rel}} - \pi)/z_p$, verified on arbitrary `37°` prime-tooth `z=11/12` gear pairs AND 5-body epicyclic Sun+3×Planet+Ring trains with 0 clashes!).
+    - Upgraded `ClashReport` with exact interference `clash_centroid` and actionable geometric separation `suggestion` hints for AI agent self-repair loops.
+  - `kyrn-io/src/step.rs` & `step_import.rs`:
+    - Added `export_step_assembly_styled`: emits ISO-10303-46 metallic colors (`COLOUR_RGB`, `STYLED_ITEM`, `MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION`) AND genuine ISO-10303-44 `NEXT_ASSEMBLY_USAGE_OCCURRENCE` (NAUO) + `ITEM_DEFINED_TRANSFORMATION` + `CONTEXT_DEPENDENT_SHAPE_REPRESENTATION` shared-prototype instancing (writing repeated identical parts ONCE and cutting STEP size by >15–40%).
+    - Upgraded `import_step` to resolve NAUO `CONTEXT_DEPENDENT_SHAPE_REPRESENTATION` occurrences via `Transform::from_frame_to_frame` back into full world-space multi-body B-Reps.
+  - `kyrn-dsl/src/eval.rs` & `kyrn-cli/src/main.rs`: Exposed `mate_coaxial`, `mate_flush`, `mate_gear_mesh`, automatic prototype tracking on `instance(var, ...)`, and styled NAUO STEP export in CLI `build` / `eval`.
+- **Checks:** `RUSTFLAGS="-D warnings" cargo test --workspace --release` — all 67 tests passed, zero warnings.

@@ -7,10 +7,10 @@ use audit::run_engineering_audit;
 use kyrn_brep::{SolidId, TessellationConfig, TriMesh};
 use kyrn_dsl::eval_script;
 use kyrn_io::{
-    export_3mf, export_dxf, export_glb, export_step, export_step_assembly, export_stl_binary,
-    export_svg_4view, import_step, validate_step, StepSchema,
+    export_3mf, export_dxf, export_glb, export_step, export_step_assembly_styled,
+    export_stl_binary, export_svg_4view, import_step, validate_step, StepAssemblyPart, StepSchema,
 };
-use kyrn_ops::{density_g_cm3, Assembly, ClashStatus};
+use kyrn_ops::{density_g_cm3, material_step_rgb, Assembly, ClashStatus};
 use std::env;
 use std::fs;
 use std::process;
@@ -587,16 +587,23 @@ fn finish_assembly_build(
     );
 
     if let Some(p) = step_out {
-        let part_refs: Vec<(&str, &kyrn_brep::BRep)> = asm
+        let styled_parts: Vec<StepAssemblyPart<'_>> = asm
             .parts
             .iter()
-            .map(|pt| (pt.name.as_str(), &pt.brep))
+            .map(|pt| StepAssemblyPart {
+                name: pt.name.as_str(),
+                brep: &pt.brep,
+                rgb: material_step_rgb(&pt.material),
+                proto_key: pt.proto_key.as_deref(),
+                proto_brep: pt.proto_brep.as_ref(),
+                placement: pt.placement,
+            })
             .collect();
-        let s = export_step_assembly(&part_refs, &asm.name, schema);
+        let s = export_step_assembly_styled(&styled_parts, &asm.name, schema);
         let audit = validate_step(&s);
         fs::write(p, &s).map_err(|e| e.to_string())?;
         println!(
-            "  STEP -> {p} ({} bytes, valid={}, bodies={}, FACETED_BREP={}, faces={})",
+            "  STEP -> {p} ({} bytes, valid={}, protos/bodies={}, FACETED_BREP={}, faces={})",
             s.len(),
             audit.valid_iso_10303_21,
             audit.manifold_solid_breps,
@@ -666,12 +673,19 @@ fn print_assembly_eval(asm: &Assembly, as_json: bool) {
         .iter()
         .filter(|c| c.status == ClashStatus::HardClash)
         .count();
-    let part_refs: Vec<(&str, &kyrn_brep::BRep)> = asm
+    let styled_parts: Vec<StepAssemblyPart<'_>> = asm
         .parts
         .iter()
-        .map(|pt| (pt.name.as_str(), &pt.brep))
+        .map(|pt| StepAssemblyPart {
+            name: pt.name.as_str(),
+            brep: &pt.brep,
+            rgb: material_step_rgb(&pt.material),
+            proto_key: pt.proto_key.as_deref(),
+            proto_brep: pt.proto_brep.as_ref(),
+            placement: pt.placement,
+        })
         .collect();
-    let step_txt = export_step_assembly(&part_refs, &asm.name, StepSchema::Ap242);
+    let step_txt = export_step_assembly_styled(&styled_parts, &asm.name, StepSchema::Ap242);
     let step_audit = validate_step(&step_txt);
     let all_valid = asm
         .parts
@@ -773,6 +787,9 @@ fn print_assembly_eval(asm: &Assembly, as_json: bool) {
                 "    * {:20} vs {:20} -> {:?} (overlap={:.6} mm3)",
                 c.part_a, c.part_b, c.status, c.overlap_volume_mm3
             );
+            if let Some(ref hint) = c.suggestion {
+                println!("      FIX HINT: {hint}");
+            }
         }
     }
 }

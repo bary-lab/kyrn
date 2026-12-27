@@ -237,6 +237,28 @@ impl Transform {
             .then(&Self::translate(-origin))
     }
 
+    /// Construct a rigid placement transform mapping local coordinates of `Frame3::WORLD` into `f`.
+    pub fn from_frame(f: &Frame3) -> Self {
+        Self::from_mat4(Mat4 {
+            m: [
+                [f.x.x, f.y.x, f.z.x, f.origin.x],
+                [f.x.y, f.y.y, f.z.y, f.origin.y],
+                [f.x.z, f.y.z, f.z.z, f.origin.z],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        })
+    }
+
+    /// Construct the rigid transform mapping points from frame `from` into frame `to`.
+    pub fn from_frame_to_frame(from: &Frame3, to: &Frame3) -> Self {
+        let tf_to = Self::from_frame(to);
+        if let Some(inv_from) = Self::from_frame(from).inverse() {
+            tf_to.then(&inv_from)
+        } else {
+            tf_to
+        }
+    }
+
     /// Compose `self * rhs` (apply `rhs` first, then `self`).
     pub fn then(&self, rhs: &Self) -> Self {
         Self::from_mat4(self.mat.mul_mat(rhs.mat))

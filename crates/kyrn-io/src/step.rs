@@ -610,6 +610,245 @@ pub fn export_step_assembly(
     format_step_document(&w.lines, assembly_name, schema)
 }
 
+/// Descriptor for one body inside a styled, NAUO-instanced ISO-10303-214/242 assembly export.
+pub struct StepAssemblyPart<'a> {
+    pub name: &'a str,
+    pub brep: &'a BRep,
+    pub rgb: [f64; 3],
+    pub proto_key: Option<&'a str>,
+    pub proto_brep: Option<&'a BRep>,
+    pub placement: Frame3,
+}
+
+/// Export a multi-body mechanical assembly to ISO-10303-21 STEP AP214/AP242 with:
+/// - **True metallic part colors** (`COLOUR_RGB`, `STYLED_ITEM`, `MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION`)
+/// - **True ISO-10303-44 NAUO instance sharing** (`NEXT_ASSEMBLY_USAGE_OCCURRENCE` + `ITEM_DEFINED_TRANSFORMATION` +
+///   `CONTEXT_DEPENDENT_SHAPE_REPRESENTATION`) whenever multiple occurrences share a `proto_key`!
+pub fn export_step_assembly_styled(
+    parts: &[StepAssemblyPart<'_>],
+    assembly_name: &str,
+    schema: StepSchema,
+) -> String {
+    let mut w = StepWriter::new();
+
+    let app_ctx = w.add(format!(
+        "APPLICATION_CONTEXT('{}')",
+        if schema == StepSchema::Ap242 {
+            "managed model based 3d engineering"
+        } else {
+            "core data for automotive mechanical design processes"
+        }
+    ));
+    let _app_proto = w.add(format!(
+        "APPLICATION_PROTOCOL_DEFINITION('international standard','{}',{},#{app_ctx})",
+        schema.protocol_name(),
+        schema.protocol_year()
+    ));
+    let prod_ctx = w.add(format!("PRODUCT_CONTEXT('',#{app_ctx},'mechanical')"));
+    let root_prod = w.add(format!(
+        "PRODUCT('{0}','{0}','Kyrn Analytic Multi-Body Colored Assembly',(#{prod_ctx}))",
+        assembly_name
+    ));
+    let root_pdf = w.add(format!("PRODUCT_DEFINITION_FORMATION('1','Initial',#{root_prod})"));
+    let pdc = w.add(format!("PRODUCT_DEFINITION_CONTEXT('part definition',#{app_ctx},'design')"));
+    let root_pd = w.add(format!("PRODUCT_DEFINITION('design','',#{root_pdf},#{pdc})"));
+    let root_pds = w.add(format!("PRODUCT_DEFINITION_SHAPE('','',#{root_pd})"));
+
+    let u_len = w.add("( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) )".to_string());
+    let u_ang = w.add("( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.) )".to_string());
+    let u_sol = w.add("( NAMED_UNIT(*) SOLID_ANGLE_UNIT() SI_UNIT($,.STERADIAN.) )".to_string());
+    let unc = w.add(format!(
+        "UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-06),#{u_len},'distance_accuracy_value','confusion accuracy')"
+    ));
+    let geom_ctx = w.add(format!(
+        "( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{unc})) \
+         GLOBAL_UNIT_ASSIGNED_CONTEXT((#{u_len},#{u_ang},#{u_sol})) \
+         REPRESENTATION_CONTEXT('3D Context','TOP_LEVEL_SPACE') )"
+    ));
+    let world_ax = w.axis2(Frame3::WORLD);
+
+    let emit_brep_solid = |w: &mut StepWriter, pname: &str, brep: &BRep| -> usize {
+        let (outer_fids, inner_shell_fids): (Vec<FaceId>, Vec<Vec<FaceId>>) =
+            if !brep.solids.is_empty() {
+                let s = &brep.solids[0];
+                (
+                    brep.shells[s.outer_shell.0].faces.clone(),
+                    s.inner_shells
+                        .iter()
+                        .map(|&ish| brep.shells[ish.0].faces.clone())
+                        .collect(),
+                )
+            } else {
+                ((0..brep.faces.len()).map(FaceId).collect(), Vec::new())
+            };
+        let mut vp_map: HashMap<VertexId, usize> = HashMap::new();
+        let mut ec_map: HashMap<EdgeId, usize> = HashMap::new();
+        let mut emit_shell = |w: &mut StepWriter, fids: &[FaceId]| -> usize {
+            let mut step_faces = Vec::with_capacity(fids.len());
+            for &fid in fids {
+                let f = &brep.faces[fid.0];
+                let (surf_id, flip_sense) = w.write_surface(&f.surface);
+                let effective_sense = if flip_sense { !f.same_sense } else { f.same_sense };
+                let mut emit_bound = |w: &mut StepWriter, lid: LoopId, is_outer: bool| -> usize {
+                    let lp = &brep.loops[lid.0];
+                    let mut oe_ids = Vec::with_capacity(lp.edges.len());
+                    for &oe in &lp.edges {
+                        let ec_id = if let Some(&id) = ec_map.get(&oe.edge) {
+                            id
+                        } else {
+                            let e = &brep.edges[oe.edge.0];
+                            let vs = *vp_map.entry(e.start).or_insert_with(|| {
+                                let p_id = w.pt(brep.vertices[e.start.0].point);
+                                w.add(format!("VERTEX_POINT('',#{p_id})"))
+                            });
+                            let ve = *vp_map.entry(e.end).or_insert_with(|| {
+                                let p_id = w.pt(brep.vertices[e.end.0].point);
+                                w.add(format!("VERTEX_POINT('',#{p_id})"))
+                            });
+                            let c_id = w.write_curve(&e.curve);
+                            let same = if e.t_end >= e.t_start { ".T." } else { ".F." };
+                            let id = w.add(format!("EDGE_CURVE('',#{vs},#{ve},#{c_id},{same})"));
+                            ec_map.insert(oe.edge, id);
+                            id
+                        };
+                        let ori = if oe.forward { ".T." } else { ".F." };
+                        oe_ids.push(w.add(format!("ORIENTED_EDGE('',*,*,#{ec_id},{ori})")));
+                    }
+                    let el_id = w.add(format!("EDGE_LOOP('',({}))", fmt_ref_list(&oe_ids)));
+                    let kw = if is_outer { "FACE_OUTER_BOUND" } else { "FACE_BOUND" };
+                    w.add(format!("{kw}('',#{el_id},.T.)"))
+                };
+                let mut bound_ids = vec![emit_bound(w, f.outer_loop, true)];
+                for &il in &f.inner_loops {
+                    bound_ids.push(emit_bound(w, il, false));
+                }
+                let sense_str = if effective_sense { ".T." } else { ".F." };
+                step_faces.push(w.add(format!(
+                    "ADVANCED_FACE('{}',({}),#{surf_id},{sense_str})",
+                    f.feature.role,
+                    fmt_ref_list(&bound_ids)
+                )));
+            }
+            w.add(format!("CLOSED_SHELL('',({}))", fmt_ref_list(&step_faces)))
+        };
+        let cs_id = emit_shell(w, &outer_fids);
+        if inner_shell_fids.is_empty() {
+            w.add(format!("MANIFOLD_SOLID_BREP('{pname}',#{cs_id})"))
+        } else {
+            let mut void_ids = Vec::with_capacity(inner_shell_fids.len());
+            for inner_fids in &inner_shell_fids {
+                let inner_cs = emit_shell(w, inner_fids);
+                void_ids.push(w.add(format!("ORIENTED_CLOSED_SHELL('',*,#{inner_cs},.T.)")));
+            }
+            w.add(format!(
+                "BREP_WITH_VOIDS('{pname}',#{cs_id},({}))",
+                fmt_ref_list(&void_ids)
+            ))
+        }
+    };
+
+    let emit_style = |w: &mut StepWriter, target_id: usize, rgb: [f64; 3], cname: &str| -> usize {
+        let col = w.add(format!(
+            "COLOUR_RGB('{cname}',{:.4},{:.4},{:.4})",
+            rgb[0], rgb[1], rgb[2]
+        ));
+        let fasc = w.add(format!("FILL_AREA_STYLE_COLOUR('',#{col})"));
+        let fas = w.add(format!("FILL_AREA_STYLE('',(#{fasc}))"));
+        let ssfa = w.add(format!("SURFACE_STYLE_FILL_AREA(#{fas})"));
+        let ssu = w.add(format!("SURFACE_STYLE_USAGE(.BOTH.,#{ssfa})"));
+        let psa = w.add(format!("PRESENTATION_STYLE_ASSIGNMENT((#{ssu}))"));
+        w.add(format!("STYLED_ITEM('',(#{psa}),#{target_id})"))
+    };
+
+    // Count prototype usage: share via NAUO whenever `proto_key` appears >= 2 times with `proto_brep`!
+    let mut proto_counts: HashMap<&str, usize> = HashMap::new();
+    for p in parts {
+        if let (Some(k), Some(_)) = (p.proto_key, p.proto_brep) {
+            *proto_counts.entry(k).or_insert(0) += 1;
+        }
+    }
+
+    let mut root_items = vec![world_ax];
+    let mut styled_items = Vec::new();
+    // Shared prototypes emitted once: key -> (child_pd, child_abrep, child_origin_ax)
+    let mut shared_protos: HashMap<&str, (usize, usize, usize)> = HashMap::new();
+    let mut pending_nauos: Vec<(&str, usize, usize, usize, Frame3)> = Vec::new();
+
+    for p in parts {
+        let is_shared = match (p.proto_key, p.proto_brep) {
+            (Some(k), Some(_)) => proto_counts.get(k).copied().unwrap_or(0) >= 2,
+            _ => false,
+        };
+        if is_shared {
+            let key = p.proto_key.unwrap();
+            let (child_pd, child_abrep, child_ax) = if let Some(&entry) = shared_protos.get(key) {
+                entry
+            } else {
+                let c_prod = w.add(format!(
+                    "PRODUCT('{key}','{key}','Kyrn Shared Prototype',(#{prod_ctx}))"
+                ));
+                let c_pdf = w.add(format!("PRODUCT_DEFINITION_FORMATION('1','',#{c_prod})"));
+                let c_pd = w.add(format!("PRODUCT_DEFINITION('design','',#{c_pdf},#{pdc})"));
+                let c_pds = w.add(format!("PRODUCT_DEFINITION_SHAPE('','',#{c_pd})"));
+                let c_ax = w.axis2(Frame3::WORLD);
+                let msb = emit_brep_solid(&mut w, key, p.proto_brep.unwrap());
+                let st = emit_style(&mut w, msb, p.rgb, key);
+                styled_items.push(st);
+                let c_abrep = w.add(format!(
+                    "ADVANCED_BREP_SHAPE_REPRESENTATION('{key}',(#{c_ax},#{msb}),#{geom_ctx})"
+                ));
+                w.add(format!("SHAPE_DEFINITION_REPRESENTATION(#{c_pds},#{c_abrep})"));
+                let entry = (c_pd, c_abrep, c_ax);
+                shared_protos.insert(key, entry);
+                entry
+            };
+            pending_nauos.push((p.name, child_pd, child_abrep, child_ax, p.placement));
+        } else {
+            let msb = emit_brep_solid(&mut w, p.name, p.brep);
+            let st = emit_style(&mut w, msb, p.rgb, p.name);
+            styled_items.push(st);
+            root_items.push(msb);
+        }
+    }
+
+    let root_abrep = w.add(format!(
+        "ADVANCED_BREP_SHAPE_REPRESENTATION('{assembly_name}',({}),#{geom_ctx})",
+        fmt_ref_list(&root_items)
+    ));
+    let _sdr = w.add(format!("SHAPE_DEFINITION_REPRESENTATION(#{root_pds},#{root_abrep})"));
+
+    // Emit ISO-10303-44 NAUO occurrence transforms linking shared prototypes into root assembly!
+    for (occ_idx, (occ_name, child_pd, child_abrep, child_ax, placement)) in
+        pending_nauos.into_iter().enumerate()
+    {
+        let dst_ax = w.axis2(placement);
+        let idt = w.add(format!(
+            "ITEM_DEFINED_TRANSFORMATION('{occ_name}','',#{child_ax},#{dst_ax})"
+        ));
+        let rr = w.add(format!(
+            "( REPRESENTATION_RELATIONSHIP('','',#{child_abrep},#{root_abrep}) \
+             REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#{idt}) \
+             SHAPE_REPRESENTATION_RELATIONSHIP() )"
+        ));
+        let nauo = w.add(format!(
+            "NEXT_ASSEMBLY_USAGE_OCCURRENCE('NAUO_{occ_idx}','{occ_name}','',#{root_pd},#{child_pd},$)"
+        ));
+        let nauo_pds = w.add(format!("PRODUCT_DEFINITION_SHAPE('','',#{nauo})"));
+        w.add(format!(
+            "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#{rr},#{nauo_pds})"
+        ));
+    }
+
+    if !styled_items.is_empty() {
+        w.add(format!(
+            "MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION('',({}),#{geom_ctx})",
+            fmt_ref_list(&styled_items)
+        ));
+    }
+
+    format_step_document(&w.lines, assembly_name, schema)
+}
+
 fn format_step_document(lines: &[String], name: &str, schema: StepSchema) -> String {
     let mut out = String::with_capacity(lines.len() * 64 + 512);
     out.push_str("ISO-10303-21;\n");
