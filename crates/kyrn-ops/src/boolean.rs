@@ -26,62 +26,115 @@ pub enum BoolOp {
 
 /// Perform an exact analytic B-Rep Boolean operation (`Union`, `Subtract`, or `Intersect`)
 /// between two manifold B-Rep solids `a` and `b`.
+/// Uses O(log F) flat-array BVH broad-phase culling + zero-dependency `std::thread::scope`
+/// multi-core parallel SSI, UV DCEL face splitting, and point classification while preserving
+/// exact deterministic face/edge ordering!
 pub fn boolean_op(a: &BRep, b: &BRep, op: BoolOp, name: &str) -> BRep {
-    // Build cached RayIndex upfront: gives O(1) BBox3, pre-unwrapped UV trim polygons,
-    // fast `FaceAccel::uv_in_face`, and NURBS triangle acceleration across the ENTIRE Boolean!
-    let idx_a = a.build_ray_index(if !a.solids.is_empty() { Some(SolidId(0)) } else { None });
-    let idx_b = b.build_ray_index(if !b.solids.is_empty() { Some(SolidId(0)) } else { None });
+    let sid_a = if !a.solids.is_empty() { Some(SolidId(0)) } else { None };
+    let sid_b = if !b.solids.is_empty() { Some(SolidId(0)) } else { None };
 
-    // Collect cutting curves per face of A and per face of B
-    let mut cuts_a: Vec<Vec<SsiCurve>> = vec![Vec::new(); idx_a.faces.len()];
-    let mut cuts_b: Vec<Vec<SsiCurve>> = vec![Vec::new(); idx_b.faces.len()];
+    // 1. Build cached BVH-accelerated RayIndex for A and B concurrently
+    let (idx_a, idx_b) = if a.faces.len() + b.faces.len() >= 20 {
+        std::thread::scope(|s| {
+            let ha = s.spawn(|| a.build_ray_index(sid_a));
+            let ib = b.build_ray_index(sid_b);
+            (ha.join().expect("RayIndex A panicked"), ib)
+        })
+    } else {
+        (a.build_ray_index(sid_a), b.build_ray_index(sid_b))
+    };
 
-    for (ia, fa_acc) in idx_a.faces.iter().enumerate() {
-        let fa = fa_acc.fid;
-        for (ib, fb_acc) in idx_b.faces.iter().enumerate() {
-            let fb = fb_acc.fid;
-            if !fa_acc.bbox.intersects_tol(&fb_acc.bbox, 1e-3) {
-                continue;
-            }
-            let overlap = BBox3::new(
-                fa_acc.bbox.min.max(fb_acc.bbox.min),
-                fa_acc.bbox.max.min(fb_acc.bbox.max),
-            );
-            let sa = &a.faces[fa.0].surface;
-            let sb = &b.faces[fb.0].surface;
-
-            match intersect_surfaces(sa, sb, &overlap) {
-                SsiResult::Disjoint => {}
-                SsiResult::Coincident { .. } => {
-                    for oe in b.face_oriented_edges(fb) {
-                        let e = &b.edges[oe.edge.0];
-                        cuts_a[ia].push(SsiCurve::new(e.curve.clone(), e.t_start, e.t_end));
-                    }
-                    for oe in a.face_oriented_edges(fa) {
-                        let e = &a.edges[oe.edge.0];
-                        cuts_b[ib].push(SsiCurve::new(e.curve.clone(), e.t_start, e.t_end));
-                    }
-                }
-                SsiResult::Curves(curves) => {
-                    for sc in curves {
-                        let pieces_ab = clip_curve_to_two_faces(&sc, a, fa_acc, b, fb_acc);
-                        for piece in pieces_ab {
-                            cuts_a[ia].push(piece.clone());
-                            cuts_b[ib].push(piece);
-                        }
-                    }
-                }
+    // 2. Broad-phase O(F_A log F_B + K) overlapping face pairs via flat-array BVH
+    let mut overlap_pairs: Vec<(usize, usize)> = Vec::new();
+    if idx_a.solid_bbox.intersects_tol(&idx_b.solid_bbox, 1e-3) {
+        let mut hits_b = Vec::new();
+        for (ia, fa_acc) in idx_a.faces.iter().enumerate() {
+            idx_b.query_bbox(&fa_acc.bbox, 1e-3, &mut hits_b);
+            for &ib in &hits_b {
+                overlap_pairs.push((ia, ib));
             }
         }
     }
 
-    // Split each face of A and B into exact trimmed sub-faces
-    let mut out = BRep::new();
-    let mut kept_faces: Vec<FaceId> = Vec::new();
+    // 3. Evaluate pairwise exact SSI & curve clipping (multi-core parallel for dense overlaps!)
+    let eval_pair = |(ia, ib): (usize, usize)| -> (usize, usize, Vec<SsiCurve>, Vec<SsiCurve>) {
+        let fa_acc = &idx_a.faces[ia];
+        let fb_acc = &idx_b.faces[ib];
+        let fa = fa_acc.fid;
+        let fb = fb_acc.fid;
+        let overlap = BBox3::new(
+            fa_acc.bbox.min.max(fb_acc.bbox.min),
+            fa_acc.bbox.max.min(fb_acc.bbox.max),
+        );
+        let sa = &a.faces[fa.0].surface;
+        let sb = &b.faces[fb.0].surface;
+        let mut ca = Vec::new();
+        let mut cb = Vec::new();
+        match intersect_surfaces(sa, sb, &overlap) {
+            SsiResult::Disjoint => {}
+            SsiResult::Coincident { .. } => {
+                for oe in b.face_oriented_edges(fb) {
+                    let e = &b.edges[oe.edge.0];
+                    ca.push(SsiCurve::new(e.curve.clone(), e.t_start, e.t_end));
+                }
+                for oe in a.face_oriented_edges(fa) {
+                    let e = &a.edges[oe.edge.0];
+                    cb.push(SsiCurve::new(e.curve.clone(), e.t_start, e.t_end));
+                }
+            }
+            SsiResult::Curves(curves) => {
+                for sc in curves {
+                    let pieces_ab = clip_curve_to_two_faces(&sc, a, fa_acc, b, fb_acc);
+                    for piece in pieces_ab {
+                        ca.push(piece.clone());
+                        cb.push(piece);
+                    }
+                }
+            }
+        }
+        (ia, ib, ca, cb)
+    };
 
-    // Process solid A's faces
-    for (ia, fa_acc) in idx_a.faces.iter().enumerate() {
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(8);
+
+    let mut cuts_a: Vec<Vec<SsiCurve>> = vec![Vec::new(); idx_a.faces.len()];
+    let mut cuts_b: Vec<Vec<SsiCurve>> = vec![Vec::new(); idx_b.faces.len()];
+
+    if overlap_pairs.len() >= 24 && n_threads > 1 {
+        let chunk_sz = overlap_pairs.len().div_ceil(n_threads);
+        let pair_results: Vec<Vec<(usize, usize, Vec<SsiCurve>, Vec<SsiCurve>)>> =
+            std::thread::scope(|s| {
+                let mut handles = Vec::new();
+                for chunk in overlap_pairs.chunks(chunk_sz) {
+                    handles.push(s.spawn(move || chunk.iter().copied().map(eval_pair).collect()));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("Boolean SSI worker panicked"))
+                    .collect()
+            });
+        for batch in pair_results {
+            for (ia, ib, ca, cb) in batch {
+                cuts_a[ia].extend(ca);
+                cuts_b[ib].extend(cb);
+            }
+        }
+    } else {
+        for pair in overlap_pairs {
+            let (ia, ib, ca, cb) = eval_pair(pair);
+            cuts_a[ia].extend(ca);
+            cuts_b[ib].extend(cb);
+        }
+    }
+
+    // 4. Split & classify each face of A and B in parallel (preserving exact deterministic ordering!)
+    let classify_a_face = |ia: usize| -> Vec<(SubFace, bool)> {
+        let fa_acc = &idx_a.faces[ia];
         let subfaces = split_face_into_subfaces(a, fa_acc, &cuts_a[ia]);
+        let mut kept = Vec::new();
         for sf in subfaces {
             let class = classify_subface(&sf, b, &idx_b);
             let keep = match (op, class) {
@@ -94,15 +147,16 @@ pub fn boolean_op(a: &BRep, b: &BRep, op: BoolOp, name: &str) -> BRep {
                 _ => false,
             };
             if keep {
-                let fid = emit_subface(&mut out, &sf, false);
-                kept_faces.push(fid);
+                kept.push((sf, false));
             }
         }
-    }
+        kept
+    };
 
-    // Process solid B's faces
-    for (ib, fb_acc) in idx_b.faces.iter().enumerate() {
+    let classify_b_face = |ib: usize| -> Vec<(SubFace, bool)> {
+        let fb_acc = &idx_b.faces[ib];
         let subfaces = split_face_into_subfaces(b, fb_acc, &cuts_b[ib]);
+        let mut kept = Vec::new();
         for sf in subfaces {
             let class = classify_subface(&sf, a, &idx_a);
             let (keep, flip) = match (op, class) {
@@ -112,10 +166,67 @@ pub fn boolean_op(a: &BRep, b: &BRep, op: BoolOp, name: &str) -> BRep {
                 _ => (false, false),
             };
             if keep {
-                let fid = emit_subface(&mut out, &sf, flip);
-                kept_faces.push(fid);
+                kept.push((sf, flip));
             }
         }
+        kept
+    };
+
+    let total_faces = idx_a.faces.len() + idx_b.faces.len();
+    let (kept_a, kept_b): (Vec<(SubFace, bool)>, Vec<(SubFace, bool)>) =
+        if total_faces >= 24 && n_threads > 1 {
+            let a_indices: Vec<usize> = (0..idx_a.faces.len()).collect();
+            let b_indices: Vec<usize> = (0..idx_b.faces.len()).collect();
+            let ca = a_indices.len().div_ceil(n_threads).max(1);
+            let cb = b_indices.len().div_ceil(n_threads).max(1);
+            std::thread::scope(|s| {
+                let mut ha = Vec::new();
+                for ch in a_indices.chunks(ca) {
+                    ha.push(s.spawn(move || {
+                        let mut out = Vec::new();
+                        for &ia in ch {
+                            out.extend(classify_a_face(ia));
+                        }
+                        out
+                    }));
+                }
+                let mut hb = Vec::new();
+                for ch in b_indices.chunks(cb) {
+                    hb.push(s.spawn(move || {
+                        let mut out = Vec::new();
+                        for &ib in ch {
+                            out.extend(classify_b_face(ib));
+                        }
+                        out
+                    }));
+                }
+                let mut out_a = Vec::new();
+                for h in ha {
+                    out_a.extend(h.join().expect("Boolean face-A worker panicked"));
+                }
+                let mut out_b = Vec::new();
+                for h in hb {
+                    out_b.extend(h.join().expect("Boolean face-B worker panicked"));
+                }
+                (out_a, out_b)
+            })
+        } else {
+            let mut out_a = Vec::new();
+            for ia in 0..idx_a.faces.len() {
+                out_a.extend(classify_a_face(ia));
+            }
+            let mut out_b = Vec::new();
+            for ib in 0..idx_b.faces.len() {
+                out_b.extend(classify_b_face(ib));
+            }
+            (out_a, out_b)
+        };
+
+    // 5. Stitch surviving sub-faces deterministically into a watertight manifold BRep
+    let mut out = BRep::new();
+    let mut kept_faces: Vec<FaceId> = Vec::with_capacity(kept_a.len() + kept_b.len());
+    for (sf, flip) in kept_a.into_iter().chain(kept_b.into_iter()) {
+        kept_faces.push(emit_subface(&mut out, &sf, flip));
     }
 
     // Post-stitch: split any T-junction edge where another face's vertex sits strictly in its interior!

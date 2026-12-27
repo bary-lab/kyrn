@@ -354,3 +354,14 @@ Tracking every autonomous local milestone (`v0.1.0` → `v1.0.0` → `v2.0.0` �
   - `RUSTFLAGS="-D warnings" cargo test --workspace --release` (64/64 suites, 110+ stress/chaos cases — 100% pass, zero warnings).
   - `git remote -v` empty (100% local-only).
   - Clean `git status` with **39 local version tags (`v0.1.0` → `v3.5.0`)**.
+
+
+## v3.6.0 — Flat-Array BVH Spatial Acceleration (`O(log F)`) & Multi-Core Parallel B-Rep Booleans (`kyrn-brep`, `kyrn-ops`)
+- **Deliverables:**
+  - `kyrn-brep/src/classify.rs`: Built zero-dependency cache-friendly flat-array `BvhNode` hierarchy inside `RayIndex` (median longest-axis split, leaf size ≤ 4) with zero-allocation `[u32; 64]` stack traversal:
+    - `visit_ray` (near-child-first ordering with early-exit support for `ray_occluded_indexed`, `raycast_indexed`, `classify_point_indexed`),
+    - `visit_point` (`O(log F)` point-on-boundary queries),
+    - `query_bbox` (`O(log F + k)` broad-phase face overlap query for Booleans).
+  - `kyrn-ops/src/boolean.rs`: Upgraded `boolean_op` with concurrent A/B `RayIndex` builds, BVH broad-phase face-pair filtering, multi-core `std::thread::scope` parallel SSI curve clipping (`>= 24` pairs), and parallel per-face UV DCEL splitting + classification (`>= 24` faces) while keeping deterministic sub-face emission order.
+  - **Measured Speedups:** 60-case `stress_v3` `1.59s → 0.94s` (**1.69×**); 7-body 406-face planetary gearbox 18-pair clash audit `684.8ms → 520.0ms` (**1.32×**); Part 3 SVG `135.7ms → 112.3ms`.
+- **Checks:** `RUSTFLAGS="-D warnings" cargo test --workspace --release` — 64/64 passed, zero warnings.

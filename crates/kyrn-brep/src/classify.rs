@@ -21,12 +21,243 @@ pub struct RayHit {
     pub v: f64,
 }
 
-/// Precomputed per-face acceleration cache (`BBox3`, unwrapped UV trim polygons, and
-/// Möller-Trumbore triangle seeds for fast exact Newton NURBS ray intersection!).
+/// Cache-friendly flat-array BVH node for O(log F) ray, point, and AABB overlap queries.
+#[derive(Debug, Clone, Copy)]
+pub struct BvhNode {
+    pub bbox: BBox3,
+    pub left: u32,
+    pub right: u32,
+    pub first: u32,
+    pub count: u32,
+}
+
+/// Precomputed per-face acceleration cache (`BBox3`, flat-array BVH, unwrapped UV trim polygons,
+/// and Möller-Trumbore triangle seeds for fast exact Newton NURBS ray intersection!).
 #[derive(Debug, Clone)]
 pub struct RayIndex {
     pub solid_bbox: BBox3,
     pub faces: Vec<FaceAccel>,
+    pub bvh_nodes: Vec<BvhNode>,
+    pub bvh_order: Vec<usize>,
+}
+
+impl RayIndex {
+    fn build_bvh(faces: &[FaceAccel]) -> (Vec<BvhNode>, Vec<usize>) {
+        let mut order: Vec<usize> = (0..faces.len()).collect();
+        if faces.is_empty() {
+            return (Vec::new(), order);
+        }
+        let mut nodes = Vec::with_capacity(faces.len() * 2);
+        Self::build_bvh_rec(faces, &mut order, 0, faces.len(), &mut nodes);
+        (nodes, order)
+    }
+
+    fn build_bvh_rec(
+        faces: &[FaceAccel],
+        order: &mut [usize],
+        start: usize,
+        end: usize,
+        nodes: &mut Vec<BvhNode>,
+    ) -> u32 {
+        let node_idx = nodes.len() as u32;
+        let mut bb = BBox3::EMPTY;
+        for &fi in &order[start..end] {
+            bb.expand_bbox(&faces[fi].bbox);
+        }
+        let count = end - start;
+        if count <= 4 {
+            nodes.push(BvhNode {
+                bbox: bb,
+                left: 0,
+                right: 0,
+                first: start as u32,
+                count: count as u32,
+            });
+            return node_idx;
+        }
+        // Split along longest centroid extent axis at median
+        let mut c_bb = BBox3::EMPTY;
+        for &fi in &order[start..end] {
+            c_bb.expand_point(faces[fi].bbox.center());
+        }
+        let sz = c_bb.size();
+        let axis = if sz.x >= sz.y && sz.x >= sz.z {
+            0
+        } else if sz.y >= sz.z {
+            1
+        } else {
+            2
+        };
+        let mid = start + count / 2;
+        order[start..end].select_nth_unstable_by(mid - start, |&a, &b| {
+            let ca = faces[a].bbox.center();
+            let cb = faces[b].bbox.center();
+            let va = if axis == 0 { ca.x } else if axis == 1 { ca.y } else { ca.z };
+            let vb = if axis == 0 { cb.x } else if axis == 1 { cb.y } else { cb.z };
+            va.total_cmp(&vb)
+        });
+        nodes.push(BvhNode {
+            bbox: bb,
+            left: 0,
+            right: 0,
+            first: 0,
+            count: 0,
+        });
+        let left = Self::build_bvh_rec(faces, order, start, mid, nodes);
+        let right = Self::build_bvh_rec(faces, order, mid, end, nodes);
+        nodes[node_idx as usize].left = left;
+        nodes[node_idx as usize].right = right;
+        node_idx
+    }
+
+    /// Zero-allocation stack-based BVH ray traversal (visiting near child first!).
+    /// Calls `visitor(fa)` on every candidate face whose padded bbox is hit with `t_near <= max_t`.
+    /// Stops immediately if `visitor` returns `true` (early-exit shadow rays!).
+    #[inline]
+    pub fn visit_ray(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        max_t: f64,
+        pad: f64,
+        mut visitor: impl FnMut(&FaceAccel) -> bool,
+    ) {
+        if self.bvh_nodes.is_empty() {
+            return;
+        }
+        let mut stack = [0u32; 64];
+        let mut sp = 0usize;
+        if let Some((t0, _)) = self.bvh_nodes[0].bbox.inflate(pad).intersect_ray(origin, dir) {
+            if t0 <= max_t {
+                stack[0] = 0;
+                sp = 1;
+            }
+        }
+        while sp > 0 {
+            sp -= 1;
+            let node = &self.bvh_nodes[stack[sp] as usize];
+            if node.count > 0 {
+                let first = node.first as usize;
+                let end = first + node.count as usize;
+                for &fi in &self.bvh_order[first..end] {
+                    let fa = &self.faces[fi];
+                    if let Some((tn, _)) = fa.bbox.inflate(pad).intersect_ray(origin, dir) {
+                        if tn <= max_t && visitor(fa) {
+                            return;
+                        }
+                    }
+                }
+            } else {
+                let l_hit = self.bvh_nodes[node.left as usize]
+                    .bbox
+                    .inflate(pad)
+                    .intersect_ray(origin, dir)
+                    .filter(|&(t, _)| t <= max_t);
+                let r_hit = self.bvh_nodes[node.right as usize]
+                    .bbox
+                    .inflate(pad)
+                    .intersect_ray(origin, dir)
+                    .filter(|&(t, _)| t <= max_t);
+                match (l_hit, r_hit) {
+                    (Some((tl, _)), Some((tr, _))) => {
+                        // Push farther child first so nearer child is popped first!
+                        if tl <= tr {
+                            if sp + 2 <= 64 {
+                                stack[sp] = node.right;
+                                stack[sp + 1] = node.left;
+                                sp += 2;
+                            }
+                        } else if sp + 2 <= 64 {
+                            stack[sp] = node.left;
+                            stack[sp + 1] = node.right;
+                            sp += 2;
+                        }
+                    }
+                    (Some(_), None) => {
+                        if sp < 64 {
+                            stack[sp] = node.left;
+                            sp += 1;
+                        }
+                    }
+                    (None, Some(_)) => {
+                        if sp < 64 {
+                            stack[sp] = node.right;
+                            sp += 1;
+                        }
+                    }
+                    (None, None) => {}
+                }
+            }
+        }
+    }
+
+    /// Zero-allocation stack-based BVH point containment query (`O(log F)`).
+    #[inline]
+    pub fn visit_point(&self, p: Vec3, tol: f64, mut visitor: impl FnMut(&FaceAccel) -> bool) {
+        if self.bvh_nodes.is_empty() || !self.bvh_nodes[0].bbox.contains_tol(p, tol) {
+            return;
+        }
+        let mut stack = [0u32; 64];
+        stack[0] = 0;
+        let mut sp = 1usize;
+        while sp > 0 {
+            sp -= 1;
+            let node = &self.bvh_nodes[stack[sp] as usize];
+            if node.count > 0 {
+                let first = node.first as usize;
+                let end = first + node.count as usize;
+                for &fi in &self.bvh_order[first..end] {
+                    let fa = &self.faces[fi];
+                    if fa.bbox.contains_tol(p, tol) && visitor(fa) {
+                        return;
+                    }
+                }
+            } else {
+                if self.bvh_nodes[node.left as usize].bbox.contains_tol(p, tol) && sp < 64 {
+                    stack[sp] = node.left;
+                    sp += 1;
+                }
+                if self.bvh_nodes[node.right as usize].bbox.contains_tol(p, tol) && sp < 64 {
+                    stack[sp] = node.right;
+                    sp += 1;
+                }
+            }
+        }
+    }
+
+    /// Broad-phase `O(log F + k)` AABB overlap query returning sorted indices into `self.faces`.
+    pub fn query_bbox(&self, q: &BBox3, tol: f64, out: &mut Vec<usize>) {
+        out.clear();
+        if self.bvh_nodes.is_empty() || !self.bvh_nodes[0].bbox.intersects_tol(q, tol) {
+            return;
+        }
+        let mut stack = [0u32; 64];
+        stack[0] = 0;
+        let mut sp = 1usize;
+        while sp > 0 {
+            sp -= 1;
+            let node = &self.bvh_nodes[stack[sp] as usize];
+            if node.count > 0 {
+                let first = node.first as usize;
+                let end = first + node.count as usize;
+                for &fi in &self.bvh_order[first..end] {
+                    if self.faces[fi].bbox.intersects_tol(q, tol) {
+                        out.push(fi);
+                    }
+                }
+            } else {
+                if self.bvh_nodes[node.left as usize].bbox.intersects_tol(q, tol) && sp < 64 {
+                    stack[sp] = node.left;
+                    sp += 1;
+                }
+                if self.bvh_nodes[node.right as usize].bbox.intersects_tol(q, tol) && sp < 64 {
+                    stack[sp] = node.right;
+                    sp += 1;
+                }
+            }
+        }
+        out.sort_unstable();
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -177,10 +408,16 @@ impl BRep {
         for fa in &faces {
             solid_bbox.expand_bbox(&fa.bbox);
         }
-        RayIndex { solid_bbox, faces }
+        let (bvh_nodes, bvh_order) = RayIndex::build_bvh(&faces);
+        RayIndex {
+            solid_bbox,
+            faces,
+            bvh_nodes,
+            bvh_order,
+        }
     }
 
-    /// Ultra-fast early-exit analytic shadow ray query for HLR visibility testing:
+    /// Ultra-fast early-exit analytic shadow ray query for HLR visibility testing (`O(log F)` BVH):
     /// returns `true` immediately as soon as any occluding face is hit strictly before `target_t - 0.15`
     /// (zero normal evaluation, zero Vec sorting, zero extra allocations!).
     pub fn ray_occluded_indexed(
@@ -196,13 +433,8 @@ impl BRep {
             return false;
         }
         let max_t = target_t - 0.15;
-        for fa in &idx.faces {
-            let Some((t_near, _)) = fa.bbox.inflate(1e-3).intersect_ray(origin, d) else {
-                continue;
-            };
-            if t_near > max_t {
-                continue;
-            }
+        let mut occluded = false;
+        idx.visit_ray(origin, d, max_t, 1e-3, |fa| {
             let f = &self.faces[fa.fid.0];
             let raw_hits = if !fa.nurbs_seeds.is_empty() {
                 ray_intersect_nurbs_seeded(&f.surface, &fa.nurbs_seeds, origin, d)
@@ -217,24 +449,23 @@ impl BRep {
                     continue;
                 }
                 if fa.uv_in_face(u, v, 1e-5) >= 0 {
+                    occluded = true;
                     return true;
                 }
             }
-        }
-        false
+            false
+        });
+        occluded
     }
 
-    /// Fast accelerated analytic raycast using a prebuilt `RayIndex`.
+    /// Fast BVH-accelerated analytic raycast using a prebuilt `RayIndex` (`O(log F)`).
     pub fn raycast_indexed(&self, idx: &RayIndex, origin: Vec3, dir: Vec3) -> Vec<RayHit> {
         let d = dir.normalize();
         if idx.solid_bbox.inflate(1e-2).intersect_ray(origin, d).is_none() {
             return Vec::new();
         }
         let mut hits = Vec::new();
-        for fa in &idx.faces {
-            if fa.bbox.inflate(1e-3).intersect_ray(origin, d).is_none() {
-                continue;
-            }
+        idx.visit_ray(origin, d, f64::INFINITY, 1e-3, |fa| {
             let f = &self.faces[fa.fid.0];
             let raw_hits = if !fa.nurbs_seeds.is_empty() {
                 ray_intersect_nurbs_seeded(&f.surface, &fa.nurbs_seeds, origin, d)
@@ -258,24 +489,28 @@ impl BRep {
                     });
                 }
             }
-        }
+            false
+        });
         hits.sort_by(|a, b| a.t.total_cmp(&b.t));
         hits
     }
 
-    /// Fast accelerated point-in-solid classification using a prebuilt `RayIndex`.
+    /// Fast BVH-accelerated point-in-solid classification using a prebuilt `RayIndex` (`O(log F)`).
     pub fn classify_point_indexed(&self, idx: &RayIndex, p: Vec3, tol: f64) -> PointClass {
         if !idx.solid_bbox.contains_tol(p, tol * 2.0) {
             return PointClass::Outside;
         }
-        for fa in &idx.faces {
-            if !fa.bbox.contains_tol(p, tol * 2.0) {
-                continue;
-            }
+        let mut on_boundary = false;
+        idx.visit_point(p, tol * 2.0, |fa| {
             let (u, v, dist) = self.faces[fa.fid.0].surface.project(p);
             if dist <= tol && fa.uv_in_face(u, v, tol * 2.0) >= 0 {
-                return PointClass::OnBoundary;
+                on_boundary = true;
+                return true;
             }
+            false
+        });
+        if on_boundary {
+            return PointClass::OnBoundary;
         }
 
         let dirs = [
@@ -293,10 +528,7 @@ impl BRep {
             let mut crossings = 0usize;
             let mut ambiguous = false;
 
-            for fa in &idx.faces {
-                if fa.bbox.inflate(1e-3).intersect_ray(p, dir).is_none() {
-                    continue;
-                }
+            idx.visit_ray(p, dir, f64::INFINITY, 1e-3, |fa| {
                 let f = &self.faces[fa.fid.0];
                 let raw_hits = if !fa.nurbs_seeds.is_empty() {
                     ray_intersect_nurbs_seeded(&f.surface, &fa.nurbs_seeds, p, dir)
@@ -310,21 +542,19 @@ impl BRep {
                     let cls = fa.uv_in_face(u, v, 1e-5);
                     if cls == 0 {
                         ambiguous = true;
-                        break;
+                        return true;
                     }
                     if cls > 0 {
                         let n = self.face_normal(fa.fid, u, v);
                         if n.dot(dir).abs() < 1e-4 {
                             ambiguous = true;
-                            break;
+                            return true;
                         }
                         crossings += 1;
                     }
                 }
-                if ambiguous {
-                    break;
-                }
-            }
+                false
+            });
 
             if !ambiguous {
                 if crossings % 2 == 1 {

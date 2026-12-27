@@ -10,7 +10,7 @@ pub mod tessellate;
 pub mod topology;
 pub mod validate;
 
-pub use classify::{FaceAccel, PointClass, RayHit, RayIndex};
+pub use classify::{BvhNode, FaceAccel, PointClass, RayHit, RayIndex};
 pub use heal::{heal_brep, HealReport};
 pub use mass::MassProperties;
 pub use tessellate::{TessellationConfig, TriMesh};
