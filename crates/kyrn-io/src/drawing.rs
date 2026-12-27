@@ -87,6 +87,287 @@ pub struct ProjectedView {
     pub circles: Vec<ProjectedCircle>,
 }
 
+/// Complete orthogonal `SECTION A-A` (cutting plane `Y = cut_y`, looking toward `+Y`) with
+/// exact cut-plane contours, 45° ISO 128 vector hatch lines, and HLR-clipped rear geometry.
+#[derive(Debug, Clone)]
+pub struct SectionView {
+    pub cut_y: f64,
+    pub bbox: BBox2,
+    pub cut_outline: Vec<(Vec2, Vec2)>,
+    pub hatch_lines: Vec<(Vec2, Vec2)>,
+    pub bg_segments: Vec<ProjectedSeg>,
+}
+
+fn slice_mesh_plane_y(mesh: &kyrn_brep::TriMesh, y_plane: f64) -> Vec<(Vec2, Vec2)> {
+    let mut segs = Vec::new();
+    for &[i0, i1, i2] in &mesh.indices {
+        let pts = [
+            mesh.positions[i0 as usize],
+            mesh.positions[i1 as usize],
+            mesh.positions[i2 as usize],
+        ];
+        let ds = [pts[0].y - y_plane, pts[1].y - y_plane, pts[2].y - y_plane];
+        let mut hits = [Vec2::ZERO; 3];
+        let mut nh = 0usize;
+        for k in 0..3 {
+            let kn = (k + 1) % 3;
+            if (ds[k] > 0.0) != (ds[kn] > 0.0) {
+                let t = ds[k] / (ds[k] - ds[kn]);
+                let p = pts[k].lerp(pts[kn], t);
+                hits[nh] = Vec2::new(p.x, p.z);
+                nh += 1;
+            }
+        }
+        if nh == 2 && hits[0].distance(hits[1]) > 1e-6 {
+            segs.push((hits[0], hits[1]));
+        }
+    }
+    segs
+}
+
+fn point_to_seg_dist_sq(p: Vec2, a: Vec2, b: Vec2) -> f64 {
+    let ab = b - a;
+    let len2 = ab.norm_sq();
+    if len2 < 1e-18 {
+        return p.distance(a).powi(2);
+    }
+    let t = ((p - a).dot(ab) / len2).clamp(0.0, 1.0);
+    let proj = a + ab * t;
+    (p - proj).norm_sq()
+}
+
+fn point_in_cut_region(q: Vec2, cut_segs: &[(Vec2, Vec2)], boundary_tol: f64) -> bool {
+    let tol2 = boundary_tol * boundary_tol;
+    let mut crossings = 0usize;
+    for &(a, b) in cut_segs {
+        if point_to_seg_dist_sq(q, a, b) <= tol2 {
+            return false; // on section contour boundary — keep visible!
+        }
+        if (a.y <= q.y && b.y > q.y) || (b.y <= q.y && a.y > q.y) {
+            let t = (q.y - a.y) / (b.y - a.y);
+            let x_int = a.x + t * (b.x - a.x);
+            if x_int > q.x {
+                crossings += 1;
+            }
+        }
+    }
+    (crossings & 1) == 1
+}
+
+/// Generate exact 45° ISO 128 vector hatch segments (bottom-left to top-right in `(X, Z)`).
+fn generate_45deg_hatch(cut_segs: &[(Vec2, Vec2)], spacing: f64) -> Vec<(Vec2, Vec2)> {
+    if cut_segs.is_empty() || spacing <= 1e-6 {
+        return Vec::new();
+    }
+    const INV_SQRT2: f64 = std::f64::consts::FRAC_1_SQRT_2;
+    let mut rot: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(cut_segs.len());
+    let mut u_min = f64::INFINITY;
+    let mut u_max = f64::NEG_INFINITY;
+    for &(a, b) in cut_segs {
+        // u_scan = (x - z)/sqrt(2) is constant along +45° lines in (X, Z)
+        let ua = (a.x - a.y) * INV_SQRT2;
+        let va = (a.x + a.y) * INV_SQRT2;
+        let ub = (b.x - b.y) * INV_SQRT2;
+        let vb = (b.x + b.y) * INV_SQRT2;
+        u_min = u_min.min(ua).min(ub);
+        u_max = u_max.max(ua).max(ub);
+        rot.push((ua, va, ub, vb));
+    }
+    let mut out = Vec::new();
+    let mut u = (u_min / spacing).floor() * spacing + 0.37 * spacing;
+    let mut vs: Vec<f64> = Vec::new();
+    while u < u_max {
+        vs.clear();
+        for &(ua, va, ub, vb) in &rot {
+            if (ua <= u && ub > u) || (ub <= u && ua > u) {
+                let t = (u - ua) / (ub - ua);
+                vs.push(va + t * (vb - va));
+            }
+        }
+        vs.sort_by(|a, b| a.total_cmp(b));
+        for pair in vs.chunks_exact(2) {
+            if pair[1] - pair[0] > 0.12 {
+                let p0 = Vec2::new((u + pair[0]) * INV_SQRT2, (pair[0] - u) * INV_SQRT2);
+                let p1 = Vec2::new((u + pair[1]) * INV_SQRT2, (pair[1] - u) * INV_SQRT2);
+                out.push((p0, p1));
+            }
+        }
+        u += spacing;
+    }
+    out
+}
+
+/// Compute an exact orthogonal `SECTION A-A` view cutting along `Y = cut_y` (default mid-Y),
+/// keeping the rear half (`Y >= cut_y`) and viewing along `+Y` (`OrthoView::FRONT`).
+pub fn project_brep_section_aa(
+    brep: &BRep,
+    solid_id: Option<SolidId>,
+    ray_idx: &RayIndex,
+    y_cut: Option<f64>,
+    hatch_spacing: f64,
+) -> SectionView {
+    let bb3 = ray_idx.solid_bbox;
+    let cut_y = y_cut.unwrap_or(0.5 * (bb3.min.y + bb3.max.y));
+    let y_sos = cut_y + 1.37e-4;
+    let mesh = brep.tessellate(solid_id, TessellationConfig::fine());
+    let cut_outline = slice_mesh_plane_y(&mesh, y_sos);
+    let hatch_lines = generate_45deg_hatch(&cut_outline, hatch_spacing);
+
+    let mut bbox = BBox2::EMPTY;
+    for &(a, b) in &cut_outline {
+        bbox.expand_point(a);
+        bbox.expand_point(b);
+    }
+
+    let view = OrthoView::FRONT;
+    let face_ids = match solid_id {
+        Some(sid) if sid.0 < brep.solids.len() => brep.solid_faces(sid),
+        _ => (0..brep.faces.len()).map(FaceId).collect(),
+    };
+    let mut seen_edges: HashSet<EdgeId> = HashSet::new();
+    let mut bg_segments: Vec<ProjectedSeg> = Vec::new();
+
+    let clip_and_emit = |p0: Vec3, p1: Vec3, owners: &[FaceId], bbox: &mut BBox2, bg_segments: &mut Vec<ProjectedSeg>| {
+        // Keep the portion with y >= cut_y
+        let (a, b) = match (p0.y >= cut_y, p1.y >= cut_y) {
+            (false, false) => return,
+            (true, true) => (p0, p1),
+            (true, false) => {
+                let t = (p0.y - cut_y) / (p0.y - p1.y);
+                (p0, p0.lerp(p1, t))
+            }
+            (false, true) => {
+                let t = (cut_y - p0.y) / (p1.y - p0.y);
+                (p0.lerp(p1, t), p1)
+            }
+        };
+        let qa = view.project(a);
+        let qb = view.project(b);
+        bbox.expand_point(qa);
+        bbox.expand_point(qb);
+        if qa.distance(qb) < 1e-4 {
+            return;
+        }
+        let m = a.lerp(b, 0.5);
+        let qm = view.project(m);
+        if m.y > cut_y + 0.08 && point_in_cut_region(qm, &cut_outline, 0.12) {
+            return; // occluded by the solid cut wall!
+        }
+        let target_t = m.y - y_sos;
+        if target_t > 0.20 {
+            let origin = Vec3::new(m.x, y_sos, m.z);
+            if brep.ray_occluded_indexed(ray_idx, origin, Vec3::Y, target_t, owners) {
+                return;
+            }
+        }
+        bg_segments.push(ProjectedSeg {
+            a: qa,
+            b: qb,
+            visible: true,
+        });
+    };
+
+    // 1. Clipped B-Rep edges behind `Y = cut_y`
+    for &fid in &face_ids {
+        for oe in brep.face_oriented_edges(fid) {
+            if !seen_edges.insert(oe.edge) {
+                continue;
+            }
+            let e = &brep.edges[oe.edge.0];
+            let inc: Vec<FaceId> = brep
+                .edge_incident_faces(oe.edge)
+                .into_iter()
+                .map(|(f, _)| f)
+                .collect();
+            if inc.len() == 2 {
+                let mid = e.midpoint();
+                let (u0, v0, _) = brep.faces[inc[0].0].surface.project(mid);
+                let (u1, v1, _) = brep.faces[inc[1].0].surface.project(mid);
+                let n0 = brep.face_normal(inc[0], u0, v0);
+                let n1 = brep.face_normal(inc[1], u1, v1);
+                let is_seam = n0.angle_to(n1) < 2.0_f64.to_radians();
+                let is_same = matches!(
+                    (&brep.faces[inc[0].0].surface, &brep.faces[inc[1].0].surface),
+                    (Surface::Cylinder { .. }, Surface::Cylinder { .. })
+                        | (Surface::Cone { .. }, Surface::Cone { .. })
+                        | (Surface::Sphere { .. }, Surface::Sphere { .. })
+                        | (Surface::Torus { .. }, Surface::Torus { .. })
+                );
+                if is_seam && is_same {
+                    continue;
+                }
+            }
+            let pts: Vec<Vec3> = match &e.curve {
+                Curve3D::Line { .. } => {
+                    let n_sub = ((e.length() / 4.0).ceil() as usize).clamp(4, 28);
+                    (0..=n_sub)
+                        .map(|i| e.point_at_frac((i as f64) / (n_sub as f64)))
+                        .collect()
+                }
+                _ => e
+                    .curve
+                    .sample_adaptive(e.t_start, e.t_end, 0.04, 10.0_f64.to_radians())
+                    .into_iter()
+                    .map(|(_, p)| p)
+                    .collect(),
+            };
+            for w in pts.windows(2) {
+                clip_and_emit(w[0], w[1], &inc, &mut bbox, &mut bg_segments);
+            }
+        }
+    }
+
+    // 2. Clipped analytic silhouettes behind `Y = cut_y` (internal bores, bosses, fillets)
+    for f_acc in &ray_idx.faces {
+        let fid = f_acc.fid;
+        let f = &brep.faces[fid.0];
+        if f_acc.outer_uv.is_empty() {
+            continue;
+        }
+        let mut vmin = f64::INFINITY;
+        let mut vmax = f64::NEG_INFINITY;
+        for p in &f_acc.outer_uv {
+            vmin = vmin.min(p.y);
+            vmax = vmax.max(p.y);
+        }
+        match &f.surface {
+            Surface::Cylinder { frame, .. } | Surface::Cone { frame, .. } => {
+                let v_loc = frame.vector_to_local(view.view_dir);
+                if (v_loc.x * v_loc.x + v_loc.y * v_loc.y).sqrt() > 1e-4 {
+                    let base_u = v_loc.y.atan2(v_loc.x);
+                    for offset in [-FRAC_PI_2, FRAC_PI_2] {
+                        let u_sil = kyrn_math::normalize_angle(base_u + offset);
+                        let n_steps = 12usize;
+                        for k in 0..n_steps {
+                            let va = vmin + (vmax - vmin) * (k as f64) / (n_steps as f64);
+                            let vb = vmin + (vmax - vmin) * ((k + 1) as f64) / (n_steps as f64);
+                            let vm = 0.5 * (va + vb);
+                            if f_acc.uv_in_face(u_sil, vm, 1e-3) >= 0 {
+                                clip_and_emit(
+                                    f.surface.point(u_sil, va),
+                                    f.surface.point(u_sil, vb),
+                                    &[fid],
+                                    &mut bbox,
+                                    &mut bg_segments,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    SectionView {
+        cut_y,
+        bbox,
+        cut_outline,
+        hatch_lines,
+        bg_segments,
+    }
+}
+
 /// Project a B-Rep solid onto `view` using exact analytic B-Rep edges, analytic cylinder/cone/sphere
 /// silhouettes, and exact analytic B-Rep visibility ray-casting!
 pub fn project_brep_hlr(brep: &BRep, solid_id: Option<SolidId>, view: OrthoView) -> ProjectedView {
@@ -781,16 +1062,142 @@ pub fn export_dxf(brep: &BRep, solid_id: Option<SolidId>, part_name: &str) -> St
     dxf
 }
 
+/// Export a 2D AutoCAD DXF with `TOP VIEW (+Z)` (including cutting-plane `A-A`),
+/// orthogonal `SECTION A-A` (with 45° vector `HATCH` layer + cut outlines), and `RIGHT VIEW (+X)`.
+pub fn export_dxf_section(brep: &BRep, solid_id: Option<SolidId>, part_name: &str) -> String {
+    let idx = brep.build_ray_index(solid_id);
+    let idx_ref = &idx;
+    let bb3 = idx.solid_bbox;
+    let hatch_step = (bb3.size().x.max(bb3.size().z) * 0.032).clamp(1.6, 5.0);
+    let (top, sec, right) = std::thread::scope(|s| {
+        let h_top = s.spawn(|| project_brep_hlr_indexed(brep, solid_id, idx_ref, OrthoView::TOP));
+        let h_sec = s.spawn(|| project_brep_section_aa(brep, solid_id, idx_ref, None, hatch_step));
+        let right = project_brep_hlr_indexed(brep, solid_id, idx_ref, OrthoView::RIGHT);
+        (
+            h_top.join().expect("DXF TOP HLR panicked"),
+            h_sec.join().expect("DXF SECTION A-A panicked"),
+            right,
+        )
+    });
+
+    let gap = top.bbox.size().x.max(top.bbox.size().y).max(20.0) * 0.45;
+    let sec_off = Vec2::new(0.0, -(top.bbox.size().y + gap));
+    let right_off = Vec2::new(top.bbox.size().x + gap, sec_off.y);
+
+    let mut dxf = String::with_capacity(40 * 1024);
+    dxf.push_str(
+        "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n",
+    );
+    dxf.push_str("0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLTYPE\n70\n3\n");
+    dxf.push_str("0\nLTYPE\n2\nCONTINUOUS\n70\n0\n3\nSolid line\n72\n65\n73\n0\n40\n0.0\n");
+    dxf.push_str("0\nLTYPE\n2\nDASHED\n70\n0\n3\nHidden dashed\n72\n65\n73\n2\n40\n6.0\n49\n4.0\n49\n-2.0\n");
+    dxf.push_str("0\nLTYPE\n2\nCENTER\n70\n0\n3\nCenterline\n72\n65\n73\n4\n40\n14.0\n49\n8.0\n49\n-2.0\n49\n2.0\n49\n-2.0\n");
+    dxf.push_str("0\nENDTAB\n0\nTABLE\n2\nLAYER\n70\n6\n");
+    dxf.push_str("0\nLAYER\n2\nVISIBLE\n70\n0\n62\n7\n6\nCONTINUOUS\n");
+    dxf.push_str("0\nLAYER\n2\nHIDDEN\n70\n0\n62\n8\n6\nDASHED\n");
+    dxf.push_str("0\nLAYER\n2\nCENTER\n70\n0\n62\n1\n6\nCENTER\n");
+    dxf.push_str("0\nLAYER\n2\nHATCH\n70\n0\n62\n9\n6\nCONTINUOUS\n");
+    dxf.push_str("0\nLAYER\n2\nDIM\n70\n0\n62\n3\n6\nCONTINUOUS\n");
+    dxf.push_str("0\nLAYER\n2\nBORDER\n70\n0\n62\n5\n6\nCONTINUOUS\n");
+    dxf.push_str("0\nENDTAB\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n");
+
+    let emit_line = |out: &mut String, layer: &str, a: Vec2, b: Vec2| {
+        out.push_str(&format!(
+            "0\nLINE\n8\n{layer}\n10\n{:.6}\n20\n{:.6}\n30\n0.0\n11\n{:.6}\n21\n{:.6}\n31\n0.0\n",
+            a.x, a.y, b.x, b.y
+        ));
+    };
+    let emit_text = |out: &mut String, layer: &str, p: Vec2, h: f64, text: &str| {
+        out.push_str(&format!(
+            "0\nTEXT\n8\n{layer}\n10\n{:.6}\n20\n{:.6}\n30\n0.0\n40\n{:.3}\n1\n{text}\n",
+            p.x, p.y, h
+        ));
+    };
+    let text_h = (top.bbox.size().x.max(top.bbox.size().y) * 0.032).clamp(2.0, 5.0);
+
+    // 1. TOP VIEW (+Z) + cutting plane line A-A
+    let top_shift = -top.bbox.min;
+    for seg in &top.segments {
+        emit_line(&mut dxf, if seg.visible { "VISIBLE" } else { "HIDDEN" }, seg.a + top_shift, seg.b + top_shift);
+    }
+    let cy = sec.cut_y + top_shift.y;
+    emit_line(&mut dxf, "CENTER", Vec2::new(-8.0, cy), Vec2::new(top.bbox.size().x + 8.0, cy));
+    emit_text(&mut dxf, "BORDER", Vec2::new(-12.0, cy + 2.0), text_h * 1.2, "A");
+    emit_text(&mut dxf, "BORDER", Vec2::new(top.bbox.size().x + 9.0, cy + 2.0), text_h * 1.2, "A");
+    emit_text(&mut dxf, "BORDER", Vec2::new(0.0, top.bbox.size().y + text_h * 1.4), text_h * 1.1, "TOP VIEW (+Z)");
+
+    // 2. SECTION A-A (45° vector HATCH + cut outlines + visible rear background)
+    let sec_shift = sec_off - sec.bbox.min;
+    for &(a, b) in &sec.hatch_lines {
+        emit_line(&mut dxf, "HATCH", a + sec_shift, b + sec_shift);
+    }
+    for seg in &sec.bg_segments {
+        emit_line(&mut dxf, "VISIBLE", seg.a + sec_shift, seg.b + sec_shift);
+    }
+    for &(a, b) in &sec.cut_outline {
+        emit_line(&mut dxf, "VISIBLE", a + sec_shift, b + sec_shift);
+    }
+    emit_text(&mut dxf, "BORDER", Vec2::new(sec_off.x, sec_off.y + sec.bbox.size().y + text_h * 1.4), text_h * 1.1, "SECTION A-A");
+
+    // 3. RIGHT VIEW (+X)
+    let right_shift = right_off - right.bbox.min;
+    for seg in &right.segments {
+        emit_line(&mut dxf, if seg.visible { "VISIBLE" } else { "HIDDEN" }, seg.a + right_shift, seg.b + right_shift);
+    }
+    emit_text(&mut dxf, "BORDER", Vec2::new(right_off.x, right_off.y + right.bbox.size().y + text_h * 1.4), text_h * 1.1, "RIGHT VIEW (+X)");
+
+    emit_text(
+        &mut dxf,
+        "BORDER",
+        Vec2::new(0.0, top.bbox.size().y + text_h * 4.0),
+        text_h * 1.4,
+        &format!("PART: {part_name} (SECTION A-A) | UNITS: MM | ISO 128 / 2768-mK | KYRN B-REP"),
+    );
+    dxf.push_str("0\nENDSEC\n0\nEOF\n");
+    dxf
+}
+
 /// Export a crisp, publication-grade 4-View ISO Engineering Drawing SVG (A3 Landscape 1400x990)
 /// with Top, Front, Right, and Shaded Isometric views, hidden dashed lines, centerlines,
 /// automatic overall & circular Ø/R/tolerance dimensions, and full ISO engineering title block!
 pub fn export_svg_4view(brep: &BRep, solid_id: Option<SolidId>, part_name: &str) -> String {
+    export_svg_4view_inner(brep, solid_id, part_name, false)
+}
+
+/// Export a publication-grade 4-View ISO Engineering Drawing SVG with an orthogonal
+/// **hatched `SECTION A-A` cross-section** (cutting plane `A ── ── A` shown on `TOP VIEW`,
+/// 45° ISO 128 vector hatching + visible internal cavity HLR lines on `SECTION A-A`)!
+pub fn export_svg_4view_section(brep: &BRep, solid_id: Option<SolidId>, part_name: &str) -> String {
+    export_svg_4view_inner(brep, solid_id, part_name, true)
+}
+
+fn export_svg_4view_inner(
+    brep: &BRep,
+    solid_id: Option<SolidId>,
+    part_name: &str,
+    with_section: bool,
+) -> String {
     let idx = brep.build_ray_index(solid_id);
     let idx_ref = &idx;
-    let (top, front, right, iso, mp) = std::thread::scope(|s| {
+    let bb3 = idx.solid_bbox;
+    let hatch_step_mm = (bb3.size().x.max(bb3.size().z) * 0.028).clamp(1.4, 4.5);
+    let (top, front, sec_opt, right, iso, mp) = std::thread::scope(|s| {
         let h_top = s.spawn(|| project_brep_hlr_indexed(brep, solid_id, idx_ref, OrthoView::TOP));
         let h_front =
             s.spawn(|| project_brep_hlr_indexed(brep, solid_id, idx_ref, OrthoView::FRONT));
+        let h_sec = s.spawn(|| {
+            if with_section {
+                Some(project_brep_section_aa(
+                    brep,
+                    solid_id,
+                    idx_ref,
+                    None,
+                    hatch_step_mm,
+                ))
+            } else {
+                None
+            }
+        });
         let h_right =
             s.spawn(|| project_brep_hlr_indexed(brep, solid_id, idx_ref, OrthoView::RIGHT));
         let h_iso =
@@ -799,6 +1206,7 @@ pub fn export_svg_4view(brep: &BRep, solid_id: Option<SolidId>, part_name: &str)
         (
             h_top.join().expect("SVG TOP HLR panicked"),
             h_front.join().expect("SVG FRONT HLR panicked"),
+            h_sec.join().expect("SVG SECTION A-A panicked"),
             h_right.join().expect("SVG RIGHT HLR panicked"),
             h_iso.join().expect("SVG ISO HLR panicked"),
             mp,
@@ -826,6 +1234,12 @@ pub fn export_svg_4view(brep: &BRep, solid_id: Option<SolidId>, part_name: &str)
              .border { fill: none; stroke: #0f172a; stroke-width: 2.2; }\n\
              .grid-line { fill: none; stroke: #cbd5e1; stroke-width: 0.8; }\n\
              .vis { fill: none; stroke: #0f172a; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }\n\
+             .sec-cut { fill: none; stroke: #0f172a; stroke-width: 2.05; stroke-linecap: round; stroke-linejoin: round; }\n\
+             .sec-bg { fill: none; stroke: #334155; stroke-width: 1.25; stroke-linecap: round; stroke-linejoin: round; }\n\
+             .hatch { fill: none; stroke: #475569; stroke-width: 0.78; }\n\
+             .cut-plane { fill: none; stroke: #0f172a; stroke-width: 1.4; stroke-dasharray: 16,4,3,4,3,4; }\n\
+             .cut-end { fill: none; stroke: #0f172a; stroke-width: 3.4; stroke-linecap: butt; }\n\
+             .cut-lbl { font-family: 'Helvetica Neue', Arial, sans-serif; font-size: 15px; fill: #0f172a; font-weight: 800; }\n\
              .hid { fill: none; stroke: #64748b; stroke-width: 0.95; stroke-dasharray: 6,3.5; }\n\
              .cen { fill: none; stroke: #dc2626; stroke-width: 0.8; stroke-dasharray: 12,3,2,3; }\n\
              .dim { fill: none; stroke: #1d4ed8; stroke-width: 0.95; }\n\
@@ -854,7 +1268,8 @@ pub fn export_svg_4view(brep: &BRep, solid_id: Option<SolidId>, part_name: &str)
                         cy: f64,
                         scale: f64,
                         title_pos: (f64, f64),
-                        q_bounds: (f64, f64, f64, f64)| {
+                        q_bounds: (f64, f64, f64, f64),
+                        avoid_cut_y: Option<f64>| {
         let mid = pv.bbox.center();
         let map = |p: Vec2| -> (f64, f64) { (cx + (p.x - mid.x) * scale, cy - (p.y - mid.y) * scale) };
         let (qx0, qy0, qx1, qy1) = q_bounds;
@@ -960,6 +1375,14 @@ pub fn export_svg_4view(brep: &BRep, solid_id: Option<SolidId>, part_name: &str)
         let mut placed_labels: Vec<(f64, f64)> = Vec::new();
         let (bx0, by_bot) = map(pv.bbox.min);
         let (bx1, by_top) = map(pv.bbox.max);
+        // Reserve clear space around the `A ── ── A` cutting-plane arrow & label band!
+        if let Some(cut_y_world) = avoid_cut_y {
+            let (_, ty) = map(Vec2::new(0.0, cut_y_world));
+            for dy in [-36.0_f64, -18.0, 0.0] {
+                placed_labels.push((bx0 - 24.0, ty + dy));
+                placed_labels.push((bx1 + 56.0, ty + dy));
+            }
+        }
 
         for (ci, (_, c, count, cb_info)) in unique_callouts.into_iter().enumerate() {
             let (ccx, ccy) = map(c.center);
@@ -1115,13 +1538,106 @@ pub fn export_svg_4view(brep: &BRep, solid_id: Option<SolidId>, part_name: &str)
     };
 
     // Third-Angle Projection layout:
-    // Top-Left: TOP VIEW (+Z)
-    // Bottom-Left: FRONT VIEW (-Y)
+    // Top-Left: TOP VIEW (+Z) [+ ISO cutting plane A──A when section enabled]
+    // Bottom-Left: FRONT VIEW (-Y) OR Orthogonal SECTION A-A (hatched!)
     // Bottom-Right: RIGHT VIEW (+X) (leaving room at bottom-right for ISO Title Block)
     // Top-Right: SHADED ISOMETRIC VIEW
-    render_ortho(&mut svg, &top, 355.0, 260.0, ortho_scale * 0.72, (48.0, 56.0), (35.0, 40.0, 692.0, 488.0));
-    render_ortho(&mut svg, &front, 355.0, 725.0, ortho_scale * 0.72, (48.0, 522.0), (35.0, 502.0, 692.0, 954.0));
-    render_ortho(&mut svg, &right, 1005.0, 665.0, ortho_scale * 0.70, (722.0, 522.0), (706.0, 502.0, 1365.0, 818.0));
+    render_ortho(&mut svg, &top, 355.0, 260.0, ortho_scale * 0.72, (48.0, 56.0), (35.0, 40.0, 692.0, 488.0), sec_opt.as_ref().map(|s| s.cut_y));
+    if let Some(ref sec) = sec_opt {
+        // Draw ISO 128 cutting-plane indicator A ── ── A across TOP VIEW (+Z)!
+        let t_scale = ortho_scale * 0.72;
+        let t_mid = top.bbox.center();
+        let tx0 = 355.0 + (top.bbox.min.x - t_mid.x) * t_scale;
+        let tx1 = 355.0 + (top.bbox.max.x - t_mid.x) * t_scale;
+        let ty = 260.0 - (sec.cut_y - t_mid.y) * t_scale;
+        let lx = (tx0 - 26.0).max(52.0);
+        // Extend cleanly PAST the right vertical height dimension line (`tx1 + 32.0`) so `A` never collides!
+        let rx = (tx1 + 56.0).min(676.0);
+        svg.push_str(&format!(
+            "<g>\n\
+               <line class=\"cut-plane\" x1=\"{lx:.1}\" y1=\"{ty:.1}\" x2=\"{rx:.1}\" y2=\"{ty:.1}\"/>\n\
+               <line class=\"cut-end\" x1=\"{lx:.1}\" y1=\"{ty:.1}\" x2=\"{:.1}\" y2=\"{ty:.1}\"/>\n\
+               <line class=\"cut-end\" x1=\"{:.1}\" y1=\"{ty:.1}\" x2=\"{rx:.1}\" y2=\"{ty:.1}\"/>\n\
+               <line stroke=\"#0f172a\" stroke-width=\"1.8\" x1=\"{:.1}\" y1=\"{ty:.1}\" x2=\"{:.1}\" y2=\"{:.1}\"/>\n\
+               <polygon points=\"{:.1},{:.1} {:.1},{:.1} {:.1},{:.1}\" fill=\"#0f172a\"/>\n\
+               <text class=\"cut-lbl\" x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"middle\">A</text>\n\
+               <line stroke=\"#0f172a\" stroke-width=\"1.8\" x1=\"{:.1}\" y1=\"{ty:.1}\" x2=\"{:.1}\" y2=\"{:.1}\"/>\n\
+               <polygon points=\"{:.1},{:.1} {:.1},{:.1} {:.1},{:.1}\" fill=\"#0f172a\"/>\n\
+               <text class=\"cut-lbl\" x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"middle\">A</text>\n\
+             </g>\n",
+            lx + 18.0,
+            rx - 18.0,
+            // Left arrow pointing UP (+Y, into kept rear half)
+            lx + 5.0, lx + 5.0, ty - 18.0,
+            lx + 5.0, ty - 26.0, lx + 0.5, ty - 15.0, lx + 9.5, ty - 15.0,
+            lx + 5.0, ty - 31.0,
+            // Right arrow pointing UP (+Y, into kept rear half)
+            rx - 5.0, rx - 5.0, ty - 18.0,
+            rx - 5.0, ty - 26.0, rx - 9.5, ty - 15.0, rx - 0.5, ty - 15.0,
+            rx - 5.0, ty - 31.0,
+        ));
+
+        // Render Orthogonal SECTION A-A in the Bottom-Left quadrant!
+        let cx = 355.0_f64;
+        let cy = 725.0_f64;
+        let s_scale = ortho_scale * 0.72;
+        let f_mid = front.bbox.center();
+        let smap = |p: Vec2| -> (f64, f64) { (cx + (p.x - f_mid.x) * s_scale, cy - (p.y - f_mid.y) * s_scale) };
+        svg.push_str("<g>\n");
+        // 1. 45° ISO 128 hatch lines (solid cut metal)
+        for &(a, b) in &sec.hatch_lines {
+            let (x0, y0) = smap(a);
+            let (x1, y1) = smap(b);
+            svg.push_str(&format!(
+                "<line class=\"hatch\" x1=\"{x0:.2}\" y1=\"{y0:.2}\" x2=\"{x1:.2}\" y2=\"{y1:.2}\"/>\n"
+            ));
+        }
+        // 2. Visible rear background lines (internal stepped bores, cavities, fillets behind cut plane)
+        for seg in &sec.bg_segments {
+            let (x0, y0) = smap(seg.a);
+            let (x1, y1) = smap(seg.b);
+            svg.push_str(&format!(
+                "<line class=\"sec-bg\" x1=\"{x0:.2}\" y1=\"{y0:.2}\" x2=\"{x1:.2}\" y2=\"{y1:.2}\"/>\n"
+            ));
+        }
+        // 3. Bold section-plane cut outlines
+        for &(a, b) in &sec.cut_outline {
+            let (x0, y0) = smap(a);
+            let (x1, y1) = smap(b);
+            svg.push_str(&format!(
+                "<line class=\"sec-cut\" x1=\"{x0:.2}\" y1=\"{y0:.2}\" x2=\"{x1:.2}\" y2=\"{y1:.2}\"/>\n"
+            ));
+        }
+        // Overall width & height dimensions on SECTION A-A
+        let (x0, y_bot) = smap(front.bbox.min);
+        let (x1, y_top) = smap(front.bbox.max);
+        let dim_y = y_bot + 30.0;
+        svg.push_str(&format!(
+            "<line class=\"dim\" x1=\"{x0:.1}\" y1=\"{:.1}\" x2=\"{x0:.1}\" y2=\"{:.1}\"/>\n\
+             <line class=\"dim\" x1=\"{x1:.1}\" y1=\"{:.1}\" x2=\"{x1:.1}\" y2=\"{:.1}\"/>\n\
+             <line class=\"dim\" x1=\"{x0:.1}\" y1=\"{dim_y:.1}\" x2=\"{x1:.1}\" y2=\"{dim_y:.1}\" marker-start=\"url(#arrow)\" marker-end=\"url(#arrow)\"/>\n\
+             <text class=\"dim-txt\" x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"middle\">{:.2} ±0.10</text>\n",
+            y_bot + 4.0, dim_y + 6.0, y_bot + 4.0, dim_y + 6.0,
+            0.5 * (x0 + x1), dim_y - 5.0, front.bbox.size().x
+        ));
+        let dim_x = x1 + 32.0;
+        svg.push_str(&format!(
+            "<line class=\"dim\" x1=\"{:.1}\" y1=\"{y_top:.1}\" x2=\"{:.1}\" y2=\"{y_top:.1}\"/>\n\
+             <line class=\"dim\" x1=\"{:.1}\" y1=\"{y_bot:.1}\" x2=\"{:.1}\" y2=\"{y_bot:.1}\"/>\n\
+             <line class=\"dim\" x1=\"{dim_x:.1}\" y1=\"{y_top:.1}\" x2=\"{dim_x:.1}\" y2=\"{y_bot:.1}\" marker-start=\"url(#arrow)\" marker-end=\"url(#arrow)\"/>\n\
+             <text class=\"dim-txt\" x=\"{:.1}\" y=\"{:.1}\" transform=\"rotate(-90,{:.1},{:.1})\" text-anchor=\"middle\">{:.2} ±0.10</text>\n",
+            x1 + 4.0, dim_x + 6.0, x1 + 4.0, dim_x + 6.0,
+            dim_x - 6.0, 0.5 * (y_top + y_bot), dim_x - 6.0, 0.5 * (y_top + y_bot),
+            front.bbox.size().y
+        ));
+        svg.push_str(&format!(
+            "<text class=\"view-lbl\" x=\"48.0\" y=\"522.0\">SECTION A-A (Y = {:.2} MM, ISO 128)</text>\n</g>\n",
+            sec.cut_y
+        ));
+    } else {
+        render_ortho(&mut svg, &front, 355.0, 725.0, ortho_scale * 0.72, (48.0, 522.0), (35.0, 502.0, 692.0, 954.0), None);
+    }
+    render_ortho(&mut svg, &right, 1005.0, 665.0, ortho_scale * 0.70, (722.0, 522.0), (706.0, 502.0, 1365.0, 818.0), None);
 
     // ASME Y14.5 / ISO 1101 GD&T Feature Control Frames & Datum A Base Indicator (pure SVG vectors!)
     {
@@ -1360,5 +1876,14 @@ mod tests {
         assert!(svg.contains("TOP VIEW (+Z)"));
         assert!(svg.contains("Ø30.00"));
         assert!(svg.contains("ISO 2768-mK"));
+
+        let sec_svg = export_svg_4view_section(&b, Some(SolidId(0)), "shaft");
+        assert!(sec_svg.contains("SECTION A-A"));
+        assert!(sec_svg.contains("class=\"hatch\""));
+        assert!(sec_svg.contains("class=\"cut-plane\""));
+
+        let sec_dxf = export_dxf_section(&b, Some(SolidId(0)), "shaft");
+        assert!(sec_dxf.contains("SECTION A-A"));
+        assert!(sec_dxf.contains("\nHATCH\n"));
     }
 }

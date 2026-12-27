@@ -7,7 +7,10 @@ pub mod mesh_io;
 pub mod step;
 pub mod step_import;
 
-pub use drawing::{export_dxf, export_svg_4view, project_brep_hlr, OrthoView, ProjectedView};
+pub use drawing::{
+    export_dxf, export_dxf_section, export_svg_4view, export_svg_4view_section, project_brep_hlr,
+    project_brep_section_aa, OrthoView, ProjectedView, SectionView,
+};
 pub use mesh_io::{export_3mf, export_glb, export_stl_ascii, export_stl_binary};
 pub use step::{
     export_step, export_step_assembly, export_step_assembly_styled, validate_step,

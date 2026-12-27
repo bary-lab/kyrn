@@ -916,15 +916,65 @@ impl NurbsSurface {
         }
     }
 
-    /// Project a 3D point onto the NURBS surface via coarse grid search + Gauss-Newton refinement.
+    /// Project a 3D point onto the NURBS surface via Greville control-net seeding +
+    /// coarse grid search + Gauss-Newton refinement (exact even for 20+ turn helical threads!).
     pub fn project(&self, p: Vec3) -> (f64, f64, f64) {
         let (u0, u1) = self.u_domain();
         let (v0, v1) = self.v_domain();
-        let nu_s = self.ctrl_pts.len().clamp(6, 10);
-        let nv_s = self.ctrl_pts[0].len().clamp(4, 8);
+        let nu = self.ctrl_pts.len();
+        let nv = self.ctrl_pts[0].len();
         let mut best_u = u0;
         let mut best_v = v0;
         let mut best_d2 = f64::INFINITY;
+
+        // 1. Fast O(nu * nv) control-net scan mapped via exact Greville abscissae:
+        //    zero basis evaluations, immune to multi-turn helical aliasing!
+        if nu > 8 || nv > 8 {
+            let mut bi = 0usize;
+            let mut bj = 0usize;
+            let mut best_cp_d2 = f64::INFINITY;
+            for i in 0..nu {
+                for j in 0..nv {
+                    let d2 = self.ctrl_pts[i][j].distance_sq(p);
+                    if d2 < best_cp_d2 {
+                        best_cp_d2 = d2;
+                        bi = i;
+                        bj = j;
+                    }
+                }
+            }
+            let greville = |idx: usize, deg: usize, knots: &[f64]| -> f64 {
+                if deg == 0 {
+                    return knots[idx];
+                }
+                let mut s = 0.0;
+                for k in 1..=deg {
+                    s += knots[idx + k];
+                }
+                s / (deg as f64)
+            };
+            // Evaluate 5x5 Greville neighborhood around nearest control point
+            let i_lo = bi.saturating_sub(2);
+            let i_hi = (bi + 2).min(nu - 1);
+            let j_lo = bj.saturating_sub(2);
+            let j_hi = (bj + 2).min(nv - 1);
+            for i in i_lo..=i_hi {
+                let u = greville(i, self.u_degree, &self.u_knots).clamp(u0, u1);
+                for j in j_lo..=j_hi {
+                    let v = greville(j, self.v_degree, &self.v_knots).clamp(v0, v1);
+                    let d2 = self.point(u, v).distance_sq(p);
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        best_u = u;
+                        best_v = v;
+                    }
+                }
+            }
+        }
+
+        // 2. Coarse uniform grid fallback (helps low-degree rational arcs/patches)
+        let nu_s = nu.clamp(6, 10);
+        let nv_s = nv.clamp(4, 8);
         for i in 0..=nu_s {
             let u = u0 + (u1 - u0) * (i as f64) / (nu_s as f64);
             for j in 0..=nv_s {

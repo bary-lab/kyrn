@@ -1,0 +1,34 @@
+// Industrial Assembly 8: Helical Gear Drive & Solid 3D ISO M12x1.75 Threaded Bolt Assembly
+// Showcases:
+// - 18° Right-Handed Twisted Bicubic-NURBS Helical Spur Gear (m=2.0mm, z=14, Brass)
+// - Precision Anodized-Blue Chamfered Thrust Washer positioned via `mate_flush`
+// - Monolithic Hardened-Steel ISO 68-1 M12x1.75 60° 3D Solid Screw Thread (`iso_thread`)
+//   with Flanged Hex Bolt Head positioned via `mate_coaxial` & `mate_flush`
+// - Zero hard clashes + valid colored ISO-10303-21 STEP AP242 output!
+
+let gear = helical_gear(m=2.0mm, z=14, h=14mm, beta=18deg, right_handed=true)
+  | hole(at=(0, 0, 14mm), axis="-z", d=12.6mm, depth="through")
+
+let washer = cylinder(d=24mm, h=2.5mm, at=(0, 0, 0))
+  | edges(on_face="top", outer=true) | chamfer(d=0.6mm)
+  | hole(at=(0, 0, 2.5mm), axis="-z", d=12.6mm, depth="through")
+
+// Solid 3D ISO M12x1.75 Bolt: 60° helical thread core + machined hex head cap
+let thread_shank = iso_thread(d=12mm, pitch=1.75mm, length=26mm, at=(0, 0, -9mm))
+let bolt_flange = cylinder(d=18.4mm, h=1.4mm, at=(0, 0, 17.0mm))
+  | edges(on_face="top", outer=true) | chamfer(d=0.4mm)
+let bolt_hex = polygon(sides=6, r=10.6mm)
+  | extrude(h=7.2mm, at=(0, 0, 18.4mm))
+let bolt_head = bolt_flange | union(bolt_hex)
+
+assembly iso_bolt_helical_gear_assembly {
+    instance(gear,         name="helical_gear_z14_18deg", material="brass")
+    instance(washer,       name="thrust_washer_m12",      material="blue")
+    instance(thread_shank, name="iso_m12x175_thread",     material="steel")
+    instance(bolt_head,    name="hex_bolt_head_m12",      material="titanium")
+    mate_coaxial(part="thrust_washer_m12", target="helical_gear_z14_18deg")
+    mate_flush(part="thrust_washer_m12", target="helical_gear_z14_18deg", face="bottom", target_face="top", offset=0.2mm)
+    mate_coaxial(part="hex_bolt_head_m12", target="iso_m12x175_thread")
+    mate_flush(part="hex_bolt_head_m12", target="thrust_washer_m12", face="bottom", target_face="top", offset=0.2mm)
+    mate_flush(part="iso_m12x175_thread", target="hex_bolt_head_m12", face="top", target_face="bottom", offset=-0.15mm)
+}

@@ -1,0 +1,23 @@
+// Industrial Part 9: CNC Sheet Metal 2-Bend Z-Bracket with DIN 6935 K-Factor Flat Pattern
+// Showcases:
+// - True analytic B-Rep bent sheet metal (`PLANE` flanges + exact `CYLINDRICAL_SURFACE` bend arcs)
+// - 4x M5 clearance mounting holes cut normal to lower and upper flanges
+// - Automatic DIN 6935 K-factor (K=0.44) flat blank calculation & laser-cut DXF (`--flat-dxf`)
+//   with separate `CUT` (outer blank + circular holes), `BEND` (dashed bend centerlines), and `DIM` layers!
+
+part sheet_metal_z_bracket {
+    sheet_metal(
+        width=46mm,
+        t=2.5mm,
+        bend_r=3.0mm,
+        k=0.44,
+        base=34mm,
+        bends=[(90deg, 28mm), (-90deg, 34mm)],
+        holes=[
+            [0, 14mm, -13mm, 5.5mm],
+            [0, 14mm,  13mm, 5.5mm],
+            [2, 20mm, -13mm, 5.5mm],
+            [2, 20mm,  13mm, 5.5mm]
+        ]
+    )
+}

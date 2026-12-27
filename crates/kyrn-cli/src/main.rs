@@ -7,8 +7,9 @@ use audit::run_engineering_audit;
 use kyrn_brep::{SolidId, TessellationConfig, TriMesh};
 use kyrn_dsl::eval_script;
 use kyrn_io::{
-    export_3mf, export_dxf, export_glb, export_step, export_step_assembly_styled,
-    export_stl_binary, export_svg_4view, import_step, validate_step, StepAssemblyPart, StepSchema,
+    export_3mf, export_dxf, export_dxf_section, export_glb, export_step,
+    export_step_assembly_styled, export_stl_binary, export_svg_4view, export_svg_4view_section,
+    import_step, validate_step, StepAssemblyPart, StepSchema,
 };
 use kyrn_ops::{density_g_cm3, material_step_rgb, Assembly, ClashStatus};
 use std::env;
@@ -22,7 +23,9 @@ fn print_help() {
          USAGE:\n\
            kyrn build <file.kyrn> [--step out.step] [--ap214|--ap242] [--stl out.stl]\n\
                                   [--3mf out.3mf] [--glb out.glb] [--dxf out.dxf]\n\
-                                  [--svg out.svg] [--png out.png] [--quad out_quad.png]\n\
+                                  [--section-dxf out_sec.dxf] [--flat-dxf flat.dxf]\n\
+                                  [--svg out.svg] [--section-svg out_sec.svg]\n\
+                                  [--png out.png] [--quad out_quad.png]\n\
                                   [--material aluminum|steel|titanium|blue|brass]\n\
            kyrn eval  <file.kyrn> [--material aluminum|steel|titanium] [--min-wall 1.5] [--json]\n\
            kyrn render <file.kyrn> -o <out.png> [--quad] [--width 800] [--height 600]\n\
@@ -86,8 +89,10 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     let mut tmf_out: Option<String> = None;
     let mut glb_out: Option<String> = None;
     let mut dxf_out: Option<String> = None;
+    let mut section_dxf_out: Option<String> = None;
     let mut flat_dxf_out: Option<String> = None;
     let mut svg_out: Option<String> = None;
+    let mut section_svg_out: Option<String> = None;
     let mut png_out: Option<String> = None;
     let mut quad_out: Option<String> = None;
     let mut schema = StepSchema::Ap242;
@@ -118,6 +123,10 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
                 i += 1;
                 dxf_out = args.get(i).cloned();
             }
+            "--section-dxf" => {
+                i += 1;
+                section_dxf_out = args.get(i).cloned();
+            }
             "--flat-dxf" => {
                 i += 1;
                 flat_dxf_out = args.get(i).cloned();
@@ -125,6 +134,10 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
             "--svg" => {
                 i += 1;
                 svg_out = args.get(i).cloned();
+            }
+            "--section-svg" => {
+                i += 1;
+                section_svg_out = args.get(i).cloned();
             }
             "--png" => {
                 i += 1;
@@ -211,6 +224,11 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         fs::write(p, &s).map_err(|e| e.to_string())?;
         println!("  DXF  -> {p} ({} bytes)", s.len());
     }
+    if let Some(ref p) = section_dxf_out {
+        let s = export_dxf_section(&out.solid, Some(SolidId(0)), &out.part_name);
+        fs::write(p, &s).map_err(|e| e.to_string())?;
+        println!("  SDXF -> {p} ({} bytes, SECTION A-A)", s.len());
+    }
     if let Some(ref p) = flat_dxf_out {
         let fp = out
             .flat_pattern
@@ -231,6 +249,11 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         let s = export_svg_4view(&out.solid, Some(SolidId(0)), &out.part_name);
         fs::write(p, &s).map_err(|e| e.to_string())?;
         println!("  SVG  -> {p} ({} bytes)", s.len());
+    }
+    if let Some(ref p) = section_svg_out {
+        let s = export_svg_4view_section(&out.solid, Some(SolidId(0)), &out.part_name);
+        fs::write(p, &s).map_err(|e| e.to_string())?;
+        println!("  SSVG -> {p} ({} bytes, SECTION A-A)", s.len());
     }
 
     #[cfg(feature = "render")]

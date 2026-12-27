@@ -302,10 +302,11 @@ impl Curve3D {
                     })
                     .collect()
             }
-            Self::Nurbs(_) => {
-                // Recursive adaptive chord-error subdivision
+            Self::Nurbs(nc) => {
+                // Recursive adaptive chord-error subdivision seeded at control-point density
+                // (prevents multi-turn helical curves from aliasing across turns!).
                 let mut out = vec![(t0, self.point(t0))];
-                let init_n = 8usize;
+                let init_n = nc.ctrl_pts.len().clamp(8, 256);
                 for i in 0..init_n {
                     let a = t0 + (t1 - t0) * (i as f64) / (init_n as f64);
                     let b = t0 + (t1 - t0) * ((i + 1) as f64) / (init_n as f64);

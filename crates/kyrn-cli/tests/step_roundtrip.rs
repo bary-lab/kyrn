@@ -191,8 +191,9 @@ fn test_industrial_assemblies_6_and_7_zero_clash_and_step_roundtrip() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let root = manifest_dir.parent().unwrap().parent().unwrap();
     for (rel, exp_bodies) in [
-        ("examples/06_planetary_gearbox_assembly.kyrn", 7usize),
+        ("examples/06_planetary_gearbox_assembly.kyrn", 8usize),
         ("examples/07_helical_spring_valve_assembly.kyrn", 4usize),
+        ("examples/08_iso_bolt_and_helical_gear.kyrn", 4usize),
     ] {
         let src = fs::read_to_string(root.join(rel)).expect("read assembly");
         let out = eval_script(&src).expect("eval assembly");

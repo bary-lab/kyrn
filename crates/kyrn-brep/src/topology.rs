@@ -461,10 +461,15 @@ impl BRep {
                 (u_anchor, v_anchor, 0.0)
             } else if let Surface::Nurbs(ref ns) = surf {
                 let (un, vn, dn) = ns.project_near(p, cur_u, cur_v);
-                if dn < 1e-2 {
+                if dn < 1e-4 {
                     (un, vn, dn)
                 } else {
-                    ns.project(p)
+                    let (ug, vg, dg) = ns.project(p);
+                    if dg < dn {
+                        (ug, vg, dg)
+                    } else {
+                        (un, vn, dn)
+                    }
                 }
             } else {
                 surf.project(p)

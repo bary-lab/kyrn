@@ -482,8 +482,8 @@ fn compute_uv_steps(surface: &Surface, outer: &[Vec2], cfg: TessellationConfig) 
         Surface::Nurbs(ns) => {
             let nu_ctrl = ns.ctrl_pts.len();
             let nv_ctrl = ns.ctrl_pts.first().map(|r| r.len()).unwrap_or(2);
-            let su = (nu_ctrl.saturating_mul(2)).clamp(10, 160) as f64;
-            let sv = (nv_ctrl.saturating_mul(2)).clamp(10, 160) as f64;
+            let su = (nu_ctrl.saturating_mul(2)).clamp(10, 320) as f64;
+            let sv = (nv_ctrl.saturating_mul(2)).clamp(10, 360) as f64;
             (du / su, dv / sv)
         }
         Surface::Plane { .. } => (du, dv),
@@ -517,8 +517,8 @@ fn try_tessellate_rect_uv_grid(
     if du < 1e-7 || dv < 1e-7 {
         return None;
     }
-    let tol_u = du * 1e-3 + 1e-5;
-    let tol_v = dv * 1e-3 + 1e-5;
+    let tol_u = du * 2e-5 + 1e-6;
+    let tol_v = dv * 2e-5 + 1e-6;
 
     // Verify EVERY boundary vertex lies strictly on one of the 4 sides of [min_u, max_u] x [min_v, max_v]
     for &p in outer {
@@ -531,29 +531,35 @@ fn try_tessellate_rect_uv_grid(
         }
     }
 
-    // Collect the 4 boundary chains with their indices into `outer`
+    // Collect the 4 boundary chains with their indices into `outer`.
+    // Only the 4 true corner vertices belong to two adjacent chains; strictly-interior side vertices
+    // are never aliased into an orthogonal chain even on 1000-point multi-turn helical rail edges!
     let mut bot: Vec<(f64, usize)> = Vec::new();
     let mut top: Vec<(f64, usize)> = Vec::new();
     let mut left: Vec<(f64, usize)> = Vec::new();
     let mut right: Vec<(f64, usize)> = Vec::new();
     for (idx, &p) in outer.iter().enumerate() {
-        if (p.y - min_v).abs() <= tol_v {
+        let on_b = (p.y - min_v).abs() <= tol_v;
+        let on_t = (p.y - max_v).abs() <= tol_v;
+        let on_l = (p.x - min_u).abs() <= tol_u;
+        let on_r = (p.x - max_u).abs() <= tol_u;
+        if on_b {
             bot.push((p.x, idx));
         }
-        if (p.y - max_v).abs() <= tol_v {
+        if on_t {
             top.push((p.x, idx));
         }
-        if (p.x - min_u).abs() <= tol_u {
+        if on_l {
             left.push((p.y, idx));
         }
-        if (p.x - max_u).abs() <= tol_u {
+        if on_r {
             right.push((p.y, idx));
         }
     }
-    bot.sort_by(|a, b| a.0.total_cmp(&b.0));
-    top.sort_by(|a, b| a.0.total_cmp(&b.0));
-    left.sort_by(|a, b| a.0.total_cmp(&b.0));
-    right.sort_by(|a, b| a.0.total_cmp(&b.0));
+    bot.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| outer[a.1].y.total_cmp(&outer[b.1].y)));
+    top.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| outer[b.1].y.total_cmp(&outer[a.1].y)));
+    left.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| outer[a.1].x.total_cmp(&outer[b.1].x)));
+    right.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| outer[b.1].x.total_cmp(&outer[a.1].x)));
 
     // Must have all 4 corners properly anchored
     if bot.len() < 2 || top.len() < 2 || left.len() < 2 || right.len() < 2 {
@@ -568,11 +574,11 @@ fn try_tessellate_rect_uv_grid(
     }
 
     let (u_step, v_step) = compute_uv_steps(surface, outer, cfg);
-    let nu_step = ((du / u_step).ceil() as usize).clamp(2, 180);
-    let nv_step = ((dv / v_step).ceil() as usize).clamp(2, 180);
-    // Match boundary sampling density on high-resolution curved borders (e.g. helical seam edges!)
-    let nu = nu_step.max((bot.len().max(top.len()) - 1).min(180)).max(2);
-    let nv = nv_step.max((left.len().max(right.len()) - 1).min(180)).max(2);
+    let nu_step = ((du / u_step).ceil() as usize).clamp(2, 320);
+    let nv_step = ((dv / v_step).ceil() as usize).clamp(2, 480);
+    // Match boundary sampling density on high-resolution curved borders (e.g. multi-turn threads/helices!)
+    let nu = nu_step.max((bot.len().max(top.len()) - 1).min(320)).max(2);
+    let nv = nv_step.max((left.len().max(right.len()) - 1).min(480)).max(2);
 
     // Start `uvs` with the exact `outer` boundary vertices (preserving exact indices 0..outer.len())
     let mut uvs: Vec<Vec2> = outer.to_vec();
