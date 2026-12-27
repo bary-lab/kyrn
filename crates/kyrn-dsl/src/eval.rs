@@ -6,11 +6,12 @@ use kyrn_ops::{
     add_hole, chamfer_edges, chamfer_edges_angle, chamfer_edges_asymmetric, draft_solid,
     extrude_profile, fillet_edges, intersect, loft_profiles, make_box, make_cone, make_cylinder,
     make_helical_gear, make_helical_spring, make_hole_tool, make_internal_ring_gear,
-    make_iso_metric_thread, make_sphere, make_torus, mirror_solid,
+    make_iso_metric_thread, make_sheet_metal_part, make_sphere, make_torus, mirror_solid,
     pattern_circular_subtract, pattern_circular_union, pattern_linear_subtract,
     pattern_linear_union, revolve_profile, shell_solid, subtract, sweep_helix,
-    sweep_pipe_polyline, sweep_profile, union, Assembly, EdgeQuery, EdgeSelector, ExtrudeOptions,
-    FaceQuery, FaceSelector, HoleSpec, RevolveOptions,
+    sweep_pipe_polyline, sweep_profile, union, Assembly, BendFlange, EdgeQuery, EdgeSelector,
+    ExtrudeOptions, FaceQuery, FaceSelector, FlatPattern, HoleSpec, RevolveOptions, SheetHole,
+    SheetMetalSpec,
 };
 use kyrn_sketch::{involute_gear_loop, Constraint, GearSpec, Loop2D, Profile2D, Sketch};
 use std::collections::HashMap;
@@ -28,6 +29,7 @@ pub struct EvalOutput {
     pub part_name: String,
     pub solid: BRep,
     pub assembly: Option<Assembly>,
+    pub flat_pattern: Option<FlatPattern>,
     pub features: Vec<FeatureRecord>,
     pub sketch_reports: Vec<(String, kyrn_sketch::SolveReport)>,
     pub sketch_svgs: Vec<(String, String)>,
@@ -62,6 +64,7 @@ struct Env {
     sketch_reports: Vec<(String, kyrn_sketch::SolveReport)>,
     sketch_svgs: Vec<(String, String)>,
     assembly: Option<Assembly>,
+    flat_pattern: Option<FlatPattern>,
     part_name: String,
 }
 
@@ -79,6 +82,7 @@ impl Env {
             sketch_reports: Vec::new(),
             sketch_svgs: Vec::new(),
             assembly: None,
+            flat_pattern: None,
             part_name: "kyrn_part".to_string(),
         }
     }
@@ -396,6 +400,77 @@ impl Env {
                     "iso_thread",
                 );
                 self.record("iso_thread", &s);
+                Ok(Value::Solid(s))
+            }
+            "sheet_metal" | "sheet_bracket" => {
+                let width = kw
+                    .get("width")
+                    .or_else(|| kw.get("w"))
+                    .and_then(|v| v.as_num().ok())
+                    .unwrap_or(40.0);
+                let thickness = kw
+                    .get("t")
+                    .or_else(|| kw.get("thickness"))
+                    .and_then(|v| v.as_num().ok())
+                    .unwrap_or(2.0);
+                let bend_radius = kw
+                    .get("bend_r")
+                    .or_else(|| kw.get("r"))
+                    .and_then(|v| v.as_num().ok())
+                    .unwrap_or(thickness);
+                let k_factor = kw
+                    .get("k")
+                    .or_else(|| kw.get("k_factor"))
+                    .and_then(|v| v.as_num().ok())
+                    .unwrap_or(0.44);
+                let base_flat_length = kw
+                    .get("base")
+                    .or_else(|| kw.get("base_length"))
+                    .and_then(|v| v.as_num().ok())
+                    .unwrap_or(30.0);
+                let mut bends = Vec::new();
+                if let Some(Value::List(bl)) = kw.get("bends") {
+                    for item in bl {
+                        match item {
+                            Value::Vec2(v) => bends.push(BendFlange {
+                                bend_angle_rad: v.x,
+                                flat_length: v.y,
+                            }),
+                            Value::List(pair) if pair.len() >= 2 => bends.push(BendFlange {
+                                bend_angle_rad: pair[0].as_num()?,
+                                flat_length: pair[1].as_num()?,
+                            }),
+                            _ => return Err("sheet_metal bends must be [(angle, length), ...]".to_string()),
+                        }
+                    }
+                }
+                let mut holes = Vec::new();
+                if let Some(Value::List(hl)) = kw.get("holes") {
+                    for item in hl {
+                        if let Value::List(quad) = item {
+                            if quad.len() >= 4 {
+                                holes.push(SheetHole {
+                                    flange_idx: quad[0].as_num()?.round() as usize,
+                                    dist_along: quad[1].as_num()?,
+                                    y_offset: quad[2].as_num()?,
+                                    diameter: quad[3].as_num()?,
+                                });
+                            }
+                        }
+                    }
+                }
+                let spec = SheetMetalSpec {
+                    width,
+                    thickness,
+                    bend_radius,
+                    k_factor,
+                    base_flat_length,
+                    bends,
+                    holes,
+                };
+                let (s, flat) = make_sheet_metal_part(&spec, "sheet_metal");
+                self.flat_pattern = Some(flat);
+                self.record("sheet_metal", &s);
                 Ok(Value::Solid(s))
             }
             "circle" => {
@@ -1692,6 +1767,7 @@ pub fn eval_script(src: &str) -> Result<EvalOutput, String> {
         part_name: env.part_name,
         solid,
         assembly: env.assembly,
+        flat_pattern: env.flat_pattern,
         features: env.features,
         sketch_reports: env.sketch_reports,
         sketch_svgs: env.sketch_svgs,

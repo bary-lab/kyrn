@@ -11,6 +11,7 @@ pub mod fillet;
 pub mod primitives;
 pub mod revolve;
 pub mod select;
+pub mod sheet_metal;
 pub mod ssi;
 pub mod sweep_loft;
 
@@ -33,6 +34,10 @@ pub use fillet::{
 pub use primitives::{make_box, make_cone, make_cylinder, make_sphere, make_torus};
 pub use revolve::{revolve_profile, RevolveOptions};
 pub use select::{EdgeQuery, EdgeSelector, FaceQuery, FaceSelector};
+pub use sheet_metal::{
+    compute_flat_pattern, make_sheet_metal_part, BendFlange, FlatBendLine, FlatPattern, SheetHole,
+    SheetMetalSpec,
+};
 pub use sweep_loft::{
     compute_bishop_frames, loft_profiles, make_analytic_torus_elbow, sweep_pipe_polyline,
     sweep_profile,

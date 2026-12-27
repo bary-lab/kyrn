@@ -86,6 +86,7 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     let mut tmf_out: Option<String> = None;
     let mut glb_out: Option<String> = None;
     let mut dxf_out: Option<String> = None;
+    let mut flat_dxf_out: Option<String> = None;
     let mut svg_out: Option<String> = None;
     let mut png_out: Option<String> = None;
     let mut quad_out: Option<String> = None;
@@ -116,6 +117,10 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
             "--dxf" => {
                 i += 1;
                 dxf_out = args.get(i).cloned();
+            }
+            "--flat-dxf" => {
+                i += 1;
+                flat_dxf_out = args.get(i).cloned();
             }
             "--svg" => {
                 i += 1;
@@ -205,6 +210,22 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         let s = export_dxf(&out.solid, Some(SolidId(0)), &out.part_name);
         fs::write(p, &s).map_err(|e| e.to_string())?;
         println!("  DXF  -> {p} ({} bytes)", s.len());
+    }
+    if let Some(ref p) = flat_dxf_out {
+        let fp = out
+            .flat_pattern
+            .as_ref()
+            .ok_or("No sheet_metal(...) feature found in script for --flat-dxf")?;
+        let s = fp.to_dxf(&out.part_name);
+        fs::write(p, &s).map_err(|e| e.to_string())?;
+        println!(
+            "  FLAT -> {p} ({} bytes, blank={:.2}x{:.2}mm, bends={}, holes={})",
+            s.len(),
+            fp.flat_length,
+            fp.width,
+            fp.bend_lines.len(),
+            fp.holes.len()
+        );
     }
     if let Some(ref p) = svg_out {
         let s = export_svg_4view(&out.solid, Some(SolidId(0)), &out.part_name);

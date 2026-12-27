@@ -389,3 +389,12 @@ Tracking every autonomous local milestone (`v0.1.0` → `v1.0.0` → `v2.0.0` �
     - Upgraded `import_step` to resolve NAUO `CONTEXT_DEPENDENT_SHAPE_REPRESENTATION` occurrences via `Transform::from_frame_to_frame` back into full world-space multi-body B-Reps.
   - `kyrn-dsl/src/eval.rs` & `kyrn-cli/src/main.rs`: Exposed `mate_coaxial`, `mate_flush`, `mate_gear_mesh`, automatic prototype tracking on `instance(var, ...)`, and styled NAUO STEP export in CLI `build` / `eval`.
 - **Checks:** `RUSTFLAGS="-D warnings" cargo test --workspace --release` — all 67 tests passed, zero warnings.
+
+
+## v3.9.0 — Sheet Metal Bending & DIN 6935 / K-Factor Flat Pattern Engine (`kyrn-ops`, `kyrn-dsl`, `kyrn-cli`)
+- **Deliverables:**
+  - `kyrn-ops/src/sheet_metal.rs`: Implemented `SheetMetalSpec`, `BendFlange`, `SheetHole`, `FlatPattern`, `compute_flat_pattern`, and `make_sheet_metal_part`:
+    - Generates watertight true analytic B-Rep bent brackets (L/U/Z/Hat channels) with exact inner/outer `CYLINDRICAL_SURFACE` bend fillets and flange-normal punched mounting holes (`< 1e-5` exact volume verified on a 2-bend Z-bracket with 2 holes!).
+    - Computes exact DIN 6935 neutral-axis Bend Allowance ($BA = |\theta| (R_{\text{in}} + K t)$) and exports CNC laser/punch-ready 2D AutoCAD DXF (`FlatPattern::to_dxf`) with `CUT` outer blank & holes, `BEND` dashed centerlines (`UP`/`DOWN` angle, radius, `BA`), and `DIM` blank size metadata.
+  - `kyrn-dsl/src/eval.rs` & `kyrn-cli/src/main.rs`: Exposed `sheet_metal(width=..., t=..., bend_r=..., k=..., base=..., bends=[...], holes=[...])` and `--flat-dxf <out.dxf>` CLI flag.
+- **Checks:** `RUSTFLAGS="-D warnings" cargo test -p kyrn-ops --lib -p kyrn-dsl -p kyrn-cli --release` — all passed, zero warnings.
