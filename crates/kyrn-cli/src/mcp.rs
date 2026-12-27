@@ -8,13 +8,14 @@
 use crate::audit::run_engineering_audit;
 use crate::json::{escape_str, parse_json, Json};
 use kyrn_brep::{FaceId, SolidId, TessellationConfig};
-use kyrn_dsl::eval_script;
+use kyrn_dsl::eval_script_cached;
 use kyrn_geom::Surface;
 use kyrn_io::{
-    export_3mf, export_dxf, export_glb, export_step, export_step_assembly, export_stl_binary,
-    export_svg_4view, StepSchema,
+    export_3mf, export_assembly_html_viewer, export_dxf, export_glb, export_html_viewer,
+    export_step, export_step_assembly_styled, export_stl_binary, export_svg_4view,
+    export_svg_4view_section, StepAssemblyPart, StepSchema, ViewerPart,
 };
-use kyrn_ops::ClashStatus;
+use kyrn_ops::{material_step_rgb, ClashStatus};
 use kyrn_sketch::{Constraint, Sketch};
 use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
@@ -44,7 +45,8 @@ pub fn run_mcp_stdio() {
 
         let resp = match method {
             "initialize" => format!(
-                r#"{{"jsonrpc":"2.0","id":{id_str},"result":{{"protocolVersion":"2024-11-05","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"kyrn","version":"1.0.0"}}}}}}"#
+                r#"{{"jsonrpc":"2.0","id":{id_str},"result":{{"protocolVersion":"2024-11-05","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"kyrn","version":"{}"}}}}}}"#,
+                env!("CARGO_PKG_VERSION")
             ),
             "tools/list" => format!(
                 r#"{{"jsonrpc":"2.0","id":{id_str},"result":{{"tools":[{}]}}}}"#,
@@ -80,7 +82,7 @@ pub fn run_mcp_stdio() {
 
 fn slim_5_tools_schema() -> &'static str {
     concat!(
-        r#"{"name":"kyrn_build","description":"Execute a .kyrn parametric B-Rep CAD script and export STEP AP214/AP242, STL, 3MF, GLB, DXF, SVG, or PNG.","inputSchema":{"type":"object","properties":{"script":{"type":"string"},"step_path":{"type":"string"},"ap242":{"type":"boolean"},"stl_path":{"type":"string"},"threemf_path":{"type":"string"},"glb_path":{"type":"string"},"dxf_path":{"type":"string"},"svg_path":{"type":"string"},"png_path":{"type":"string"}},"required":["script"]}},"#,
+        r#"{"name":"kyrn_build","description":"Execute a .kyrn parametric B-Rep CAD script (with incremental feature-tree cache) and export STEP AP214/AP242, STL, 3MF, GLB, DXF, flat-pattern DXF, SVG/Section A-A SVG, interactive HTML5 3D viewer, or PNG.","inputSchema":{"type":"object","properties":{"script":{"type":"string"},"step_path":{"type":"string"},"ap242":{"type":"boolean"},"stl_path":{"type":"string"},"threemf_path":{"type":"string"},"glb_path":{"type":"string"},"dxf_path":{"type":"string"},"flat_dxf_path":{"type":"string"},"svg_path":{"type":"string"},"section_svg_path":{"type":"string"},"html_path":{"type":"string"},"png_path":{"type":"string"}},"required":["script"]}},"#,
         r#"{"name":"kyrn_eval","description":"Run exact engineering audit: analytic volume, mass, centroid, inertia, Euler topology, STEP conformance, min wall thickness, and CNC accessibility.","inputSchema":{"type":"object","properties":{"script":{"type":"string"},"material":{"type":"string"},"min_wall_mm":{"type":"number"}},"required":["script"]}},"#,
         r#"{"name":"kyrn_render","description":"Render studio PBR + B-Rep feature-edge PNG (single view or 4-view quad sheet with cutaway section).","inputSchema":{"type":"object","properties":{"script":{"type":"string"},"out_path":{"type":"string"},"quad":{"type":"boolean"},"material":{"type":"string"},"camera":{"type":"string"}},"required":["script","out_path"]}},"#,
         r#"{"name":"kyrn_inspect","description":"Inspect B-Rep analytic faces and edges (surface types, radii, normals, coordinates) to guide semantic fillet/hole selection.","inputSchema":{"type":"object","properties":{"script":{"type":"string"}},"required":["script"]}},"#,
@@ -96,7 +98,7 @@ fn dispatch_tool(tool: &str, args: Option<&Json>) -> Result<String, String> {
                 .get("script")
                 .and_then(|v| v.as_str())
                 .ok_or("Missing 'script'")?;
-            let out = eval_script(script)?;
+            let out = eval_script_cached(script)?;
             let mut exported = Vec::new();
             let schema = if args.get("ap242").and_then(|v| v.as_bool()).unwrap_or(true) {
                 StepSchema::Ap242
@@ -105,12 +107,19 @@ fn dispatch_tool(tool: &str, args: Option<&Json>) -> Result<String, String> {
             };
             if let Some(p) = args.get("step_path").and_then(|v| v.as_str()) {
                 let s = if let Some(ref asm) = out.assembly {
-                    let refs: Vec<(&str, &kyrn_brep::BRep)> = asm
+                    let styled: Vec<StepAssemblyPart<'_>> = asm
                         .parts
                         .iter()
-                        .map(|pt| (pt.name.as_str(), &pt.brep))
+                        .map(|pt| StepAssemblyPart {
+                            name: pt.name.as_str(),
+                            brep: &pt.brep,
+                            rgb: material_step_rgb(&pt.material),
+                            proto_key: pt.proto_key.as_deref(),
+                            proto_brep: pt.proto_brep.as_ref(),
+                            placement: pt.placement,
+                        })
                         .collect();
-                    export_step_assembly(&refs, &asm.name, schema)
+                    export_step_assembly_styled(&styled, &asm.name, schema)
                 } else {
                     export_step(&out.solid, Some(SolidId(0)), &out.part_name, schema)
                 };
@@ -142,10 +151,40 @@ fn dispatch_tool(tool: &str, args: Option<&Json>) -> Result<String, String> {
                 std::fs::write(p, dxf).map_err(|e| e.to_string())?;
                 exported.push(format!("dxf:{p}"));
             }
+            if let Some(p) = args.get("flat_dxf_path").and_then(|v| v.as_str()) {
+                if let Some(ref fp) = out.flat_pattern {
+                    std::fs::write(p, fp.to_dxf(&out.part_name)).map_err(|e| e.to_string())?;
+                    exported.push(format!("flat_dxf:{p}"));
+                }
+            }
             if let Some(p) = args.get("svg_path").and_then(|v| v.as_str()) {
                 let svg = export_svg_4view(&out.solid, Some(SolidId(0)), &out.part_name);
                 std::fs::write(p, svg).map_err(|e| e.to_string())?;
                 exported.push(format!("svg:{p}"));
+            }
+            if let Some(p) = args.get("section_svg_path").and_then(|v| v.as_str()) {
+                let svg = export_svg_4view_section(&out.solid, Some(SolidId(0)), &out.part_name);
+                std::fs::write(p, svg).map_err(|e| e.to_string())?;
+                exported.push(format!("section_svg:{p}"));
+            }
+            if let Some(p) = args.get("html_path").and_then(|v| v.as_str()) {
+                let html = if let Some(ref asm) = out.assembly {
+                    let vp: Vec<ViewerPart<'_>> = asm
+                        .parts
+                        .iter()
+                        .map(|pt| ViewerPart {
+                            name: pt.name.as_str(),
+                            material: pt.material.as_str(),
+                            rgb: material_step_rgb(&pt.material),
+                            brep: &pt.brep,
+                        })
+                        .collect();
+                    export_assembly_html_viewer(&asm.name, &vp, None)
+                } else {
+                    export_html_viewer(&out.solid, &out.part_name, "aluminum", material_step_rgb("aluminum"))
+                };
+                std::fs::write(p, html).map_err(|e| e.to_string())?;
+                exported.push(format!("html:{p}"));
             }
             #[cfg(feature = "render")]
             if let Some(p) = args.get("png_path").and_then(|v| v.as_str()) {
@@ -189,7 +228,7 @@ fn dispatch_tool(tool: &str, args: Option<&Json>) -> Result<String, String> {
                 .get("min_wall_mm")
                 .and_then(|v| v.as_f64())
                 .unwrap_or(1.5);
-            let out = eval_script(script)?;
+            let out = eval_script_cached(script)?;
             if let Some(ref asm) = out.assembly {
                 let (total_vol, total_mass, com) = asm.mass_summary();
                 let clashes = asm.check_clashes();
@@ -236,7 +275,7 @@ fn dispatch_tool(tool: &str, args: Option<&Json>) -> Result<String, String> {
                     "brass" => kyrn_render::MaterialPreset::MachinedBrass,
                     _ => kyrn_render::MaterialPreset::Aluminum6061,
                 };
-                let out = eval_script(script)?;
+                let out = eval_script_cached(script)?;
                 let img = if let Some(ref asm) = out.assembly {
                     let render_parts: Vec<(&str, &kyrn_brep::BRep, kyrn_render::MaterialPreset)> =
                         asm.parts
@@ -290,7 +329,7 @@ fn dispatch_tool(tool: &str, args: Option<&Json>) -> Result<String, String> {
                 .get("script")
                 .and_then(|v| v.as_str())
                 .ok_or("Missing 'script'")?;
-            let out = eval_script(script)?;
+            let out = eval_script_cached(script)?;
             let fids = out.solid.solid_faces(SolidId(0));
             let mut face_items = Vec::new();
             for fid in fids {

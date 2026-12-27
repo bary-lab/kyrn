@@ -6,6 +6,7 @@ pub mod drawing;
 pub mod mesh_io;
 pub mod step;
 pub mod step_import;
+pub mod viewer;
 
 pub use drawing::{
     export_dxf, export_dxf_section, export_svg_4view, export_svg_4view_section, project_brep_hlr,
@@ -17,3 +18,4 @@ pub use step::{
     StepAssemblyPart, StepAudit, StepSchema,
 };
 pub use step_import::{import_step, import_step_healed};
+pub use viewer::{export_assembly_html_viewer, export_html_viewer, ViewerPart};

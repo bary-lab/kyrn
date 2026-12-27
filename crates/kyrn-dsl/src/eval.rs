@@ -16,6 +16,223 @@ use kyrn_ops::{
 use kyrn_sketch::{involute_gear_loop, Constraint, GearSpec, Loop2D, Profile2D, Sketch};
 use std::collections::HashMap;
 use std::f64::consts::{PI, TAU};
+use std::sync::{Mutex, OnceLock};
+
+#[inline]
+fn fnv1a_update(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x00000100000001b3);
+    }
+    h
+}
+
+#[inline]
+fn fnv1a_str(s: &str) -> u64 {
+    fnv1a_update(0xcbf29ce484222325, s.as_bytes())
+}
+
+/// Statistics reported by `EvalCache` for AI-agent and benchmark inspection.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CacheStats {
+    pub script_hits: usize,
+    pub prefix_hits: usize,
+    pub pipe_hits: usize,
+    pub misses: usize,
+}
+
+#[derive(Clone)]
+struct EnvSnapshot {
+    vars: HashMap<String, Value>,
+    fns: HashMap<String, FnDefVal>,
+    features: Vec<FeatureRecord>,
+    sketch_reports: Vec<(String, kyrn_sketch::SolveReport)>,
+    sketch_svgs: Vec<(String, String)>,
+    flat_pattern: Option<FlatPattern>,
+    part_name: String,
+    last: Option<Value>,
+}
+
+/// Multi-level Feature-Tree Incremental Evaluation Cache (zero external dependencies):
+/// 1. Full-script cache (instant `< 0.05 ms` repeat `eval`/`render`/`build` turns in MCP).
+/// 2. Statement-prefix snapshot cache (editing trailing mates/assembly/features skips all upstream `let` solids).
+/// 3. Pipe-chain sub-expression cache (tweaking a trailing hole/chamfer/fillet reuses cached upstream B-Rep steps).
+pub struct EvalCache {
+    script_cache: HashMap<u64, EvalOutput>,
+    prefix_cache: HashMap<u64, EnvSnapshot>,
+    pipe_cache: HashMap<u64, (Value, Vec<FeatureRecord>, Option<FlatPattern>)>,
+    pub stats: CacheStats,
+}
+
+impl Default for EvalCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EvalCache {
+    pub fn new() -> Self {
+        Self {
+            script_cache: HashMap::new(),
+            prefix_cache: HashMap::new(),
+            pipe_cache: HashMap::new(),
+            stats: CacheStats::default(),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.script_cache.clear();
+        self.prefix_cache.clear();
+        self.pipe_cache.clear();
+        self.stats = CacheStats::default();
+    }
+
+    /// Evaluate `src` incrementally, reusing cached upstream statement prefixes and pipe-chain B-Rep steps!
+    pub fn eval(&mut self, src: &str) -> Result<EvalOutput, String> {
+        let script_key = fnv1a_str(src);
+        if let Some(cached) = self.script_cache.get(&script_key) {
+            self.stats.script_hits += 1;
+            return Ok(cached.clone());
+        }
+        self.stats.misses += 1;
+
+        let prog = parse_program(src)?;
+        let n = prog.stmts.len();
+
+        // Compute cumulative statement-prefix hashes
+        let mut prefix_hashes = Vec::with_capacity(n);
+        let mut h = 0xcbf29ce484222325_u64;
+        for st in &prog.stmts {
+            let repr = format!("{st:?}");
+            h = fnv1a_update(h, repr.as_bytes());
+            h = fnv1a_update(h, &[0xff]);
+            prefix_hashes.push(h);
+        }
+
+        // Find longest cached top-level statement prefix
+        let mut start_idx = 0usize;
+        let mut env = Env::new();
+        let mut last = None;
+        for k in (0..n).rev() {
+            if let Some(snap) = self.prefix_cache.get(&prefix_hashes[k]) {
+                env.vars = snap.vars.clone();
+                env.fns = snap.fns.clone();
+                env.features = snap.features.clone();
+                env.sketch_reports = snap.sketch_reports.clone();
+                env.sketch_svgs = snap.sketch_svgs.clone();
+                env.flat_pattern = snap.flat_pattern.clone();
+                env.part_name = snap.part_name.clone();
+                last = snap.last.clone();
+                start_idx = k + 1;
+                self.stats.prefix_hits += 1;
+                break;
+            }
+        }
+
+        // Attach pipe cache (owned via zero-copy `mem::take`) for sub-expression reuse
+        env.pipe_cache = Some(std::mem::take(&mut self.pipe_cache));
+
+        let mut step_err: Option<String> = None;
+        let mut new_snaps: Vec<(u64, EnvSnapshot)> = Vec::new();
+        for i in start_idx..n {
+            match env.eval_single_stmt(&prog.stmts[i]) {
+                Ok(v_opt) => {
+                    if let Some(v) = v_opt {
+                        last = Some(v);
+                    }
+                    // Snapshot clean non-assembly top-level prefixes (`let`, `sketch`, `fn`, `part`)
+                    if env.assembly.is_none()
+                        && matches!(
+                            prog.stmts[i],
+                            Stmt::Let { .. } | Stmt::Sketch { .. } | Stmt::FnDef { .. } | Stmt::Part { .. }
+                        )
+                    {
+                        new_snaps.push((
+                            prefix_hashes[i],
+                            EnvSnapshot {
+                                vars: env.vars.clone(),
+                                fns: env.fns.clone(),
+                                features: env.features.clone(),
+                                sketch_reports: env.sketch_reports.clone(),
+                                sketch_svgs: env.sketch_svgs.clone(),
+                                flat_pattern: env.flat_pattern.clone(),
+                                part_name: env.part_name.clone(),
+                                last: last.clone(),
+                            },
+                        ));
+                    }
+                }
+                Err(e) => {
+                    step_err = Some(e);
+                    break;
+                }
+            }
+        }
+        // Return pipe cache back to `self`
+        if let Some(pc) = env.pipe_cache.take() {
+            self.pipe_cache = pc;
+        }
+        self.stats.pipe_hits += env.pipe_hits;
+
+        if let Some(e) = step_err {
+            return Err(e);
+        }
+
+        // Commit bounded snapshots
+        if self.prefix_cache.len() + new_snaps.len() > 128 {
+            self.prefix_cache.clear();
+        }
+        for (k, snap) in new_snaps {
+            self.prefix_cache.insert(k, snap);
+        }
+        if self.pipe_cache.len() > 256 {
+            self.pipe_cache.clear();
+        }
+
+        let solid = match last {
+            Some(Value::Solid(s)) => s,
+            Some(Value::EdgeSelection(s, _)) | Some(Value::FaceSelection(s, _)) => s,
+            Some(other) => {
+                return Err(format!(
+                    "Script did not evaluate to a 3D solid (got {})",
+                    other.kind_str()
+                ))
+            }
+            None => return Err("Script produced no solid output".to_string()),
+        };
+        let out = EvalOutput {
+            part_name: env.part_name,
+            solid,
+            assembly: env.assembly,
+            flat_pattern: env.flat_pattern,
+            features: env.features,
+            sketch_reports: env.sketch_reports,
+            sketch_svgs: env.sketch_svgs,
+        };
+        if self.script_cache.len() >= 32 {
+            self.script_cache.clear();
+        }
+        self.script_cache.insert(script_key, out.clone());
+        Ok(out)
+    }
+}
+
+static GLOBAL_EVAL_CACHE: OnceLock<Mutex<EvalCache>> = OnceLock::new();
+
+/// Evaluate a `.kyrn` script using the global thread-safe incremental Feature-Tree Cache
+/// (ideal for repeated AI-agent `kyrn mcp` edit/eval/render turns!).
+pub fn eval_script_cached(src: &str) -> Result<EvalOutput, String> {
+    let lock = GLOBAL_EVAL_CACHE.get_or_init(|| Mutex::new(EvalCache::new()));
+    let mut cache = lock.lock().unwrap_or_else(|e| e.into_inner());
+    cache.eval(src)
+}
+
+/// Inspect global cache hit/miss statistics.
+pub fn global_cache_stats() -> CacheStats {
+    let lock = GLOBAL_EVAL_CACHE.get_or_init(|| Mutex::new(EvalCache::new()));
+    let cache = lock.lock().unwrap_or_else(|e| e.into_inner());
+    cache.stats
+}
 
 #[derive(Debug, Clone)]
 pub struct FeatureRecord {
@@ -52,6 +269,7 @@ enum Value {
     HoleTool(BRep),
 }
 
+#[derive(Clone)]
 struct FnDefVal {
     params: Vec<String>,
     body: Vec<Stmt>,
@@ -66,6 +284,56 @@ struct Env {
     assembly: Option<Assembly>,
     flat_pattern: Option<FlatPattern>,
     part_name: String,
+    pipe_cache: Option<HashMap<u64, (Value, Vec<FeatureRecord>, Option<FlatPattern>)>>,
+    pipe_hits: usize,
+}
+
+fn hash_brep_fingerprint(b: &BRep, mut h: u64) -> u64 {
+    h = fnv1a_update(h, &(b.vertices.len() as u64).to_le_bytes());
+    h = fnv1a_update(h, &(b.edges.len() as u64).to_le_bytes());
+    h = fnv1a_update(h, &(b.faces.len() as u64).to_le_bytes());
+    let step = (b.vertices.len() / 16).max(1);
+    for v in b.vertices.iter().step_by(step) {
+        h = fnv1a_update(h, &v.point.x.to_bits().to_le_bytes());
+        h = fnv1a_update(h, &v.point.y.to_bits().to_le_bytes());
+        h = fnv1a_update(h, &v.point.z.to_bits().to_le_bytes());
+    }
+    h
+}
+
+fn hash_value_fingerprint(v: &Value, mut h: u64) -> u64 {
+    match v {
+        Value::Num(x) => fnv1a_update(h, &x.to_bits().to_le_bytes()),
+        Value::Bool(b) => fnv1a_update(h, &[*b as u8]),
+        Value::Str(s) => fnv1a_update(h, s.as_bytes()),
+        Value::Vec2(v) => {
+            h = fnv1a_update(h, &v.x.to_bits().to_le_bytes());
+            fnv1a_update(h, &v.y.to_bits().to_le_bytes())
+        }
+        Value::Vec3(v) => {
+            h = fnv1a_update(h, &v.x.to_bits().to_le_bytes());
+            h = fnv1a_update(h, &v.y.to_bits().to_le_bytes());
+            fnv1a_update(h, &v.z.to_bits().to_le_bytes());
+            h
+        }
+        Value::List(items) => {
+            h = fnv1a_update(h, &(items.len() as u64).to_le_bytes());
+            for it in items {
+                h = hash_value_fingerprint(it, h);
+            }
+            h
+        }
+        Value::Solid(b) | Value::HoleTool(b) => hash_brep_fingerprint(b, h),
+        Value::EdgeSelection(b, ids) => {
+            h = hash_brep_fingerprint(b, h);
+            fnv1a_update(h, &(ids.len() as u64).to_le_bytes())
+        }
+        Value::FaceSelection(b, ids) => {
+            h = hash_brep_fingerprint(b, h);
+            fnv1a_update(h, &(ids.len() as u64).to_le_bytes())
+        }
+        other => fnv1a_update(h, format!("{other:?}").as_bytes()),
+    }
 }
 
 impl Env {
@@ -84,7 +352,28 @@ impl Env {
             assembly: None,
             flat_pattern: None,
             part_name: "kyrn_part".to_string(),
+            pipe_cache: None,
+            pipe_hits: 0,
         }
+    }
+
+    fn bindings_hash(&self) -> u64 {
+        let mut h = 0xcbf29ce484222325_u64;
+        let mut vkeys: Vec<&String> = self.vars.keys().collect();
+        vkeys.sort();
+        for k in vkeys {
+            h = fnv1a_update(h, k.as_bytes());
+            h = fnv1a_update(h, &[0xfe]);
+            h = hash_value_fingerprint(&self.vars[k], h);
+        }
+        let mut fkeys: Vec<&String> = self.fns.keys().collect();
+        fkeys.sort();
+        for k in fkeys {
+            h = fnv1a_update(h, k.as_bytes());
+            let fd = &self.fns[k];
+            h = fnv1a_update(h, format!("{:?}{:?}", fd.params, fd.body).as_bytes());
+        }
+        h
     }
 
     fn record(&mut self, op: &str, solid: &BRep) {
@@ -95,78 +384,86 @@ impl Env {
         });
     }
 
-    fn eval_stmts(&mut self, stmts: &[Stmt]) -> Result<Option<Value>, String> {
+    fn eval_single_stmt(&mut self, st: &Stmt) -> Result<Option<Value>, String> {
         let mut last = None;
-        for st in stmts {
-            match st {
-                Stmt::Let { name, value } | Stmt::Assign { name, value } => {
-                    let v = self.eval_expr(value)?;
-                    self.vars.insert(name.clone(), v);
+        match st {
+            Stmt::Let { name, value } | Stmt::Assign { name, value } => {
+                let v = self.eval_expr(value)?;
+                self.vars.insert(name.clone(), v);
+            }
+            Stmt::FnDef { name, params, body } => {
+                self.fns.insert(
+                    name.clone(),
+                    FnDefVal {
+                        params: params.clone(),
+                        body: body.clone(),
+                    },
+                );
+            }
+            Stmt::For {
+                var,
+                start,
+                end,
+                body,
+            } => {
+                let s = self.eval_expr(start)?.as_num()?.round() as i64;
+                let e = self.eval_expr(end)?.as_num()?.round() as i64;
+                if (e - s) > 1000 {
+                    return Err(format!("`for` loop range {s}..{e} exceeds 1000 iterations"));
                 }
-                Stmt::FnDef { name, params, body } => {
-                    self.fns.insert(
-                        name.clone(),
-                        FnDefVal {
-                            params: params.clone(),
-                            body: body.clone(),
-                        },
-                    );
-                }
-                Stmt::For {
-                    var,
-                    start,
-                    end,
-                    body,
-                } => {
-                    let s = self.eval_expr(start)?.as_num()?.round() as i64;
-                    let e = self.eval_expr(end)?.as_num()?.round() as i64;
-                    if (e - s) > 1000 {
-                        return Err(format!("`for` loop range {s}..{e} exceeds 1000 iterations"));
-                    }
-                    let prev_var = self.vars.get(var).cloned();
-                    for idx in s..e {
-                        self.vars.insert(var.clone(), Value::Num(idx as f64));
-                        if let Some(v) = self.eval_stmts(body)? {
-                            last = Some(v);
-                        }
-                    }
-                    if let Some(pv) = prev_var {
-                        self.vars.insert(var.clone(), pv);
-                    } else {
-                        self.vars.remove(var);
-                    }
-                }
-                Stmt::Sketch { name, body } => {
-                    let (prof, rep, svg) = self.eval_sketch(name, body)?;
-                    if let Some(r) = rep {
-                        self.sketch_reports.push((name.clone(), r));
-                    }
-                    if let Some(s) = svg {
-                        self.sketch_svgs.push((name.clone(), s));
-                    }
-                    self.vars.insert(name.clone(), Value::Profile(prof));
-                }
-                Stmt::Part { name, body } => {
-                    self.part_name = name.clone();
-                    let res = self.eval_stmts(body)?;
-                    if let Some(v) = res {
-                        self.vars.insert(name.clone(), v.clone());
+                let prev_var = self.vars.get(var).cloned();
+                for idx in s..e {
+                    self.vars.insert(var.clone(), Value::Num(idx as f64));
+                    if let Some(v) = self.eval_stmts(body)? {
                         last = Some(v);
                     }
                 }
-                Stmt::Assembly { name, body } => {
-                    self.part_name = name.clone();
-                    self.assembly = Some(Assembly::new(name.clone()));
-                    let _ = self.eval_stmts(body)?;
-                    if let Some(ref asm) = self.assembly {
-                        if let Some(first) = asm.parts.first() {
-                            last = Some(Value::Solid(first.brep.clone()));
-                        }
+                if let Some(pv) = prev_var {
+                    self.vars.insert(var.clone(), pv);
+                } else {
+                    self.vars.remove(var);
+                }
+            }
+            Stmt::Sketch { name, body } => {
+                let (prof, rep, svg) = self.eval_sketch(name, body)?;
+                if let Some(r) = rep {
+                    self.sketch_reports.push((name.clone(), r));
+                }
+                if let Some(s) = svg {
+                    self.sketch_svgs.push((name.clone(), s));
+                }
+                self.vars.insert(name.clone(), Value::Profile(prof));
+            }
+            Stmt::Part { name, body } => {
+                self.part_name = name.clone();
+                let res = self.eval_stmts(body)?;
+                if let Some(v) = res {
+                    self.vars.insert(name.clone(), v.clone());
+                    last = Some(v);
+                }
+            }
+            Stmt::Assembly { name, body } => {
+                self.part_name = name.clone();
+                self.assembly = Some(Assembly::new(name.clone()));
+                let _ = self.eval_stmts(body)?;
+                if let Some(ref asm) = self.assembly {
+                    if let Some(first) = asm.parts.first() {
+                        last = Some(Value::Solid(first.brep.clone()));
                     }
                 }
-                Stmt::Expr(e) => {
-                    last = Some(self.eval_expr(e)?);
-                }
+            }
+            Stmt::Expr(e) => {
+                last = Some(self.eval_expr(e)?);
+            }
+        }
+        Ok(last)
+    }
+
+    fn eval_stmts(&mut self, stmts: &[Stmt]) -> Result<Option<Value>, String> {
+        let mut last = None;
+        for st in stmts {
+            if let Some(v) = self.eval_single_stmt(st)? {
+                last = Some(v);
             }
         }
         Ok(last)
@@ -211,9 +508,39 @@ impl Env {
             },
             Expr::Binary { op, lhs, rhs } => {
                 if *op == BinOp::Pipe {
+                    let cache_key = if self.pipe_cache.is_some() && self.assembly.is_none() {
+                        let bh = self.bindings_hash();
+                        let eh = fnv1a_str(&format!("{expr:?}"));
+                        Some(fnv1a_update(bh, &eh.to_le_bytes()))
+                    } else {
+                        None
+                    };
+                    if let Some(key) = cache_key {
+                        if let Some(ref pc) = self.pipe_cache {
+                            if let Some((val, recs, fp)) = pc.get(&key) {
+                                self.pipe_hits += 1;
+                                self.features.extend(recs.iter().cloned());
+                                if fp.is_some() {
+                                    self.flat_pattern = fp.clone();
+                                }
+                                return Ok(val.clone());
+                            }
+                        }
+                    }
+                    let feat_start = self.features.len();
                     let left_val = self.eval_expr(lhs)?;
                     if let Expr::Call(call) = rhs.as_ref() {
-                        return self.eval_pipe(left_val, call);
+                        let res = self.eval_pipe(left_val, call)?;
+                        if let Some(key) = cache_key {
+                            if matches!(res, Value::Solid(_)) {
+                                let delta_feats = self.features[feat_start..].to_vec();
+                                let fp = self.flat_pattern.clone();
+                                if let Some(ref mut pc) = self.pipe_cache {
+                                    pc.insert(key, (res.clone(), delta_feats, fp));
+                                }
+                            }
+                        }
+                        return Ok(res);
                     }
                     return Err("Right-hand side of `|` must be a call expression".to_string());
                 }
@@ -1900,5 +2227,57 @@ mod tests {
             mp4.volume,
             exp4
         );
+    }
+
+    #[test]
+    fn test_feature_tree_incremental_eval_cache_hits_and_invariance() {
+        let mut cache = EvalCache::new();
+        let src_v1 = r#"
+            let w = 80mm
+            let base = box(w=w, d=w, h=12mm, centered=true)
+              | edges(parallel="z", outer=true) | fillet(r=8mm)
+              | union(cylinder(d=44mm, h=8mm, at=(0, 0, 6mm)))
+              | edges(kind="circle", convex=false) | fillet(r=2mm)
+            part flange_v1 {
+                base | hole(at=(0, 0, 14mm), d=20mm, depth="through")
+            }
+        "#;
+        // 1. Cold run
+        let out1 = cache.eval(src_v1).expect("v1 cold");
+        assert_eq!(cache.stats.misses, 1);
+        assert_eq!(cache.stats.script_hits, 0);
+
+        // 2. Identical repeat -> instant full-script cache hit!
+        let out1_rep = cache.eval(src_v1).expect("v1 repeat");
+        assert_eq!(cache.stats.script_hits, 1);
+        assert_eq!(out1_rep.solid.faces.len(), out1.solid.faces.len());
+
+        // 3. Edit trailing hole diameter (`20mm -> 24mm`): upstream `let base` hits statement-prefix cache!
+        let src_v2 = src_v1.replace("d=20mm", "d=24mm");
+        let out2_cached = cache.eval(&src_v2).expect("v2 cached");
+        let out2_fresh = eval_script(&src_v2).expect("v2 fresh");
+        assert!(cache.stats.prefix_hits >= 1, "Expected prefix hit on unchanged `let base`!");
+        let mp_c = out2_cached.solid.mass_properties(Some(SolidId(0)));
+        let mp_f = out2_fresh.solid.mass_properties(Some(SolidId(0)));
+        assert!((mp_c.volume - mp_f.volume).abs() < 1e-9);
+
+        // 4. Pipe-chain incremental edit: single `part` block, change ONLY the last pipe step!
+        let pipe_v1 = r#"
+            part pipe_test {
+                box(w=70mm, d=70mm, h=12mm, centered=true)
+                  | edges(parallel="z", outer=true) | fillet(r=8mm)
+                  | union(cylinder(d=40mm, h=8mm, at=(0, 0, 6mm)))
+                  | edges(kind="circle", convex=false) | fillet(r=2mm)
+                  | hole(at=(0, 0, 14mm), d=16mm, depth="through")
+            }
+        "#;
+        let pipe_v2 = pipe_v1.replace("d=16mm", "d=22mm");
+        let _ = cache.eval(pipe_v1).expect("pipe_v1");
+        let p2_cached = cache.eval(&pipe_v2).expect("pipe_v2 cached");
+        let p2_fresh = eval_script(&pipe_v2).expect("pipe_v2 fresh");
+        assert!(cache.stats.pipe_hits >= 1, "Expected pipe-chain sub-expression cache hit!");
+        let mp_pc = p2_cached.solid.mass_properties(Some(SolidId(0)));
+        let mp_pf = p2_fresh.solid.mass_properties(Some(SolidId(0)));
+        assert!((mp_pc.volume - mp_pf.volume).abs() < 1e-9);
     }
 }

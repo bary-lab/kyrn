@@ -5,5 +5,8 @@ pub mod eval;
 pub mod lexer;
 pub mod parser;
 
-pub use eval::{eval_script, EvalOutput, FeatureRecord};
+pub use eval::{
+    eval_script, eval_script_cached, global_cache_stats, CacheStats, EvalCache, EvalOutput,
+    FeatureRecord,
+};
 pub use parser::{parse_program, Program};

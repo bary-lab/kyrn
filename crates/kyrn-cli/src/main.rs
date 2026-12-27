@@ -7,9 +7,10 @@ use audit::run_engineering_audit;
 use kyrn_brep::{SolidId, TessellationConfig, TriMesh};
 use kyrn_dsl::eval_script;
 use kyrn_io::{
-    export_3mf, export_dxf, export_dxf_section, export_glb, export_step,
-    export_step_assembly_styled, export_stl_binary, export_svg_4view, export_svg_4view_section,
-    import_step, validate_step, StepAssemblyPart, StepSchema,
+    export_3mf, export_assembly_html_viewer, export_dxf, export_dxf_section, export_glb,
+    export_html_viewer, export_step, export_step_assembly_styled, export_stl_binary,
+    export_svg_4view, export_svg_4view_section, import_step, validate_step, StepAssemblyPart,
+    StepSchema, ViewerPart,
 };
 use kyrn_ops::{density_g_cm3, material_step_rgb, Assembly, ClashStatus};
 use std::env;
@@ -25,9 +26,11 @@ fn print_help() {
                                   [--3mf out.3mf] [--glb out.glb] [--dxf out.dxf]\n\
                                   [--section-dxf out_sec.dxf] [--flat-dxf flat.dxf]\n\
                                   [--svg out.svg] [--section-svg out_sec.svg]\n\
+                                  [--html viewer.html]\n\
                                   [--png out.png] [--quad out_quad.png]\n\
                                   [--material aluminum|steel|titanium|blue|brass]\n\
            kyrn eval  <file.kyrn> [--material aluminum|steel|titanium] [--min-wall 1.5] [--json]\n\
+           kyrn view  <file.kyrn> -o <viewer.html> [--material aluminum|steel|titanium|blue|brass]\n\
            kyrn render <file.kyrn> -o <out.png> [--quad] [--width 800] [--height 600]\n\
                                   [--camera hero|rear|plan|front|top|right|bottom]\n\
                                   [--material aluminum|steel|titanium|blue|brass]\n\
@@ -49,6 +52,7 @@ fn main() {
     let res = match args[0].as_str() {
         "build" => cmd_build(&args[1..]),
         "eval" => cmd_eval(&args[1..]),
+        "view" => cmd_view(&args[1..]),
         "render" => cmd_render(&args[1..]),
         "inspect" => cmd_inspect(&args[1..]),
         "sketch" => cmd_sketch(&args[1..]),
@@ -93,6 +97,7 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     let mut flat_dxf_out: Option<String> = None;
     let mut svg_out: Option<String> = None;
     let mut section_svg_out: Option<String> = None;
+    let mut html_out: Option<String> = None;
     let mut png_out: Option<String> = None;
     let mut quad_out: Option<String> = None;
     let mut schema = StepSchema::Ap242;
@@ -139,6 +144,10 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
                 i += 1;
                 section_svg_out = args.get(i).cloned();
             }
+            "--html" => {
+                i += 1;
+                html_out = args.get(i).cloned();
+            }
             "--png" => {
                 i += 1;
                 png_out = args.get(i).cloned();
@@ -159,6 +168,9 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     }
 
     if let Some(ref asm) = out.assembly {
+        if let Some(ref p) = html_out {
+            write_assembly_viewer(asm, p)?;
+        }
         return finish_assembly_build(
             asm,
             build_ms,
@@ -255,6 +267,16 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         fs::write(p, &s).map_err(|e| e.to_string())?;
         println!("  SSVG -> {p} ({} bytes, SECTION A-A)", s.len());
     }
+    if let Some(ref p) = html_out {
+        let html = export_html_viewer(
+            &out.solid,
+            &out.part_name,
+            &material,
+            material_step_rgb(&material),
+        );
+        fs::write(p, &html).map_err(|e| e.to_string())?;
+        println!("  HTML -> {p} ({} bytes, offline WebGL B-Rep inspector)", html.len());
+    }
 
     #[cfg(feature = "render")]
     {
@@ -290,6 +312,75 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         let _ = (&png_out, &quad_out, &material);
     }
 
+    Ok(())
+}
+
+fn write_assembly_viewer(asm: &Assembly, out_path: &str) -> Result<(), String> {
+    let clashes = asm.check_clashes();
+    let hard = clashes
+        .iter()
+        .filter(|c| c.status == ClashStatus::HardClash)
+        .count();
+    let clash_str = format!("{hard} hard clashes ({} pairs checked)", clashes.len());
+    let vparts: Vec<ViewerPart<'_>> = asm
+        .parts
+        .iter()
+        .map(|pt| ViewerPart {
+            name: pt.name.as_str(),
+            material: pt.material.as_str(),
+            rgb: material_step_rgb(&pt.material),
+            brep: &pt.brep,
+        })
+        .collect();
+    let html = export_assembly_html_viewer(&asm.name, &vparts, Some(&clash_str));
+    fs::write(out_path, &html).map_err(|e| e.to_string())?;
+    println!(
+        "  HTML -> {out_path} ({} bytes, {} bodies, offline WebGL B-Rep inspector)",
+        html.len(),
+        asm.parts.len()
+    );
+    Ok(())
+}
+
+fn cmd_view(args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err("Usage: kyrn view <file.kyrn> -o <viewer.html> [--material aluminum]".to_string());
+    }
+    let src = load_script(&args[0])?;
+    let mut out_path = "kyrn_viewer.html".to_string();
+    let mut material = "aluminum".to_string();
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-o" | "--out" => {
+                i += 1;
+                out_path = args.get(i).cloned().ok_or("Missing -o path")?;
+            }
+            "--material" => {
+                i += 1;
+                if let Some(m) = args.get(i) {
+                    material = m.clone();
+                }
+            }
+            other => return Err(format!("Unknown view flag '{other}'")),
+        }
+        i += 1;
+    }
+    let out = eval_script(&src)?;
+    if let Some(ref asm) = out.assembly {
+        return write_assembly_viewer(asm, &out_path);
+    }
+    let html = export_html_viewer(
+        &out.solid,
+        &out.part_name,
+        &material,
+        material_step_rgb(&material),
+    );
+    fs::write(&out_path, &html).map_err(|e| e.to_string())?;
+    println!(
+        "Exported interactive B-Rep inspector -> {out_path} ({} bytes)",
+        html.len()
+    );
     Ok(())
 }
 
