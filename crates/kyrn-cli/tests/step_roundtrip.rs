@@ -16,15 +16,16 @@ use std::path::Path;
 fn test_step_ap242_and_ap214_exact_roundtrip_all_4_industrial_parts() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let root = manifest_dir.parent().unwrap().parent().unwrap();
+    let examples_dir = root.join("examples");
     let examples = [
-        "examples/01_servo_motor_flange.kyrn",
-        "examples/02_planetary_gearbox_housing.kyrn",
-        "examples/03_swept_fluid_valve_block.kyrn",
-        "examples/04_heatsink_fin_enclosure.kyrn",
+        "01_servo_motor_flange.kyrn",
+        "02_planetary_gearbox_housing.kyrn",
+        "03_swept_fluid_valve_block.kyrn",
+        "04_heatsink_fin_enclosure.kyrn",
     ];
 
     for rel_path in examples {
-        let full = root.join(rel_path);
+        let full = examples_dir.join(rel_path);
         let src = fs::read_to_string(&full).expect("read example");
         let out = eval_script(&src).expect("eval example");
         let topo_orig = out.solid.validate(Some(SolidId(0)));
@@ -190,12 +191,13 @@ fn test_multi_body_assembly_dsl_step_roundtrip_and_clash_audit() {
 fn test_industrial_assemblies_6_and_7_zero_clash_and_step_roundtrip() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let root = manifest_dir.parent().unwrap().parent().unwrap();
+    let examples_dir = root.join("examples");
     for (rel, exp_bodies) in [
-        ("examples/06_planetary_gearbox_assembly.kyrn", 8usize),
-        ("examples/07_helical_spring_valve_assembly.kyrn", 4usize),
-        ("examples/08_iso_bolt_and_helical_gear.kyrn", 4usize),
+        ("06_planetary_gearbox_assembly.kyrn", 8usize),
+        ("07_helical_spring_valve_assembly.kyrn", 4usize),
+        ("08_iso_bolt_and_helical_gear.kyrn", 4usize),
     ] {
-        let src = fs::read_to_string(root.join(rel)).expect("read assembly");
+        let src = fs::read_to_string(examples_dir.join(rel)).expect("read assembly");
         let out = eval_script(&src).expect("eval assembly");
         let asm = out.assembly.expect("expected Assembly");
         assert_eq!(asm.parts.len(), exp_bodies, "{rel}: body count mismatch");

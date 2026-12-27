@@ -185,7 +185,7 @@ fn generate_45deg_hatch(cut_segs: &[(Vec2, Vec2)], spacing: f64) -> Vec<(Vec2, V
             }
         }
         vs.sort_by(|a, b| a.total_cmp(b));
-        for pair in vs.chunks_exact(2) {
+        for pair in vs.as_chunks::<2>().0 {
             if pair[1] - pair[0] > 0.12 {
                 let p0 = Vec2::new((u + pair[0]) * INV_SQRT2, (pair[0] - u) * INV_SQRT2);
                 let p1 = Vec2::new((u + pair[1]) * INV_SQRT2, (pair[1] - u) * INV_SQRT2);
@@ -706,11 +706,11 @@ pub fn project_brep_hlr_indexed(
                 let nu = 24usize;
                 let nv = 16usize;
                 let mut vals = vec![vec![0.0_f64; nv + 1]; nu + 1];
-                for iu in 0..=nu {
+                for (iu, row) in vals.iter_mut().enumerate().take(nu + 1) {
                     let u = umin + (umax - umin) * (iu as f64) / (nu as f64);
-                    for iv in 0..=nv {
+                    for (iv, slot) in row.iter_mut().enumerate().take(nv + 1) {
                         let v = vmin + (vmax - vmin) * (iv as f64) / (nv as f64);
-                        vals[iu][iv] = f.surface.normal(u, v).dot(view.view_dir);
+                        *slot = f.surface.normal(u, v).dot(view.view_dir);
                     }
                 }
                 for iu in 0..nu {
@@ -873,10 +873,9 @@ fn detect_counterbore_pairs(circles: &[ProjectedCircle]) -> Vec<(usize, usize)> 
                 && big.radius <= small.radius * 2.25
                 && big.radius <= 12.0
                 && big.cyl_depth > 0.3
+                && best_cb.is_none_or(|(_, r)| big.radius < r)
             {
-                if best_cb.is_none_or(|(_, r)| big.radius < r) {
-                    best_cb = Some((j, big.radius));
-                }
+                best_cb = Some((j, big.radius));
             }
         }
         if let Some((j, _)) = best_cb {
@@ -1322,7 +1321,8 @@ fn export_svg_4view_inner(
 
         // Deduplicated smart non-overlapping Ø / CBORE / PCD callouts!
         let cb_pairs = detect_counterbore_pairs(&pv.circles);
-        let mut unique_callouts: Vec<(usize, &ProjectedCircle, usize, Option<(f64, f64)>)> = Vec::new();
+        type CalloutGroup<'a> = (usize, &'a ProjectedCircle, usize, Option<(f64, f64)>);
+        let mut unique_callouts: Vec<CalloutGroup<'_>> = Vec::new();
         for (idx_c, c) in pv.circles.iter().enumerate() {
             let r_px = c.radius * scale;
             if !c.is_full || !c.visible || r_px < 4.0 {

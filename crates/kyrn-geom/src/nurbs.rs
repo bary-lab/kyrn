@@ -134,9 +134,9 @@ pub fn ders_basis_funs_stack(
     }
 
     let mut r_fac = p as f64;
-    for k in 1..=nd {
-        for j in 0..=p {
-            ders[k][j] *= r_fac;
+    for (k, row) in ders.iter_mut().enumerate().take(nd + 1).skip(1) {
+        for v in row.iter_mut().take(p + 1) {
+            *v *= r_fac;
         }
         r_fac *= (p - k) as f64;
     }
@@ -251,9 +251,9 @@ pub fn ders_basis_funs(
     }
 
     let mut r_fac = p as f64;
-    for k in 1..=nd {
-        for j in 0..=p {
-            ders[k][j] *= r_fac;
+    for (k, row) in ders.iter_mut().enumerate().take(nd + 1).skip(1) {
+        for v in row.iter_mut().take(p + 1) {
+            *v *= r_fac;
         }
         r_fac *= (p - k) as f64;
     }
@@ -408,10 +408,7 @@ impl NurbsCurve {
             *k = 1.0;
         }
         for j in 1..(n - p) {
-            let mut sum = 0.0;
-            for i in j..(j + p) {
-                sum += params[i];
-            }
+            let sum: f64 = params[j..(j + p)].iter().sum();
             knots[j + p] = sum / (p as f64);
         }
 
@@ -455,19 +452,19 @@ impl NurbsCurve {
         if self.degree <= 7 {
             let basis = basis_funs_stack(span, uc, self.degree, &self.knots);
             let mut cw = Vec4::ZERO;
-            for j in 0..=self.degree {
+            for (j, &bj) in basis.iter().enumerate().take(self.degree + 1) {
                 let idx = span - self.degree + j;
                 let pw = Vec4::from_weighted(self.ctrl_pts[idx], self.weights[idx]);
-                cw = cw + pw * basis[j];
+                cw = cw + pw * bj;
             }
             cw.project()
         } else {
             let basis = basis_funs(span, uc, self.degree, &self.knots);
             let mut cw = Vec4::ZERO;
-            for j in 0..=self.degree {
+            for (j, &bj) in basis.iter().enumerate().take(self.degree + 1) {
                 let idx = span - self.degree + j;
                 let pw = Vec4::from_weighted(self.ctrl_pts[idx], self.weights[idx]);
-                cw = cw + pw * basis[j];
+                cw = cw + pw * bj;
             }
             cw.project()
         }
@@ -485,10 +482,9 @@ impl NurbsCurve {
         if self.degree <= 7 {
             let ders = ders_basis_funs_stack(span, uc, self.degree, 2, &self.knots);
             for k in 0..=2 {
-                for j in 0..=self.degree {
+                for (j, &d) in ders[k].iter().enumerate().take(self.degree + 1) {
                     let idx = span - self.degree + j;
                     let w = self.weights[idx];
-                    let d = ders[k][j];
                     ad[k] += self.ctrl_pts[idx] * (w * d);
                     wd[k] += w * d;
                 }
@@ -496,10 +492,9 @@ impl NurbsCurve {
         } else {
             let ders = ders_basis_funs(span, uc, self.degree, 2, &self.knots);
             for k in 0..=2 {
-                for j in 0..=self.degree {
+                for (j, &d) in ders[k].iter().enumerate().take(self.degree + 1) {
                     let idx = span - self.degree + j;
                     let w = self.weights[idx];
-                    let d = ders[k][j];
                     ad[k] += self.ctrl_pts[idx] * (w * d);
                     wd[k] += w * d;
                 }
@@ -584,7 +579,7 @@ impl NurbsCurve {
             if i <= k - p {
                 new_ctrl.push(self.ctrl_pts[i]);
                 new_w.push(self.weights[i]);
-            } else if i >= k + 1 {
+            } else if i > k {
                 new_ctrl.push(self.ctrl_pts[i - 1]);
                 new_w.push(self.weights[i - 1]);
             } else {
@@ -786,28 +781,28 @@ impl NurbsSurface {
         if self.u_degree <= 7 && self.v_degree <= 7 {
             let bu = basis_funs_stack(uspan, uc, self.u_degree, &self.u_knots);
             let bv = basis_funs_stack(vspan, vc, self.v_degree, &self.v_knots);
-            for i in 0..=self.u_degree {
+            for (i, &bui) in bu.iter().enumerate().take(self.u_degree + 1) {
                 let iu = uspan - self.u_degree + i;
                 let mut tmp = Vec4::ZERO;
-                for j in 0..=self.v_degree {
+                for (j, &bvj) in bv.iter().enumerate().take(self.v_degree + 1) {
                     let iv = vspan - self.v_degree + j;
                     let pw = Vec4::from_weighted(self.ctrl_pts[iu][iv], self.weights[iu][iv]);
-                    tmp = tmp + pw * bv[j];
+                    tmp = tmp + pw * bvj;
                 }
-                sw = sw + tmp * bu[i];
+                sw = sw + tmp * bui;
             }
         } else {
             let bu = basis_funs(uspan, uc, self.u_degree, &self.u_knots);
             let bv = basis_funs(vspan, vc, self.v_degree, &self.v_knots);
-            for i in 0..=self.u_degree {
+            for (i, &bui) in bu.iter().enumerate().take(self.u_degree + 1) {
                 let iu = uspan - self.u_degree + i;
                 let mut tmp = Vec4::ZERO;
-                for j in 0..=self.v_degree {
+                for (j, &bvj) in bv.iter().enumerate().take(self.v_degree + 1) {
                     let iv = vspan - self.v_degree + j;
                     let pw = Vec4::from_weighted(self.ctrl_pts[iu][iv], self.weights[iu][iv]);
-                    tmp = tmp + pw * bv[j];
+                    tmp = tmp + pw * bvj;
                 }
-                sw = sw + tmp * bu[i];
+                sw = sw + tmp * bui;
             }
         }
         sw.project()
@@ -933,9 +928,9 @@ impl NurbsSurface {
             let mut bi = 0usize;
             let mut bj = 0usize;
             let mut best_cp_d2 = f64::INFINITY;
-            for i in 0..nu {
-                for j in 0..nv {
-                    let d2 = self.ctrl_pts[i][j].distance_sq(p);
+            for (i, row) in self.ctrl_pts.iter().enumerate().take(nu) {
+                for (j, &cp) in row.iter().enumerate().take(nv) {
+                    let d2 = cp.distance_sq(p);
                     if d2 < best_cp_d2 {
                         best_cp_d2 = d2;
                         bi = i;

@@ -201,6 +201,36 @@ impl Sketch {
 
     /// Solve all geometric constraints using damped Levenberg-Marquardt.
     pub fn solve(&mut self) -> SolveReport {
+        // Guard against non-finite initial coordinates, circle radii, or constraint parameters
+        let bad_geom = self
+            .points
+            .iter()
+            .any(|p| !p.x.is_finite() || !p.y.is_finite())
+            || self.circles.iter().any(|c| !c.radius.is_finite());
+        let bad_con = self.constraints.iter().any(|c| match *c {
+            Constraint::FixPoint(_, x, y) => !x.is_finite() || !y.is_finite(),
+            Constraint::Distance(_, _, d)
+            | Constraint::HorizontalDist(_, _, d)
+            | Constraint::VerticalDist(_, _, d)
+            | Constraint::PointLineDistance(_, _, d)
+            | Constraint::RadiusCircle(_, d)
+            | Constraint::RadiusArc(_, d)
+            | Constraint::Angle(_, _, d) => !d.is_finite(),
+            _ => false,
+        });
+        if bad_geom || bad_con {
+            return SolveReport {
+                status: ConstraintStatus::Failed,
+                converged: false,
+                dof: 0,
+                num_variables: 0,
+                num_equations: self.constraints.len(),
+                jacobian_rank: 0,
+                max_residual: f64::NAN,
+                iterations: 0,
+            };
+        }
+
         // Pack free variables into `x0`
         let mut pt_var_idx: Vec<Option<usize>> = vec![None; self.points.len()];
         let mut circ_var_idx: Vec<Option<usize>> = vec![None; self.circles.len()];
@@ -417,16 +447,18 @@ impl Sketch {
         let num_equations = eval(&x0).len();
         let lm = solve_lm(&x0, eval, 200, 1e-10);
 
-        // Unpack solution back into sketch entities
-        for (i, p) in self.points.iter_mut().enumerate() {
-            if let Some(idx) = pt_var_idx[i] {
-                p.x = lm.x[idx];
-                p.y = lm.x[idx + 1];
+        // Unpack solution back into sketch entities (only if finite!)
+        if lm.x.iter().all(|v| v.is_finite()) {
+            for (i, p) in self.points.iter_mut().enumerate() {
+                if let Some(idx) = pt_var_idx[i] {
+                    p.x = lm.x[idx];
+                    p.y = lm.x[idx + 1];
+                }
             }
-        }
-        for (i, c) in self.circles.iter_mut().enumerate() {
-            if let Some(idx) = circ_var_idx[i] {
-                c.radius = lm.x[idx].abs();
+            for (i, c) in self.circles.iter_mut().enumerate() {
+                if let Some(idx) = circ_var_idx[i] {
+                    c.radius = lm.x[idx].abs();
+                }
             }
         }
 
@@ -459,8 +491,14 @@ impl Sketch {
 
         // Full circles become standalone closed loops
         for c in &self.circles {
-            if !c.construction && c.radius > tol {
-                loops.push(Loop2D::circle(self.pt(c.center), c.radius));
+            let cen = self.pt(c.center);
+            if !c.construction
+                && cen.x.is_finite()
+                && cen.y.is_finite()
+                && c.radius.is_finite()
+                && c.radius > tol
+            {
+                loops.push(Loop2D::circle(cen, c.radius));
             }
         }
 
@@ -472,6 +510,9 @@ impl Sketch {
             }
             let a = self.pt(l.p1);
             let b = self.pt(l.p2);
+            if !a.x.is_finite() || !a.y.is_finite() || !b.x.is_finite() || !b.y.is_finite() {
+                continue;
+            }
             if a.distance(b) > tol {
                 segs.push(Segment2D::Line { start: a, end: b });
             }
@@ -483,21 +524,28 @@ impl Sketch {
             let c = self.pt(arc.center);
             let s = self.pt(arc.start);
             let e = self.pt(arc.end);
+            if ![c.x, c.y, s.x, s.y, e.x, e.y].iter().all(|v| v.is_finite()) {
+                continue;
+            }
             let r = 0.5 * (s.distance(c) + e.distance(c));
-            if r <= tol {
+            if !r.is_finite() || r <= tol {
                 continue;
             }
             let a0 = (s.y - c.y).atan2(s.x - c.x);
-            let mut a1 = (e.y - c.y).atan2(e.x - c.x);
-            if arc.ccw {
-                while a1 <= a0 + 1e-9 {
-                    a1 += TAU;
+            let a1_raw = (e.y - c.y).atan2(e.x - c.x);
+            let a1 = if arc.ccw {
+                let mut d = (a1_raw - a0).rem_euclid(TAU);
+                if d <= 1e-9 {
+                    d += TAU;
                 }
+                a0 + d
             } else {
-                while a1 >= a0 - 1e-9 {
-                    a1 -= TAU;
+                let mut d = (a0 - a1_raw).rem_euclid(TAU);
+                if d <= 1e-9 {
+                    d += TAU;
                 }
-            }
+                a0 - d
+            };
             segs.push(Segment2D::Arc {
                 center: c,
                 radius: r,

@@ -104,8 +104,9 @@ pub fn boolean_op(a: &BRep, b: &BRep, op: BoolOp, name: &str) -> BRep {
     let mut cuts_b: Vec<Vec<SsiCurve>> = vec![Vec::new(); idx_b.faces.len()];
 
     if overlap_pairs.len() >= 24 && n_threads > 1 {
+        type SsiPairResult = (usize, usize, Vec<SsiCurve>, Vec<SsiCurve>);
         let chunk_sz = overlap_pairs.len().div_ceil(n_threads);
-        let pair_results: Vec<Vec<(usize, usize, Vec<SsiCurve>, Vec<SsiCurve>)>> =
+        let pair_results: Vec<Vec<SsiPairResult>> =
             std::thread::scope(|s| {
                 let mut handles = Vec::new();
                 for chunk in overlap_pairs.chunks(chunk_sz) {
@@ -137,15 +138,12 @@ pub fn boolean_op(a: &BRep, b: &BRep, op: BoolOp, name: &str) -> BRep {
         let mut kept = Vec::new();
         for sf in subfaces {
             let class = classify_subface(&sf, b, &idx_b);
-            let keep = match (op, class) {
-                (BoolOp::Union, FaceRel::Outside) => true,
-                (BoolOp::Union, FaceRel::CoincidentSame) => true,
-                (BoolOp::Subtract, FaceRel::Outside) => true,
-                (BoolOp::Subtract, FaceRel::CoincidentOpp) => true,
-                (BoolOp::Intersect, FaceRel::Inside) => true,
-                (BoolOp::Intersect, FaceRel::CoincidentSame) => true,
-                _ => false,
-            };
+            let keep = matches!(
+                (op, class),
+                (BoolOp::Union, FaceRel::Outside | FaceRel::CoincidentSame)
+                    | (BoolOp::Subtract, FaceRel::Outside | FaceRel::CoincidentOpp)
+                    | (BoolOp::Intersect, FaceRel::Inside | FaceRel::CoincidentSame)
+            );
             if keep {
                 kept.push((sf, false));
             }
@@ -172,8 +170,9 @@ pub fn boolean_op(a: &BRep, b: &BRep, op: BoolOp, name: &str) -> BRep {
         kept
     };
 
+    type KeptSubFaces = Vec<(SubFace, bool)>;
     let total_faces = idx_a.faces.len() + idx_b.faces.len();
-    let (kept_a, kept_b): (Vec<(SubFace, bool)>, Vec<(SubFace, bool)>) =
+    let (kept_a, kept_b): (KeptSubFaces, KeptSubFaces) =
         if total_faces >= 24 && n_threads > 1 {
             let a_indices: Vec<usize> = (0..idx_a.faces.len()).collect();
             let b_indices: Vec<usize> = (0..idx_b.faces.len()).collect();
@@ -225,7 +224,7 @@ pub fn boolean_op(a: &BRep, b: &BRep, op: BoolOp, name: &str) -> BRep {
     // 5. Stitch surviving sub-faces deterministically into a watertight manifold BRep
     let mut out = BRep::new();
     let mut kept_faces: Vec<FaceId> = Vec::with_capacity(kept_a.len() + kept_b.len());
-    for (sf, flip) in kept_a.into_iter().chain(kept_b.into_iter()) {
+    for (sf, flip) in kept_a.into_iter().chain(kept_b) {
         kept_faces.push(emit_subface(&mut out, &sf, flip));
     }
 
@@ -285,7 +284,7 @@ fn clip_curve_to_two_faces(
 
     let mut unique_ts: Vec<f64> = Vec::new();
     for t in split_ts {
-        if unique_ts.last().map_or(true, |&last| (t - last).abs() > 1e-6) {
+        if unique_ts.last().is_none_or(|&last| (t - last).abs() > 1e-6) {
             unique_ts.push(t);
         }
     }
@@ -637,7 +636,7 @@ fn split_face_into_subfaces(brep: &BRep, f_acc: &FaceAccel, cuts: &[SsiCurve]) -
         ts.sort_by(|x, y| x.total_cmp(y));
         let mut uts: Vec<f64> = Vec::new();
         for t in ts {
-            if uts.last().map_or(true, |&last| (t - last).abs() > 1e-6) {
+            if uts.last().is_none_or(|&last| (t - last).abs() > 1e-6) {
                 uts.push(t);
             }
         }
@@ -895,7 +894,9 @@ fn split_face_into_subfaces(brep: &BRep, f_acc: &FaceAccel, cuts: &[SsiCurve]) -
     // Nest CW hole cycles inside the tightest enclosing CCW cycle FIRST so that
     // interior probing of a face with existing holes never lands inside an existing hole!
     ccw_cycles.sort_by(|a, b| a.0.total_cmp(&b.0)); // smallest area first -> tightest enclosing container!
-    let mut nested_outers: Vec<(f64, Vec<Vec2>, Vec<CurveSeg>, Vec<(Vec<Vec2>, Vec<CurveSeg>)>)> =
+    type HoleLoop = (Vec<Vec2>, Vec<CurveSeg>);
+    type NestedOuter = (f64, Vec<Vec2>, Vec<CurveSeg>, Vec<HoleLoop>);
+    let mut nested_outers: Vec<NestedOuter> =
         ccw_cycles
             .into_iter()
             .map(|(a, p, s)| (a, p, s, Vec::new()))
@@ -977,7 +978,7 @@ fn edge_to_curve_seg(brep: &BRep, oe: OE, surf: &Surface) -> CurveSeg {
     }
 }
 
-fn reverse_curve_seg_loop(loop_segs: &mut Vec<CurveSeg>) {
+fn reverse_curve_seg_loop(loop_segs: &mut [CurveSeg]) {
     loop_segs.reverse();
     for s in loop_segs.iter_mut() {
         std::mem::swap(&mut s.t0, &mut s.t1);

@@ -46,9 +46,7 @@ pub fn revolve_profile(frame: Frame3, profile: &Loop2D, opts: &RevolveOptions) -
     let full = (opts.angle - TAU).abs() < 1e-6;
 
     // Split revolution into 2 sectors (for 360°, [0..PI] & [PI..2PI]) so every circular edge has 2 distinct endpoints!
-    let n_sectors: usize = if full {
-        2
-    } else if opts.angle.abs() > PI + 1e-6 {
+    let n_sectors: usize = if full || opts.angle.abs() > PI + 1e-6 {
         2
     } else {
         1
@@ -70,13 +68,13 @@ pub fn revolve_profile(frame: Frame3, profile: &Loop2D, opts: &RevolveOptions) -
         if p2.x.abs() <= DIST_TOL {
             on_axis[i] = true;
             let vid = b.add_vertex_dedup(rz_to_3d(0.0, p2.y, 0.0), DIST_TOL);
-            for st in 0..n_stations {
-                verts[st][i] = vid;
+            for row in verts.iter_mut().take(n_stations) {
+                row[i] = vid;
             }
         } else {
-            for st in 0..n_stations {
+            for (st, row) in verts.iter_mut().enumerate().take(n_stations) {
                 let theta = d_theta * (st as f64);
-                verts[st][i] = b.add_vertex_dedup(rz_to_3d(p2.x, p2.y, theta), DIST_TOL);
+                row[i] = b.add_vertex_dedup(rz_to_3d(p2.x, p2.y, theta), DIST_TOL);
             }
         }
     }

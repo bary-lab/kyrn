@@ -54,17 +54,17 @@ impl FaceSelector {
                 _ => None,
             };
             if let Some(req) = q.radius_eq {
-                if surf_r.map_or(true, |r| (r - req).abs() > 1e-3) {
+                if surf_r.is_none_or(|r| (r - req).abs() > 1e-3) {
                     continue;
                 }
             }
             if let Some(rgt) = q.radius_gt {
-                if surf_r.map_or(true, |r| r <= rgt) {
+                if surf_r.is_none_or(|r| r <= rgt) {
                     continue;
                 }
             }
             if let Some(rlt) = q.radius_lt {
-                if surf_r.map_or(true, |r| r >= rlt) {
+                if surf_r.is_none_or(|r| r >= rlt) {
                     continue;
                 }
             }
@@ -255,17 +255,17 @@ impl EdgeSelector {
                         _ => None,
                     };
                     if let Some(req) = q.radius_eq {
-                        if edge_r.map_or(true, |r| (r - req).abs() > 1e-3) {
+                        if edge_r.is_none_or(|r| (r - req).abs() > 1e-3) {
                             continue;
                         }
                     }
                     if let Some(rgt) = q.radius_gt {
-                        if edge_r.map_or(true, |r| r <= rgt) {
+                        if edge_r.is_none_or(|r| r <= rgt) {
                             continue;
                         }
                     }
                     if let Some(rlt) = q.radius_lt {
-                        if edge_r.map_or(true, |r| r >= rlt) {
+                        if edge_r.is_none_or(|r| r >= rlt) {
                             continue;
                         }
                     }

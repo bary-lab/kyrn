@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-test-build:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Clippy (full workspace, all targets, zero warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Clippy (kyrn-cli headless lite profile, zero warnings)
+        run: cargo clippy -p kyrn-cli --no-default-features --features lite --all-targets -- -D warnings
+
+      - name: Test workspace (zero warnings)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --workspace
+
+      - name: Test kyrn-cli lite adversarial chaos suite
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test -p kyrn-cli --no-default-features --features lite --test adversarial_chaos
+
+      - name: Build release-lite full binary
+        run: cargo build --profile release-lite -p kyrn-cli --bin kyrn
+
+      - name: Smoke-test full binary (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          ls -lh target/release-lite/kyrn
+          ./target/release-lite/kyrn --version
+
+      - name: Smoke-test full binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Get-Item target/release-lite/kyrn.exe | Select-Object Name, Length
+          ./target/release-lite/kyrn.exe --version
+
+      - name: Build release-lite headless lite binary
+        run: cargo build --profile release-lite -p kyrn-cli --no-default-features --features lite --bin kyrn
+
+      - name: Smoke-test lite binary (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          ls -lh target/release-lite/kyrn
+          ./target/release-lite/kyrn --version
+
+      - name: Smoke-test lite binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Get-Item target/release-lite/kyrn.exe | Select-Object Name, Length
+          ./target/release-lite/kyrn.exe --version

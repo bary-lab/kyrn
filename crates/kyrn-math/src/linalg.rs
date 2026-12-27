@@ -20,7 +20,7 @@ pub fn solve_linear(a_in: &[f64], b_in: &[f64], n: usize) -> Option<Vec<f64>> {
                 pivot_row = i;
             }
         }
-        if pivot_val < 1e-14 {
+        if !pivot_val.is_finite() || pivot_val < 1e-14 {
             return None;
         }
         if pivot_row != k {
@@ -46,7 +46,11 @@ pub fn solve_linear(a_in: &[f64], b_in: &[f64], n: usize) -> Option<Vec<f64>> {
         for j in (i + 1)..n {
             sum -= a[i * n + j] * x[j];
         }
-        x[i] = sum / a[i * n + i];
+        let val = sum / a[i * n + i];
+        if !val.is_finite() {
+            return None;
+        }
+        x[i] = val;
     }
     Some(x)
 }
@@ -116,22 +120,56 @@ where
 {
     let n = x0.len();
     let mut x = x0.to_vec();
+    let max_abs_residual = |vals: &[f64]| -> f64 {
+        if vals.iter().any(|v| !v.is_finite()) {
+            f64::NAN
+        } else {
+            vals.iter().map(|v| v.abs()).fold(0.0_f64, f64::max)
+        }
+    };
+    if x.iter().any(|v| !v.is_finite()) {
+        return LmResult {
+            x,
+            max_residual: f64::NAN,
+            rms_residual: f64::NAN,
+            iterations: 0,
+            jacobian_rank: 0,
+            converged: false,
+        };
+    }
     let mut r = eval_fn(&x);
     let m = r.len();
 
     if n == 0 || m == 0 {
-        let max_res = r.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+        let max_res = max_abs_residual(&r);
+        let rms = if m == 0 {
+            0.0
+        } else if max_res.is_finite() {
+            (r.iter().map(|v| v * v).sum::<f64>() / (m as f64)).sqrt()
+        } else {
+            f64::NAN
+        };
         return LmResult {
             x,
             max_residual: max_res,
-            rms_residual: 0.0,
+            rms_residual: rms,
             iterations: 0,
             jacobian_rank: 0,
-            converged: max_res <= tol,
+            converged: max_res.is_finite() && max_res <= tol,
         };
     }
 
     let mut cost = 0.5 * r.iter().map(|v| v * v).sum::<f64>();
+    if !cost.is_finite() {
+        return LmResult {
+            x,
+            max_residual: max_abs_residual(&r),
+            rms_residual: f64::NAN,
+            iterations: 0,
+            jacobian_rank: 0,
+            converged: false,
+        };
+    }
     let mut lambda = 1e-4_f64;
     let mut jac = vec![0.0; m * n];
     let mut iters = 0;
@@ -155,7 +193,11 @@ where
     };
 
     for iter in 0..max_iters {
-        let max_res = r.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+        let max_res = max_abs_residual(&r);
+        if !max_res.is_finite() {
+            iters = iter;
+            break;
+        }
         if max_res <= tol {
             iters = iter;
             break;
@@ -166,9 +208,8 @@ where
         // Normal equations: A = J^T J, g = -J^T r
         let mut a = vec![0.0; n * n];
         let mut g = vec![0.0; n];
-        for i in 0..m {
+        for (i, &ri) in r.iter().enumerate().take(m) {
             let row = i * n;
-            let ri = r[i];
             for j in 0..n {
                 let jij = jac[row + j];
                 if jij == 0.0 {
@@ -201,7 +242,9 @@ where
                 }
                 let r_new = eval_fn(&x_new);
                 let cost_new = 0.5 * r_new.iter().map(|v| v * v).sum::<f64>();
-                if cost_new < cost || (cost_new <= cost + 1e-18 && step_norm < 1e-13) {
+                if cost_new.is_finite()
+                    && (cost_new < cost || (cost_new <= cost + 1e-18 && step_norm < 1e-13))
+                {
                     x = x_new;
                     r = r_new;
                     cost = cost_new;
@@ -219,8 +262,12 @@ where
 
     compute_jac(&x, &mut jac);
     let rank = matrix_rank(&jac, m, n, 1e-7);
-    let max_residual = r.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
-    let rms_residual = (r.iter().map(|v| v * v).sum::<f64>() / (m as f64)).sqrt();
+    let max_residual = max_abs_residual(&r);
+    let rms_residual = if max_residual.is_finite() {
+        (r.iter().map(|v| v * v).sum::<f64>() / (m as f64)).sqrt()
+    } else {
+        f64::NAN
+    };
 
     LmResult {
         x,
@@ -228,6 +275,6 @@ where
         rms_residual,
         iterations: iters,
         jacobian_rank: rank,
-        converged: max_residual <= tol,
+        converged: max_residual.is_finite() && max_residual <= tol,
     }
 }

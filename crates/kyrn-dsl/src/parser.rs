@@ -81,14 +81,36 @@ pub enum Expr {
     Call(CallExpr),
 }
 
+const MAX_PARSE_DEPTH: usize = 32;
+
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    depth: usize,
 }
 
 impl Parser {
     fn new(tokens: Vec<Token>) -> Self {
-        Self { tokens, pos: 0 }
+        Self {
+            tokens,
+            pos: 0,
+            depth: 0,
+        }
+    }
+
+    fn enter(&mut self) -> Result<(), String> {
+        if self.depth >= MAX_PARSE_DEPTH {
+            return Err(format!(
+                "Line {}: maximum nesting depth ({MAX_PARSE_DEPTH}) exceeded",
+                self.peek().line
+            ));
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn leave(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
     }
 
     fn peek(&self) -> &Token {
@@ -134,6 +156,13 @@ impl Parser {
     }
 
     fn parse_stmt(&mut self) -> Result<Stmt, String> {
+        self.enter()?;
+        let res = self.parse_stmt_inner();
+        self.leave();
+        res
+    }
+
+    fn parse_stmt_inner(&mut self) -> Result<Stmt, String> {
         match &self.peek().kind {
             TokenKind::Ident(s) if s == "let" => {
                 self.bump();
@@ -282,7 +311,10 @@ impl Parser {
     }
 
     fn parse_expr(&mut self) -> Result<Expr, String> {
-        self.parse_pipe()
+        self.enter()?;
+        let res = self.parse_pipe();
+        self.leave();
+        res
     }
 
     fn parse_pipe(&mut self) -> Result<Expr, String> {
@@ -341,8 +373,10 @@ impl Parser {
     fn parse_unary(&mut self) -> Result<Expr, String> {
         if self.peek().kind == TokenKind::Minus {
             self.bump();
-            let e = self.parse_unary()?;
-            return Ok(Expr::UnaryNeg(Box::new(e)));
+            self.enter()?;
+            let e = self.parse_unary();
+            self.leave();
+            return Ok(Expr::UnaryNeg(Box::new(e?)));
         }
         self.parse_primary()
     }

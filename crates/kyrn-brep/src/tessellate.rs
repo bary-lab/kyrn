@@ -101,7 +101,8 @@ impl BRep {
             .unwrap_or(1)
             .min(8);
 
-        let face_batches: Vec<(Vec<Vec3>, Vec<Vec3>, Vec<[u32; 3]>, Vec<FaceId>)> =
+        type FaceTessBatch = (Vec<Vec3>, Vec<Vec3>, Vec<[u32; 3]>, Vec<FaceId>);
+        let face_batches: Vec<FaceTessBatch> =
             if face_ids.len() >= 12 && n_threads > 1 {
                 let chunk_sz = face_ids.len().div_ceil(n_threads);
                 let edge_pts_ref = &edge_pts;
@@ -671,7 +672,7 @@ fn try_tessellate_rect_uv_grid(
 fn dedup_ring(pts: &[Vec2]) -> Vec<Vec2> {
     let mut out: Vec<Vec2> = Vec::with_capacity(pts.len());
     for &p in pts {
-        if out.last().map_or(true, |last| last.distance(p) > 1e-10) {
+        if out.last().is_none_or(|last| last.distance(p) > 1e-10) {
             out.push(p);
         }
     }

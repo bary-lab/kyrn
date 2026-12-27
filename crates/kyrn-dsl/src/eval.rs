@@ -275,6 +275,52 @@ struct FnDefVal {
     body: Vec<Stmt>,
 }
 
+const MAX_CALL_DEPTH: usize = 16;
+const MAX_CAD_COORD: f64 = 1e7; // 10 km sanity guard preventing f64 overflow in volume/inertia
+
+type PipeCacheEntry = (Value, Vec<FeatureRecord>, Option<FlatPattern>);
+
+fn require_finite(v: f64, name: &str) -> Result<f64, String> {
+    if !v.is_finite() {
+        return Err(format!("Parameter '{name}' must be finite (got {v})"));
+    }
+    if v.abs() > MAX_CAD_COORD {
+        return Err(format!(
+            "Parameter '{name}' ({v}) exceeds maximum coordinate bound ({MAX_CAD_COORD} mm)"
+        ));
+    }
+    Ok(v)
+}
+
+fn require_positive(v: f64, name: &str) -> Result<f64, String> {
+    let v = require_finite(v, name)?;
+    if v <= 1e-9 {
+        return Err(format!("Dimension '{name}' must be strictly positive (got {v})"));
+    }
+    Ok(v)
+}
+
+fn require_non_neg(v: f64, name: &str) -> Result<f64, String> {
+    let v = require_finite(v, name)?;
+    if v < 0.0 {
+        return Err(format!("Parameter '{name}' must be non-negative (got {v})"));
+    }
+    Ok(v)
+}
+
+fn require_finite_vec2(v: Vec2, name: &str) -> Result<Vec2, String> {
+    require_finite(v.x, name)?;
+    require_finite(v.y, name)?;
+    Ok(v)
+}
+
+fn require_finite_vec3(v: Vec3, name: &str) -> Result<Vec3, String> {
+    require_finite(v.x, name)?;
+    require_finite(v.y, name)?;
+    require_finite(v.z, name)?;
+    Ok(v)
+}
+
 struct Env {
     vars: HashMap<String, Value>,
     fns: HashMap<String, FnDefVal>,
@@ -284,8 +330,9 @@ struct Env {
     assembly: Option<Assembly>,
     flat_pattern: Option<FlatPattern>,
     part_name: String,
-    pipe_cache: Option<HashMap<u64, (Value, Vec<FeatureRecord>, Option<FlatPattern>)>>,
+    pipe_cache: Option<HashMap<u64, PipeCacheEntry>>,
     pipe_hits: usize,
+    call_depth: usize,
 }
 
 fn hash_brep_fingerprint(b: &BRep, mut h: u64) -> u64 {
@@ -354,6 +401,7 @@ impl Env {
             part_name: "kyrn_part".to_string(),
             pipe_cache: None,
             pipe_hits: 0,
+            call_depth: 0,
         }
     }
 
@@ -406,9 +454,14 @@ impl Env {
                 end,
                 body,
             } => {
-                let s = self.eval_expr(start)?.as_num()?.round() as i64;
-                let e = self.eval_expr(end)?.as_num()?.round() as i64;
-                if (e - s) > 1000 {
+                let sf = self.eval_expr(start)?.as_num()?;
+                let ef = self.eval_expr(end)?.as_num()?;
+                if !sf.is_finite() || !ef.is_finite() {
+                    return Err("`for` loop bounds must be finite".to_string());
+                }
+                let s = sf.round() as i64;
+                let e = ef.round() as i64;
+                if e.saturating_sub(s) > 1000 {
                     return Err(format!("`for` loop range {s}..{e} exceeds 1000 iterations"));
                 }
                 let prev_var = self.vars.get(var).cloned();
@@ -547,10 +600,37 @@ impl Env {
                 let lv = self.eval_expr(lhs)?;
                 let rv = self.eval_expr(rhs)?;
                 match (*op, lv, rv) {
-                    (BinOp::Add, Value::Num(a), Value::Num(b)) => Ok(Value::Num(a + b)),
-                    (BinOp::Sub, Value::Num(a), Value::Num(b)) => Ok(Value::Num(a - b)),
-                    (BinOp::Mul, Value::Num(a), Value::Num(b)) => Ok(Value::Num(a * b)),
-                    (BinOp::Div, Value::Num(a), Value::Num(b)) => Ok(Value::Num(a / b)),
+                    (BinOp::Add, Value::Num(a), Value::Num(b)) => {
+                        let r = a + b;
+                        if !r.is_finite() {
+                            return Err("Non-finite result in addition".to_string());
+                        }
+                        Ok(Value::Num(r))
+                    }
+                    (BinOp::Sub, Value::Num(a), Value::Num(b)) => {
+                        let r = a - b;
+                        if !r.is_finite() {
+                            return Err("Non-finite result in subtraction".to_string());
+                        }
+                        Ok(Value::Num(r))
+                    }
+                    (BinOp::Mul, Value::Num(a), Value::Num(b)) => {
+                        let r = a * b;
+                        if !r.is_finite() {
+                            return Err("Non-finite result in multiplication".to_string());
+                        }
+                        Ok(Value::Num(r))
+                    }
+                    (BinOp::Div, Value::Num(a), Value::Num(b)) => {
+                        if b == 0.0 || !b.is_finite() {
+                            return Err("Division by zero or non-finite divisor".to_string());
+                        }
+                        let r = a / b;
+                        if !r.is_finite() {
+                            return Err("Non-finite result in division".to_string());
+                        }
+                        Ok(Value::Num(r))
+                    }
                     (BinOp::Add, Value::Solid(a), Value::Solid(b)) => {
                         let s = union(&a, &b, "union");
                         self.record("union", &s);
@@ -588,73 +668,168 @@ impl Env {
     }
 
     fn eval_call(&mut self, call: &CallExpr) -> Result<Value, String> {
+        if self.fns.contains_key(call.name.as_str()) {
+            return self.eval_user_fn_call(call);
+        }
+        self.eval_builtin_call(call)
+    }
+
+    #[inline(never)]
+    fn eval_user_fn_call(&mut self, call: &CallExpr) -> Result<Value, String> {
+        let (pos, kw) = self.eval_args(&call.args)?;
+        if self.call_depth >= MAX_CALL_DEPTH {
+            return Err(format!(
+                "Maximum call depth ({MAX_CALL_DEPTH}) exceeded in '{}'",
+                call.name
+            ));
+        }
+        let fdef = self
+            .fns
+            .get(call.name.as_str())
+            .ok_or_else(|| format!("Unknown function '{}'", call.name))?;
+        let params = fdef.params.clone();
+        let body = fdef.body.clone();
+        let saved = self.vars.clone();
+        for (idx, pname) in params.iter().enumerate() {
+            let val = kw
+                .get(pname)
+                .or_else(|| pos.get(idx))
+                .cloned()
+                .ok_or_else(|| format!("Function '{}' missing argument '{pname}'", call.name))?;
+            self.vars.insert(pname.clone(), val);
+        }
+        self.call_depth += 1;
+        let res = self.eval_stmts(&body);
+        self.call_depth -= 1;
+        self.vars = saved;
+        res?.ok_or_else(|| format!("Function '{}' returned no value", call.name))
+    }
+
+    #[inline(never)]
+    fn eval_builtin_call(&mut self, call: &CallExpr) -> Result<Value, String> {
         let (pos, kw) = self.eval_args(&call.args)?;
         match call.name.as_str() {
             // Math functions
-            "sin" => Ok(Value::Num(pos[0].as_num()?.sin())),
-            "cos" => Ok(Value::Num(pos[0].as_num()?.cos())),
-            "tan" => Ok(Value::Num(pos[0].as_num()?.tan())),
-            "sqrt" => Ok(Value::Num(pos[0].as_num()?.sqrt())),
-            "abs" => Ok(Value::Num(pos[0].as_num()?.abs())),
-            "min" => Ok(Value::Num(pos[0].as_num()?.min(pos[1].as_num()?))),
-            "max" => Ok(Value::Num(pos[0].as_num()?.max(pos[1].as_num()?))),
+            "sin" => {
+                let x = pos.first().ok_or("sin() requires 1 argument")?.as_num()?;
+                let r = x.sin();
+                if !r.is_finite() {
+                    return Err("sin() produced non-finite value".to_string());
+                }
+                Ok(Value::Num(r))
+            }
+            "cos" => {
+                let x = pos.first().ok_or("cos() requires 1 argument")?.as_num()?;
+                let r = x.cos();
+                if !r.is_finite() {
+                    return Err("cos() produced non-finite value".to_string());
+                }
+                Ok(Value::Num(r))
+            }
+            "tan" => {
+                let x = pos.first().ok_or("tan() requires 1 argument")?.as_num()?;
+                let r = x.tan();
+                if !r.is_finite() {
+                    return Err("tan() produced non-finite value".to_string());
+                }
+                Ok(Value::Num(r))
+            }
+            "sqrt" => {
+                let x = pos.first().ok_or("sqrt() requires 1 argument")?.as_num()?;
+                if !x.is_finite() || x < 0.0 {
+                    return Err(format!("sqrt() requires non-negative finite input (got {x})"));
+                }
+                Ok(Value::Num(x.sqrt()))
+            }
+            "abs" => {
+                let x = pos.first().ok_or("abs() requires 1 argument")?.as_num()?;
+                Ok(Value::Num(x.abs()))
+            }
+            "min" => {
+                let a = pos.first().ok_or("min() requires 2 arguments")?.as_num()?;
+                let b = pos.get(1).ok_or("min() requires 2 arguments")?.as_num()?;
+                Ok(Value::Num(a.min(b)))
+            }
+            "max" => {
+                let a = pos.first().ok_or("max() requires 2 arguments")?.as_num()?;
+                let b = pos.get(1).ok_or("max() requires 2 arguments")?.as_num()?;
+                Ok(Value::Num(a.max(b)))
+            }
 
             // 2D Profiles / Loops / Loft Sections
             "rect" => {
-                let w = get_num(&pos, &kw, "w", 0)?;
-                let h = get_num(&pos, &kw, "h", 1).or_else(|_| get_num(&pos, &kw, "d", 1))?;
+                let w = require_positive(get_num(&pos, &kw, "w", 0)?, "w")?;
+                let h = require_positive(
+                    get_num(&pos, &kw, "h", 1).or_else(|_| get_num(&pos, &kw, "d", 1))?,
+                    "h",
+                )?;
                 let centered = get_bool(&kw, "centered", true);
                 let lp = Loop2D::rect(w, h, centered);
                 Ok(Value::Loop(lp))
             }
             "rounded_rect" => {
-                let w = get_num(&pos, &kw, "w", 0)?;
-                let h = get_num(&pos, &kw, "h", 1).or_else(|_| get_num(&pos, &kw, "d", 1))?;
-                let r = get_num(&pos, &kw, "r", 2)?;
+                let w = require_positive(get_num(&pos, &kw, "w", 0)?, "w")?;
+                let h = require_positive(
+                    get_num(&pos, &kw, "h", 1).or_else(|_| get_num(&pos, &kw, "d", 1))?,
+                    "h",
+                )?;
+                let r = require_non_neg(get_num(&pos, &kw, "r", 2)?, "r")?;
                 let centered = get_bool(&kw, "centered", true);
                 Ok(Value::Loop(Loop2D::rounded_rect(w, h, r, centered)))
             }
             "involute_gear" | "gear_profile" => {
-                let m = get_num(&pos, &kw, "m", 0)?;
-                let z = get_num(&pos, &kw, "z", 1)?.round() as usize;
+                let m = require_positive(get_num(&pos, &kw, "m", 0)?, "m")?;
+                let zf = require_positive(get_num(&pos, &kw, "z", 1)?, "z")?;
+                let z = zf.round() as usize;
+                if !(3..=500).contains(&z) {
+                    return Err(format!("involute_gear tooth count z={z} must be in 3..=500"));
+                }
                 let mut spec = GearSpec::standard(m, z);
                 if let Some(a) = kw.get("alpha").and_then(|v| v.as_num().ok()) {
-                    spec.pressure_angle = a;
+                    spec.pressure_angle = require_positive(a, "alpha")?;
                 }
                 if let Some(x) = kw.get("shift").and_then(|v| v.as_num().ok()) {
-                    spec.profile_shift = x;
+                    spec.profile_shift = require_finite(x, "shift")?;
                 }
                 if let Some(b) = kw.get("backlash").and_then(|v| v.as_num().ok()) {
-                    spec.backlash = b;
+                    spec.backlash = require_non_neg(b, "backlash")?;
                 }
                 Ok(Value::Loop(involute_gear_loop(&spec)))
             }
             "internal_ring_gear" | "ring_gear" => {
-                let m = get_num(&pos, &kw, "m", 0)?;
-                let z = get_num(&pos, &kw, "z", 1)?.round() as usize;
+                let m = require_positive(get_num(&pos, &kw, "m", 0)?, "m")?;
+                let zf = require_positive(get_num(&pos, &kw, "z", 1)?, "z")?;
+                let z = zf.round() as usize;
+                if !(6..=500).contains(&z) {
+                    return Err(format!("internal_ring_gear tooth count z={z} must be in 6..=500"));
+                }
                 let outer_r = if let Some(od) = kw.get("outer_d").and_then(|v| v.as_num().ok()) {
-                    od * 0.5
+                    require_positive(od * 0.5, "outer_d")?
                 } else if let Some(or) = kw.get("outer_r").and_then(|v| v.as_num().ok()) {
-                    or
+                    require_positive(or, "outer_r")?
                 } else {
                     0.5 * m * (z as f64) + 3.0 * m
                 };
-                let h = kw
-                    .get("h")
-                    .or_else(|| kw.get("height"))
-                    .and_then(|v| v.as_num().ok())
-                    .unwrap_or(10.0);
+                let h = require_positive(
+                    kw.get("h")
+                        .or_else(|| kw.get("height"))
+                        .and_then(|v| v.as_num().ok())
+                        .unwrap_or(10.0),
+                    "h",
+                )?;
                 let mut spec = GearSpec::standard(m, z);
                 if let Some(a) = kw.get("alpha").and_then(|v| v.as_num().ok()) {
-                    spec.pressure_angle = a;
+                    spec.pressure_angle = require_positive(a, "alpha")?;
                 }
                 if let Some(b) = kw.get("backlash").and_then(|v| v.as_num().ok()) {
-                    spec.backlash = b;
+                    spec.backlash = require_non_neg(b, "backlash")?;
                 }
-                let at = kw
-                    .get("at")
-                    .and_then(|v| v.as_vec3().ok())
-                    .unwrap_or(Vec3::ZERO);
+                let at = require_finite_vec3(
+                    kw.get("at")
+                        .and_then(|v| v.as_vec3().ok())
+                        .unwrap_or(Vec3::ZERO),
+                    "at",
+                )?;
                 let s = make_internal_ring_gear(
                     Frame3::from_origin_normal(at, Vec3::Z),
                     &spec,
@@ -666,30 +841,40 @@ impl Env {
                 Ok(Value::Solid(s))
             }
             "helical_gear" => {
-                let m = get_num(&pos, &kw, "m", 0)?;
-                let z = get_num(&pos, &kw, "z", 1)?.round() as usize;
-                let h = kw
-                    .get("h")
-                    .or_else(|| kw.get("height"))
-                    .and_then(|v| v.as_num().ok())
-                    .unwrap_or(12.0);
-                let beta = kw
-                    .get("helix_angle")
-                    .or_else(|| kw.get("beta"))
-                    .and_then(|v| v.as_num().ok())
-                    .unwrap_or(18.0_f64.to_radians());
+                let m = require_positive(get_num(&pos, &kw, "m", 0)?, "m")?;
+                let zf = require_positive(get_num(&pos, &kw, "z", 1)?, "z")?;
+                let z = zf.round() as usize;
+                if !(3..=500).contains(&z) {
+                    return Err(format!("helical_gear tooth count z={z} must be in 3..=500"));
+                }
+                let h = require_positive(
+                    kw.get("h")
+                        .or_else(|| kw.get("height"))
+                        .and_then(|v| v.as_num().ok())
+                        .unwrap_or(12.0),
+                    "h",
+                )?;
+                let beta = require_finite(
+                    kw.get("helix_angle")
+                        .or_else(|| kw.get("beta"))
+                        .and_then(|v| v.as_num().ok())
+                        .unwrap_or(18.0_f64.to_radians()),
+                    "helix_angle",
+                )?;
                 let rh = get_bool(&kw, "right_handed", true);
                 let mut spec = GearSpec::standard(m, z);
                 if let Some(a) = kw.get("alpha").and_then(|v| v.as_num().ok()) {
-                    spec.pressure_angle = a;
+                    spec.pressure_angle = require_positive(a, "alpha")?;
                 }
                 if let Some(b) = kw.get("backlash").and_then(|v| v.as_num().ok()) {
-                    spec.backlash = b;
+                    spec.backlash = require_non_neg(b, "backlash")?;
                 }
-                let at = kw
-                    .get("at")
-                    .and_then(|v| v.as_vec3().ok())
-                    .unwrap_or(Vec3::ZERO);
+                let at = require_finite_vec3(
+                    kw.get("at")
+                        .and_then(|v| v.as_vec3().ok())
+                        .unwrap_or(Vec3::ZERO),
+                    "at",
+                )?;
                 let s = make_helical_gear(
                     Frame3::from_origin_normal(at, Vec3::Z),
                     &spec,
@@ -702,22 +887,31 @@ impl Env {
                 Ok(Value::Solid(s))
             }
             "iso_thread" | "metric_thread" => {
-                let d = get_num(&pos, &kw, "d", 0)?;
-                let pitch = kw
-                    .get("pitch")
-                    .or_else(|| kw.get("p"))
-                    .and_then(|v| v.as_num().ok())
-                    .unwrap_or(1.75);
-                let len = kw
-                    .get("length")
-                    .or_else(|| kw.get("h"))
-                    .and_then(|v| v.as_num().ok())
-                    .unwrap_or(16.0);
+                let d = require_positive(get_num(&pos, &kw, "d", 0)?, "d")?;
+                let pitch = require_positive(
+                    kw.get("pitch")
+                        .or_else(|| kw.get("p"))
+                        .and_then(|v| v.as_num().ok())
+                        .unwrap_or(1.75),
+                    "pitch",
+                )?;
+                let len = require_positive(
+                    kw.get("length")
+                        .or_else(|| kw.get("h"))
+                        .and_then(|v| v.as_num().ok())
+                        .unwrap_or(16.0),
+                    "length",
+                )?;
+                if pitch >= d * 0.7 {
+                    return Err(format!("iso_thread pitch ({pitch}) too large for diameter ({d})"));
+                }
                 let rh = get_bool(&kw, "right_handed", true);
-                let at = kw
-                    .get("at")
-                    .and_then(|v| v.as_vec3().ok())
-                    .unwrap_or(Vec3::ZERO);
+                let at = require_finite_vec3(
+                    kw.get("at")
+                        .and_then(|v| v.as_vec3().ok())
+                        .unwrap_or(Vec3::ZERO),
+                    "at",
+                )?;
                 let s = make_iso_metric_thread(
                     Frame3::from_origin_normal(at, Vec3::Z),
                     d,
@@ -730,42 +924,52 @@ impl Env {
                 Ok(Value::Solid(s))
             }
             "sheet_metal" | "sheet_bracket" => {
-                let width = kw
-                    .get("width")
-                    .or_else(|| kw.get("w"))
-                    .and_then(|v| v.as_num().ok())
-                    .unwrap_or(40.0);
-                let thickness = kw
-                    .get("t")
-                    .or_else(|| kw.get("thickness"))
-                    .and_then(|v| v.as_num().ok())
-                    .unwrap_or(2.0);
-                let bend_radius = kw
-                    .get("bend_r")
-                    .or_else(|| kw.get("r"))
-                    .and_then(|v| v.as_num().ok())
-                    .unwrap_or(thickness);
-                let k_factor = kw
-                    .get("k")
-                    .or_else(|| kw.get("k_factor"))
-                    .and_then(|v| v.as_num().ok())
-                    .unwrap_or(0.44);
-                let base_flat_length = kw
-                    .get("base")
-                    .or_else(|| kw.get("base_length"))
-                    .and_then(|v| v.as_num().ok())
-                    .unwrap_or(30.0);
+                let width = require_positive(
+                    kw.get("width")
+                        .or_else(|| kw.get("w"))
+                        .and_then(|v| v.as_num().ok())
+                        .unwrap_or(40.0),
+                    "width",
+                )?;
+                let thickness = require_positive(
+                    kw.get("t")
+                        .or_else(|| kw.get("thickness"))
+                        .and_then(|v| v.as_num().ok())
+                        .unwrap_or(2.0),
+                    "thickness",
+                )?;
+                let bend_radius = require_positive(
+                    kw.get("bend_r")
+                        .or_else(|| kw.get("r"))
+                        .and_then(|v| v.as_num().ok())
+                        .unwrap_or(thickness),
+                    "bend_r",
+                )?;
+                let k_factor = require_finite(
+                    kw.get("k")
+                        .or_else(|| kw.get("k_factor"))
+                        .and_then(|v| v.as_num().ok())
+                        .unwrap_or(0.44),
+                    "k_factor",
+                )?;
+                let base_flat_length = require_positive(
+                    kw.get("base")
+                        .or_else(|| kw.get("base_length"))
+                        .and_then(|v| v.as_num().ok())
+                        .unwrap_or(30.0),
+                    "base_length",
+                )?;
                 let mut bends = Vec::new();
                 if let Some(Value::List(bl)) = kw.get("bends") {
                     for item in bl {
                         match item {
                             Value::Vec2(v) => bends.push(BendFlange {
-                                bend_angle_rad: v.x,
-                                flat_length: v.y,
+                                bend_angle_rad: require_finite(v.x, "bend_angle")?,
+                                flat_length: require_positive(v.y, "flange_length")?,
                             }),
                             Value::List(pair) if pair.len() >= 2 => bends.push(BendFlange {
-                                bend_angle_rad: pair[0].as_num()?,
-                                flat_length: pair[1].as_num()?,
+                                bend_angle_rad: require_finite(pair[0].as_num()?, "bend_angle")?,
+                                flat_length: require_positive(pair[1].as_num()?, "flange_length")?,
                             }),
                             _ => return Err("sheet_metal bends must be [(angle, length), ...]".to_string()),
                         }
@@ -777,10 +981,10 @@ impl Env {
                         if let Value::List(quad) = item {
                             if quad.len() >= 4 {
                                 holes.push(SheetHole {
-                                    flange_idx: quad[0].as_num()?.round() as usize,
-                                    dist_along: quad[1].as_num()?,
-                                    y_offset: quad[2].as_num()?,
-                                    diameter: quad[3].as_num()?,
+                                    flange_idx: require_non_neg(quad[0].as_num()?, "flange_idx")?.round() as usize,
+                                    dist_along: require_finite(quad[1].as_num()?, "dist_along")?,
+                                    y_offset: require_finite(quad[2].as_num()?, "y_offset")?,
+                                    diameter: require_positive(quad[3].as_num()?, "hole_diameter")?,
                                 });
                             }
                         }
@@ -802,24 +1006,36 @@ impl Env {
             }
             "circle" => {
                 let r = if let Some(d) = kw.get("d") {
-                    0.5 * d.as_num()?
+                    require_positive(0.5 * d.as_num()?, "d")?
                 } else {
-                    get_num(&pos, &kw, "r", 0)?
+                    require_positive(get_num(&pos, &kw, "r", 0)?, "r")?
                 };
-                let c = kw
-                    .get("at")
-                    .and_then(|v| v.as_vec2().ok())
-                    .unwrap_or(Vec2::ZERO);
+                let c = require_finite_vec2(
+                    kw.get("at")
+                        .and_then(|v| v.as_vec2().ok())
+                        .unwrap_or(Vec2::ZERO),
+                    "at",
+                )?;
                 Ok(Value::Loop(Loop2D::circle(c, r)))
             }
             "slot" => {
-                let l = get_num(&pos, &kw, "length", 0).or_else(|_| get_num(&pos, &kw, "l", 0))?;
-                let w = get_num(&pos, &kw, "width", 1).or_else(|_| get_num(&pos, &kw, "w", 1))?;
+                let l = require_positive(
+                    get_num(&pos, &kw, "length", 0).or_else(|_| get_num(&pos, &kw, "l", 0))?,
+                    "length",
+                )?;
+                let w = require_positive(
+                    get_num(&pos, &kw, "width", 1).or_else(|_| get_num(&pos, &kw, "w", 1))?,
+                    "width",
+                )?;
                 Ok(Value::Loop(Loop2D::slot(l, w)))
             }
             "polygon" => {
-                let sides = get_num(&pos, &kw, "sides", 0)? as usize;
-                let r = get_num(&pos, &kw, "r", 1)?;
+                let sides_f = require_positive(get_num(&pos, &kw, "sides", 0)?, "sides")?;
+                let sides = sides_f.round() as usize;
+                if !(3..=1000).contains(&sides) {
+                    return Err(format!("polygon() sides={sides} must be in 3..=1000"));
+                }
+                let r = require_positive(get_num(&pos, &kw, "r", 1)?, "r")?;
                 Ok(Value::Loop(Loop2D::regular_polygon(sides, r)))
             }
             "profile" => {
@@ -837,10 +1053,12 @@ impl Env {
                 Ok(Value::Profile(prof))
             }
             "section" => {
-                let at = kw
-                    .get("at")
-                    .and_then(|v| v.as_vec3().ok())
-                    .unwrap_or_else(|| Vec3::new(0.0, 0.0, kw.get("z").and_then(|v| v.as_num().ok()).unwrap_or(0.0)));
+                let at = require_finite_vec3(
+                    kw.get("at")
+                        .and_then(|v| v.as_vec3().ok())
+                        .unwrap_or_else(|| Vec3::new(0.0, 0.0, kw.get("z").and_then(|v| v.as_num().ok()).unwrap_or(0.0))),
+                    "at",
+                )?;
                 let axis = parse_axis(&kw, "axis", Vec3::Z)?;
                 let lp = pos
                     .first()
@@ -852,14 +1070,16 @@ impl Env {
 
             // 3D Analytic Primitives
             "box" => {
-                let w = get_num(&pos, &kw, "w", 0)?;
-                let d = get_num(&pos, &kw, "d", 1)?;
-                let h = get_num(&pos, &kw, "h", 2)?;
+                let w = require_positive(get_num(&pos, &kw, "w", 0)?, "w")?;
+                let d = require_positive(get_num(&pos, &kw, "d", 1)?, "d")?;
+                let h = require_positive(get_num(&pos, &kw, "h", 2)?, "h")?;
                 let centered = get_bool(&kw, "centered", true);
-                let at = kw
-                    .get("at")
-                    .and_then(|v| v.as_vec3().ok())
-                    .unwrap_or(Vec3::ZERO);
+                let at = require_finite_vec3(
+                    kw.get("at")
+                        .and_then(|v| v.as_vec3().ok())
+                        .unwrap_or(Vec3::ZERO),
+                    "at",
+                )?;
                 let axis = parse_axis(&kw, "axis", Vec3::Z)?;
                 let s = make_box(Frame3::from_origin_normal(at, axis), w, d, h, centered);
                 self.record("box", &s);
@@ -867,29 +1087,36 @@ impl Env {
             }
             "cylinder" => {
                 let r = if let Some(d) = kw.get("d") {
-                    0.5 * d.as_num()?
+                    require_positive(0.5 * d.as_num()?, "d")?
                 } else {
-                    get_num(&pos, &kw, "r", 0)?
+                    require_positive(get_num(&pos, &kw, "r", 0)?, "r")?
                 };
-                let h = get_num(&pos, &kw, "h", 1)?;
+                let h = require_positive(get_num(&pos, &kw, "h", 1)?, "h")?;
                 let centered = get_bool(&kw, "centered", false);
-                let at = kw
-                    .get("at")
-                    .and_then(|v| v.as_vec3().ok())
-                    .unwrap_or(Vec3::ZERO);
+                let at = require_finite_vec3(
+                    kw.get("at")
+                        .and_then(|v| v.as_vec3().ok())
+                        .unwrap_or(Vec3::ZERO),
+                    "at",
+                )?;
                 let axis = parse_axis(&kw, "axis", Vec3::Z)?;
                 let s = make_cylinder(Frame3::from_origin_normal(at, axis), r, h, centered);
                 self.record("cylinder", &s);
                 Ok(Value::Solid(s))
             }
             "cone" => {
-                let r1 = get_num(&pos, &kw, "r1", 0)?;
-                let r2 = get_num(&pos, &kw, "r2", 1)?;
-                let h = get_num(&pos, &kw, "h", 2)?;
-                let at = kw
-                    .get("at")
-                    .and_then(|v| v.as_vec3().ok())
-                    .unwrap_or(Vec3::ZERO);
+                let r1 = require_non_neg(get_num(&pos, &kw, "r1", 0)?, "r1")?;
+                let r2 = require_non_neg(get_num(&pos, &kw, "r2", 1)?, "r2")?;
+                if r1 <= 1e-9 && r2 <= 1e-9 {
+                    return Err("cone() requires at least one strictly positive radius".to_string());
+                }
+                let h = require_positive(get_num(&pos, &kw, "h", 2)?, "h")?;
+                let at = require_finite_vec3(
+                    kw.get("at")
+                        .and_then(|v| v.as_vec3().ok())
+                        .unwrap_or(Vec3::ZERO),
+                    "at",
+                )?;
                 let axis = parse_axis(&kw, "axis", Vec3::Z)?;
                 let s = make_cone(Frame3::from_origin_normal(at, axis), r1, r2, h);
                 self.record("cone", &s);
@@ -897,25 +1124,34 @@ impl Env {
             }
             "sphere" => {
                 let r = if let Some(d) = kw.get("d") {
-                    0.5 * d.as_num()?
+                    require_positive(0.5 * d.as_num()?, "d")?
                 } else {
-                    get_num(&pos, &kw, "r", 0)?
+                    require_positive(get_num(&pos, &kw, "r", 0)?, "r")?
                 };
-                let at = kw
-                    .get("at")
-                    .and_then(|v| v.as_vec3().ok())
-                    .unwrap_or(Vec3::ZERO);
+                let at = require_finite_vec3(
+                    kw.get("at")
+                        .and_then(|v| v.as_vec3().ok())
+                        .unwrap_or(Vec3::ZERO),
+                    "at",
+                )?;
                 let s = make_sphere(Frame3::from_origin_normal(at, Vec3::Z), r);
                 self.record("sphere", &s);
                 Ok(Value::Solid(s))
             }
             "torus" => {
-                let major = get_num(&pos, &kw, "major", 0)?;
-                let minor = get_num(&pos, &kw, "minor", 1)?;
-                let at = kw
-                    .get("at")
-                    .and_then(|v| v.as_vec3().ok())
-                    .unwrap_or(Vec3::ZERO);
+                let major = require_positive(get_num(&pos, &kw, "major", 0)?, "major")?;
+                let minor = require_positive(get_num(&pos, &kw, "minor", 1)?, "minor")?;
+                if minor >= major {
+                    return Err(format!(
+                        "torus() requires minor radius ({minor}) < major radius ({major})"
+                    ));
+                }
+                let at = require_finite_vec3(
+                    kw.get("at")
+                        .and_then(|v| v.as_vec3().ok())
+                        .unwrap_or(Vec3::ZERO),
+                    "at",
+                )?;
                 let axis = parse_axis(&kw, "axis", Vec3::Z)?;
                 let s = make_torus(Frame3::from_origin_normal(at, axis), major, minor);
                 self.record("torus", &s);
@@ -929,16 +1165,20 @@ impl Env {
                     .or_else(|| kw.get("profile"))
                     .ok_or("extrude() requires a profile or loop")?
                     .as_profile()?;
-                let h = get_num(&pos, &kw, "h", 1)?;
+                let h = require_positive(get_num(&pos, &kw, "h", 1)?, "h")?;
                 let centered = get_bool(&kw, "centered", false);
-                let draft = kw
-                    .get("draft")
-                    .and_then(|v| v.as_num().ok())
-                    .unwrap_or(0.0);
-                let at = kw
-                    .get("at")
-                    .and_then(|v| v.as_vec3().ok())
-                    .unwrap_or(Vec3::ZERO);
+                let draft = require_finite(
+                    kw.get("draft")
+                        .and_then(|v| v.as_num().ok())
+                        .unwrap_or(0.0),
+                    "draft",
+                )?;
+                let at = require_finite_vec3(
+                    kw.get("at")
+                        .and_then(|v| v.as_vec3().ok())
+                        .unwrap_or(Vec3::ZERO),
+                    "at",
+                )?;
                 let axis = parse_axis(&kw, "axis", Vec3::Z)?;
                 let opts = ExtrudeOptions {
                     height: h,
@@ -956,14 +1196,21 @@ impl Env {
                     .or_else(|| kw.get("profile"))
                     .ok_or("revolve() requires a 2D (r,z) loop")?
                     .as_loop()?;
-                let angle = kw
-                    .get("angle")
-                    .and_then(|v| v.as_num().ok())
-                    .unwrap_or(TAU);
-                let at = kw
-                    .get("at")
-                    .and_then(|v| v.as_vec3().ok())
-                    .unwrap_or(Vec3::ZERO);
+                let angle = require_finite(
+                    kw.get("angle")
+                        .and_then(|v| v.as_num().ok())
+                        .unwrap_or(TAU),
+                    "angle",
+                )?;
+                if angle.abs() <= 1e-6 || angle.abs() > TAU + 1e-6 {
+                    return Err(format!("revolve() angle ({angle}) must be in (0, 2*PI]"));
+                }
+                let at = require_finite_vec3(
+                    kw.get("at")
+                        .and_then(|v| v.as_vec3().ok())
+                        .unwrap_or(Vec3::ZERO),
+                    "at",
+                )?;
                 let axis = parse_axis(&kw, "axis", Vec3::Z)?;
                 let s = revolve_profile(
                     Frame3::from_origin_normal(at, axis),
@@ -978,6 +1225,9 @@ impl Env {
                     Some(Value::List(l)) => l,
                     _ => return Err("loft() requires a list of section(...) items".to_string()),
                 };
+                if list.len() < 2 {
+                    return Err("loft() requires at least 2 sections".to_string());
+                }
                 let mut sections = Vec::with_capacity(list.len());
                 for item in list {
                     match item {
@@ -994,19 +1244,24 @@ impl Env {
                     Some(Value::List(l)) => l,
                     _ => return Err("pipe() requires points=[...]".to_string()),
                 };
+                if pts_val.len() < 2 {
+                    return Err("pipe() requires at least 2 points".to_string());
+                }
                 let mut pts = Vec::with_capacity(pts_val.len());
                 for p in pts_val {
-                    pts.push(p.as_vec3()?);
+                    pts.push(require_finite_vec3(p.as_vec3()?, "pipe.point")?);
                 }
                 let r = if let Some(d) = kw.get("d") {
-                    0.5 * d.as_num()?
+                    require_positive(0.5 * d.as_num()?, "d")?
                 } else {
-                    get_num(&pos, &kw, "r", 1)?
+                    require_positive(get_num(&pos, &kw, "r", 1)?, "r")?
                 };
-                let bend_r = kw
-                    .get("bend_r")
-                    .and_then(|v| v.as_num().ok())
-                    .unwrap_or(r * 2.0);
+                let bend_r = require_positive(
+                    kw.get("bend_r")
+                        .and_then(|v| v.as_num().ok())
+                        .unwrap_or(r * 2.0),
+                    "bend_r",
+                )?;
                 let s = sweep_pipe_polyline(&pts, r, bend_r, "pipe");
                 self.record("pipe", &s);
                 Ok(Value::Solid(s))
@@ -1021,25 +1276,36 @@ impl Env {
                     Some(Value::List(l)) => l,
                     _ => return Err("sweep() requires spine=[(x,y,z), ...]".to_string()),
                 };
-                let pts: Result<Vec<Vec3>, String> = pts_val.iter().map(|v| v.as_vec3()).collect();
-                let nc = NurbsCurve::interpolate(&pts?, 3);
+                if pts_val.len() < 2 {
+                    return Err("sweep() requires at least 2 spine points".to_string());
+                }
+                let pts: Vec<Vec3> = pts_val
+                    .iter()
+                    .map(|v| require_finite_vec3(v.as_vec3()?, "sweep.spine"))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let nc = NurbsCurve::interpolate(&pts, 3);
                 let (u0, u1) = nc.domain();
-                let stations = kw
-                    .get("stations")
-                    .and_then(|v| v.as_num().ok())
-                    .unwrap_or(10.0) as usize;
-                let s = sweep_profile(&prof, &Curve3D::Nurbs(Box::new(nc)), u0, u1, stations, "sweep");
+                let stations = require_positive(
+                    kw.get("stations")
+                        .and_then(|v| v.as_num().ok())
+                        .unwrap_or(10.0),
+                    "stations",
+                )?
+                .round() as usize;
+                let s = sweep_profile(&prof, &Curve3D::Nurbs(Box::new(nc)), u0, u1, stations.clamp(2, 200), "sweep");
                 self.record("sweep", &s);
                 Ok(Value::Solid(s))
             }
             "helix" => {
-                let r = get_num(&pos, &kw, "r", 0)?;
-                let pitch = get_num(&pos, &kw, "pitch", 1)?;
-                let turns = get_num(&pos, &kw, "turns", 2)?;
-                let at = kw
-                    .get("at")
-                    .and_then(|v| v.as_vec3().ok())
-                    .unwrap_or(Vec3::ZERO);
+                let r = require_positive(get_num(&pos, &kw, "r", 0)?, "r")?;
+                let pitch = require_positive(get_num(&pos, &kw, "pitch", 1)?, "pitch")?;
+                let turns = require_positive(get_num(&pos, &kw, "turns", 2)?, "turns")?;
+                let at = require_finite_vec3(
+                    kw.get("at")
+                        .and_then(|v| v.as_vec3().ok())
+                        .unwrap_or(Vec3::ZERO),
+                    "at",
+                )?;
                 let axis = parse_axis(&kw, "axis", Vec3::Z)?;
                 let right_handed = get_bool(&kw, "right_handed", true);
                 let frame = Frame3::from_origin_normal(at, axis);
@@ -1048,9 +1314,9 @@ impl Env {
                     sweep_helix(frame, r, pitch, turns, &lp, right_handed, "helix")
                 } else {
                     let wire_r = if let Some(wd) = kw.get("wire_d") {
-                        0.5 * wd.as_num()?
+                        require_positive(0.5 * wd.as_num()?, "wire_d")?
                     } else {
-                        get_num(&pos, &kw, "wire_r", 3)?
+                        require_positive(get_num(&pos, &kw, "wire_r", 3)?, "wire_r")?
                     };
                     if right_handed {
                         make_helical_spring(frame, r, pitch, turns, wire_r, "helix")
@@ -1071,15 +1337,15 @@ impl Env {
 
             // Booleans as standalone calls
             "union" => {
-                let a = pos[0].as_solid()?;
-                let b = pos[1].as_solid()?;
+                let a = pos.first().ok_or("union() requires 2 solid arguments")?.as_solid()?;
+                let b = pos.get(1).ok_or("union() requires 2 solid arguments")?.as_solid()?;
                 let s = union(a, b, "union");
                 self.record("union", &s);
                 Ok(Value::Solid(s))
             }
             "subtract" => {
-                let a = pos[0].as_solid()?;
-                let b = pos[1].as_solid()?;
+                let a = pos.first().ok_or("subtract() requires 2 solid arguments")?.as_solid()?;
+                let b = pos.get(1).ok_or("subtract() requires 2 solid arguments")?.as_solid()?;
                 let s = subtract(a, b, "subtract");
                 self.record("subtract", &s);
                 Ok(Value::Solid(s))
@@ -1222,35 +1488,14 @@ impl Env {
                 Ok(Value::Bool(true))
             }
             "intersect" => {
-                let a = pos[0].as_solid()?;
-                let b = pos[1].as_solid()?;
+                let a = pos.first().ok_or("intersect() requires 2 solid arguments")?.as_solid()?;
+                let b = pos.get(1).ok_or("intersect() requires 2 solid arguments")?.as_solid()?;
                 let s = intersect(a, b, "intersect");
                 self.record("intersect", &s);
                 Ok(Value::Solid(s))
             }
 
-            other => {
-                // Dispatch to user-defined `fn name(params...) { ... }`!
-                if let Some(fdef) = self.fns.get(other) {
-                    let params = fdef.params.clone();
-                    let body = fdef.body.clone();
-                    let saved = self.vars.clone();
-                    for (idx, pname) in params.iter().enumerate() {
-                        let val = kw
-                            .get(pname)
-                            .or_else(|| pos.get(idx))
-                            .cloned()
-                            .ok_or_else(|| format!("Function '{other}' missing argument '{pname}'"))?;
-                        self.vars.insert(pname.clone(), val);
-                    }
-                    let res = self.eval_stmts(&body);
-                    self.vars = saved;
-                    let val = res?.ok_or_else(|| format!("Function '{other}' returned no value"))?;
-                    Ok(val)
-                } else {
-                    Err(format!("Unknown function '{other}'"))
-                }
-            }
+            other => Err(format!("Unknown function '{other}'")),
         }
     }
 
@@ -1272,8 +1517,8 @@ impl Env {
             // Apply fillet to selected edges (supports constant `r` OR variable `r_start`..`r_end` NURBS blend!)
             (Value::EdgeSelection(solid, ids), "fillet") => {
                 if kw.contains_key("r_start") || kw.contains_key("r_end") {
-                    let r_s = get_num(&pos, &kw, "r_start", 0)?;
-                    let r_e = get_num(&pos, &kw, "r_end", 1)?;
+                    let r_s = require_positive(get_num(&pos, &kw, "r_start", 0)?, "r_start")?;
+                    let r_e = require_positive(get_num(&pos, &kw, "r_end", 1)?, "r_end")?;
                     if ids.is_empty() {
                         return Err("No edges selected for variable-radius fillet".to_string());
                     }
@@ -1281,7 +1526,7 @@ impl Env {
                     self.record(&format!("fillet(r={r_s:.2}..{r_e:.2})"), &out);
                     Ok(Value::Solid(out))
                 } else {
-                    let r = get_num(&pos, &kw, "r", 0)?;
+                    let r = require_positive(get_num(&pos, &kw, "r", 0)?, "r")?;
                     let out = fillet_edges(&solid, &ids, r, "fillet")?;
                     self.record(&format!("fillet(r={r:.2})"), &out);
                     Ok(Value::Solid(out))
@@ -1290,21 +1535,21 @@ impl Env {
             // Apply chamfer to selected edges (supports symmetric `d`, asymmetric `d1`/`d2`, or `d`+`angle`!)
             (Value::EdgeSelection(solid, ids), "chamfer") => {
                 let (out, tag) = if kw.contains_key("d1") || kw.contains_key("d2") {
-                    let d1 = get_num(&pos, &kw, "d1", 0)?;
-                    let d2 = get_num(&pos, &kw, "d2", 1)?;
+                    let d1 = require_positive(get_num(&pos, &kw, "d1", 0)?, "d1")?;
+                    let d2 = require_positive(get_num(&pos, &kw, "d2", 1)?, "d2")?;
                     (
                         chamfer_edges_asymmetric(&solid, &ids, d1, d2, "chamfer")?,
                         format!("chamfer(d1={d1:.2}, d2={d2:.2})"),
                     )
                 } else if let Some(ang_val) = kw.get("angle") {
-                    let d = get_num(&pos, &kw, "d", 0)?;
-                    let ang = ang_val.as_num()?;
+                    let d = require_positive(get_num(&pos, &kw, "d", 0)?, "d")?;
+                    let ang = require_positive(ang_val.as_num()?, "angle")?;
                     (
                         chamfer_edges_angle(&solid, &ids, d, ang, "chamfer")?,
                         format!("chamfer(d={d:.2}, angle={:.1}deg)", ang.to_degrees()),
                     )
                 } else {
-                    let d = get_num(&pos, &kw, "d", 0)?;
+                    let d = require_positive(get_num(&pos, &kw, "d", 0)?, "d")?;
                     (
                         chamfer_edges(&solid, &ids, d, "chamfer")?,
                         format!("chamfer(d={d:.2})"),
@@ -1315,14 +1560,14 @@ impl Env {
             }
             // Apply shell to selected open faces
             (Value::FaceSelection(solid, fids), "shell") => {
-                let t = get_num(&pos, &kw, "t", 0)?;
+                let t = require_positive(get_num(&pos, &kw, "t", 0)?, "t")?;
                 let out = shell_solid(&solid, &fids, t, "shell")?;
                 self.record(&format!("shell(t={t:.2})"), &out);
                 Ok(Value::Solid(out))
             }
             // Direct shell with `open="top"` shorthand
             (Value::Solid(solid), "shell") => {
-                let t = get_num(&pos, &kw, "t", 0)?;
+                let t = require_positive(get_num(&pos, &kw, "t", 0)?, "t")?;
                 let open_tag = kw
                     .get("open")
                     .and_then(|v| v.as_str().ok())
@@ -1385,25 +1630,30 @@ impl Env {
                         kw.get("z").and_then(|v| v.as_num().ok()).unwrap_or(0.0),
                     )
                 };
+                let v = require_finite_vec3(v, "translate")?;
                 Ok(Value::Solid(solid.transformed(&Transform::translate(v))))
             }
             (Value::Solid(solid), "rotate") => {
                 let axis = parse_axis(&kw, "axis", Vec3::Z)?;
-                let angle = get_num(&pos, &kw, "angle", 0)?;
-                let origin = kw
-                    .get("origin")
-                    .and_then(|v| v.as_vec3().ok())
-                    .unwrap_or(Vec3::ZERO);
+                let angle = require_finite(get_num(&pos, &kw, "angle", 0)?, "angle")?;
+                let origin = require_finite_vec3(
+                    kw.get("origin")
+                        .and_then(|v| v.as_vec3().ok())
+                        .unwrap_or(Vec3::ZERO),
+                    "origin",
+                )?;
                 Ok(Value::Solid(
                     solid.transformed(&Transform::rotate_axis(origin, axis, angle)),
                 ))
             }
             (Value::Solid(solid), "mirror") => {
                 let normal = parse_axis(&kw, "normal", Vec3::X)?;
-                let origin = kw
-                    .get("origin")
-                    .and_then(|v| v.as_vec3().ok())
-                    .unwrap_or(Vec3::ZERO);
+                let origin = require_finite_vec3(
+                    kw.get("origin")
+                        .and_then(|v| v.as_vec3().ok())
+                        .unwrap_or(Vec3::ZERO),
+                    "origin",
+                )?;
                 Ok(Value::Solid(mirror_solid(&solid, origin, normal)))
             }
             // Pipe Booleans
@@ -1443,16 +1693,24 @@ impl Env {
             }
             // Circular Pattern (supports additive Solid OR subtractive HoleTool!)
             (Value::Solid(solid), "pattern_circular") => {
-                let count = get_num(&pos, &kw, "count", 0)? as usize;
+                let count_f = require_positive(get_num(&pos, &kw, "count", 0)?, "count")?;
+                let count = count_f.round() as usize;
+                if count == 0 || count > 200 {
+                    return Err(format!("pattern_circular count={count} must be in 1..=200"));
+                }
                 let axis = parse_axis(&kw, "axis", Vec3::Z)?;
-                let angle = kw
-                    .get("angle")
-                    .and_then(|v| v.as_num().ok())
-                    .unwrap_or(TAU);
-                let origin = kw
-                    .get("origin")
-                    .and_then(|v| v.as_vec3().ok())
-                    .unwrap_or(Vec3::ZERO);
+                let angle = require_finite(
+                    kw.get("angle")
+                        .and_then(|v| v.as_num().ok())
+                        .unwrap_or(TAU),
+                    "angle",
+                )?;
+                let origin = require_finite_vec3(
+                    kw.get("origin")
+                        .and_then(|v| v.as_vec3().ok())
+                        .unwrap_or(Vec3::ZERO),
+                    "origin",
+                )?;
                 let mode = kw
                     .get("mode")
                     .and_then(|v| v.as_str().ok())
@@ -1486,12 +1744,16 @@ impl Env {
             }
             // Linear Pattern (supports additive Solid OR subtractive HoleTool!)
             (Value::Solid(solid), "pattern_linear") => {
-                let count = get_num(&pos, &kw, "count", 0)? as usize;
+                let count_f = require_positive(get_num(&pos, &kw, "count", 0)?, "count")?;
+                let count = count_f.round() as usize;
+                if count == 0 || count > 200 {
+                    return Err(format!("pattern_linear count={count} must be in 1..=200"));
+                }
                 let step = if let Some(v) = kw.get("step") {
-                    v.as_vec3()?
+                    require_finite_vec3(v.as_vec3()?, "step")?
                 } else {
                     let dir = parse_axis(&kw, "dir", Vec3::X)?;
-                    let spacing = get_num(&pos, &kw, "spacing", 1)?;
+                    let spacing = require_finite(get_num(&pos, &kw, "spacing", 1)?, "spacing")?;
                     dir * spacing
                 };
                 let mode = kw
@@ -1527,14 +1789,20 @@ impl Env {
             }
             // Pipe 2D profile operations (`Loop | fillet_2d(r=...)` or `Loop | extrude(h=...)` or `Profile | extrude(h=...)`)
             (Value::Loop(lp), "fillet_2d") => {
-                let r = get_num(&pos, &kw, "r", 0)?;
+                let r = require_non_neg(get_num(&pos, &kw, "r", 0)?, "r")?;
                 Ok(Value::Loop(lp.fillet_corners(r)))
             }
             (Value::Loop(lp), "extrude") => {
-                let h = get_num(&pos, &kw, "h", 0)?;
+                let h = require_positive(get_num(&pos, &kw, "h", 0)?, "h")?;
                 let centered = get_bool(&kw, "centered", false);
-                let draft = kw.get("draft").and_then(|v| v.as_num().ok()).unwrap_or(0.0);
-                let at = kw.get("at").and_then(|v| v.as_vec3().ok()).unwrap_or(Vec3::ZERO);
+                let draft = require_finite(
+                    kw.get("draft").and_then(|v| v.as_num().ok()).unwrap_or(0.0),
+                    "draft",
+                )?;
+                let at = require_finite_vec3(
+                    kw.get("at").and_then(|v| v.as_vec3().ok()).unwrap_or(Vec3::ZERO),
+                    "at",
+                )?;
                 let axis = parse_axis(&kw, "axis", Vec3::Z)?;
                 let opts = ExtrudeOptions {
                     height: h,
@@ -1547,10 +1815,16 @@ impl Env {
                 Ok(Value::Solid(s))
             }
             (Value::Profile(prof), "extrude") => {
-                let h = get_num(&pos, &kw, "h", 0)?;
+                let h = require_positive(get_num(&pos, &kw, "h", 0)?, "h")?;
                 let centered = get_bool(&kw, "centered", false);
-                let draft = kw.get("draft").and_then(|v| v.as_num().ok()).unwrap_or(0.0);
-                let at = kw.get("at").and_then(|v| v.as_vec3().ok()).unwrap_or(Vec3::ZERO);
+                let draft = require_finite(
+                    kw.get("draft").and_then(|v| v.as_num().ok()).unwrap_or(0.0),
+                    "draft",
+                )?;
+                let at = require_finite_vec3(
+                    kw.get("at").and_then(|v| v.as_vec3().ok()).unwrap_or(Vec3::ZERO),
+                    "at",
+                )?;
                 let axis = parse_axis(&kw, "axis", Vec3::Z)?;
                 let opts = ExtrudeOptions {
                     height: h,
@@ -1563,8 +1837,17 @@ impl Env {
                 Ok(Value::Solid(s))
             }
             (Value::Loop(lp), "revolve") => {
-                let angle = kw.get("angle").and_then(|v| v.as_num().ok()).unwrap_or(TAU);
-                let at = kw.get("at").and_then(|v| v.as_vec3().ok()).unwrap_or(Vec3::ZERO);
+                let angle = require_finite(
+                    kw.get("angle").and_then(|v| v.as_num().ok()).unwrap_or(TAU),
+                    "angle",
+                )?;
+                if angle.abs() <= 1e-6 || angle.abs() > TAU + 1e-6 {
+                    return Err(format!("revolve() angle ({angle}) must be in (0, 2*PI]"));
+                }
+                let at = require_finite_vec3(
+                    kw.get("at").and_then(|v| v.as_vec3().ok()).unwrap_or(Vec3::ZERO),
+                    "at",
+                )?;
                 let axis = parse_axis(&kw, "axis", Vec3::Z)?;
                 let s = revolve_profile(Frame3::from_origin_normal(at, axis), &lp, &RevolveOptions::angle(angle));
                 self.record("revolve", &s);
@@ -1596,32 +1879,35 @@ impl Env {
             let (pos, kw) = self.eval_args(&c.args)?;
             match c.name.as_str() {
                 "rect" => {
-                    let w = get_num(&pos, &kw, "w", 0)?;
-                    let h = get_num(&pos, &kw, "h", 1)?;
+                    let w = require_positive(get_num(&pos, &kw, "w", 0)?, "w")?;
+                    let h = require_positive(get_num(&pos, &kw, "h", 1)?, "h")?;
                     let centered = get_bool(&kw, "centered", true);
                     direct_loops.push(Loop2D::rect(w, h, centered));
                 }
                 "rounded_rect" => {
-                    let w = get_num(&pos, &kw, "w", 0)?;
-                    let h = get_num(&pos, &kw, "h", 1)?;
-                    let r = get_num(&pos, &kw, "r", 2)?;
+                    let w = require_positive(get_num(&pos, &kw, "w", 0)?, "w")?;
+                    let h = require_positive(get_num(&pos, &kw, "h", 1)?, "h")?;
+                    let r = require_non_neg(get_num(&pos, &kw, "r", 2)?, "r")?;
                     let centered = get_bool(&kw, "centered", true);
                     direct_loops.push(Loop2D::rounded_rect(w, h, r, centered));
                 }
                 "circle" if !kw.contains_key("center_id") && !kw.contains_key("id") => {
                     let r = if let Some(d) = kw.get("d") {
-                        0.5 * d.as_num()?
+                        require_positive(0.5 * d.as_num()?, "d")?
                     } else {
-                        get_num(&pos, &kw, "r", 0)?
+                        require_positive(get_num(&pos, &kw, "r", 0)?, "r")?
                     };
-                    let at = kw.get("at").and_then(|v| v.as_vec2().ok()).unwrap_or(Vec2::ZERO);
+                    let at = require_finite_vec2(
+                        kw.get("at").and_then(|v| v.as_vec2().ok()).unwrap_or(Vec2::ZERO),
+                        "at",
+                    )?;
                     direct_loops.push(Loop2D::circle(at, r));
                 }
                 "point" => {
                     used_solver = true;
                     let id = kw.get("id").or_else(|| pos.first()).ok_or("point requires id")?.as_str()?;
-                    let x = get_num(&pos, &kw, "x", 1)?;
-                    let y = get_num(&pos, &kw, "y", 2)?;
+                    let x = require_finite(get_num(&pos, &kw, "x", 1)?, "x")?;
+                    let y = require_finite(get_num(&pos, &kw, "y", 2)?, "y")?;
                     let fixed = get_bool(&kw, "fixed", false);
                     let pid = sk.add_point(x, y, fixed);
                     pt_map.insert(id.to_string(), pid);
@@ -1656,7 +1942,7 @@ impl Env {
                     used_solver = true;
                     let id = kw.get("id").or_else(|| pos.first()).ok_or("circle requires id")?.as_str()?;
                     let cid_name = kw.get("center_id").or_else(|| kw.get("center")).or_else(|| pos.get(1)).ok_or("circle requires center_id")?.as_str()?;
-                    let r = get_num(&pos, &kw, "r", 2)?;
+                    let r = require_positive(get_num(&pos, &kw, "r", 2)?, "r")?;
                     let cp = *pt_map.get(cid_name).ok_or_else(|| format!("Unknown point '{cid_name}'"))?;
                     let cid = sk.add_circle(cp, r);
                     if get_bool(&kw, "construction", false) {
@@ -1666,8 +1952,10 @@ impl Env {
                 }
                 "coincident" => {
                     used_solver = true;
-                    let p1 = *pt_map.get(pos[0].as_str()?).ok_or("Unknown point")?;
-                    let p2 = *pt_map.get(pos[1].as_str()?).ok_or("Unknown point")?;
+                    let a = pos.first().ok_or("coincident requires 2 point ids")?.as_str()?;
+                    let b = pos.get(1).ok_or("coincident requires 2 point ids")?.as_str()?;
+                    let p1 = *pt_map.get(a).ok_or("Unknown point")?;
+                    let p2 = *pt_map.get(b).ok_or("Unknown point")?;
                     sk.constrain(Constraint::Coincident(p1, p2));
                 }
                 "horizontal" => {
@@ -1677,7 +1965,7 @@ impl Env {
                         let p2 = *pt_map.get(pos[1].as_str()?).ok_or("Unknown point")?;
                         sk.constrain(Constraint::Horizontal(p1, p2));
                     } else {
-                        let lid_name = pos[0].as_str()?;
+                        let lid_name = pos.first().ok_or("horizontal requires a line or 2 points")?.as_str()?;
                         let lid = *line_map.get(lid_name).ok_or_else(|| format!("Unknown line '{lid_name}'"))?;
                         sk.constrain(Constraint::HorizontalLine(lid));
                     }
@@ -1689,48 +1977,48 @@ impl Env {
                         let p2 = *pt_map.get(pos[1].as_str()?).ok_or("Unknown point")?;
                         sk.constrain(Constraint::Vertical(p1, p2));
                     } else {
-                        let lid_name = pos[0].as_str()?;
+                        let lid_name = pos.first().ok_or("vertical requires a line or 2 points")?.as_str()?;
                         let lid = *line_map.get(lid_name).ok_or_else(|| format!("Unknown line '{lid_name}'"))?;
                         sk.constrain(Constraint::VerticalLine(lid));
                     }
                 }
                 "parallel" => {
                     used_solver = true;
-                    let l1 = *line_map.get(pos[0].as_str()?).ok_or("Unknown line")?;
-                    let l2 = *line_map.get(pos[1].as_str()?).ok_or("Unknown line")?;
+                    let l1 = *line_map.get(pos.first().ok_or("parallel requires 2 lines")?.as_str()?).ok_or("Unknown line")?;
+                    let l2 = *line_map.get(pos.get(1).ok_or("parallel requires 2 lines")?.as_str()?).ok_or("Unknown line")?;
                     sk.constrain(Constraint::Parallel(l1, l2));
                 }
                 "perpendicular" => {
                     used_solver = true;
-                    let l1 = *line_map.get(pos[0].as_str()?).ok_or("Unknown line")?;
-                    let l2 = *line_map.get(pos[1].as_str()?).ok_or("Unknown line")?;
+                    let l1 = *line_map.get(pos.first().ok_or("perpendicular requires 2 lines")?.as_str()?).ok_or("Unknown line")?;
+                    let l2 = *line_map.get(pos.get(1).ok_or("perpendicular requires 2 lines")?.as_str()?).ok_or("Unknown line")?;
                     sk.constrain(Constraint::Perpendicular(l1, l2));
                 }
                 "distance" => {
                     used_solver = true;
-                    let p1 = *pt_map.get(pos[0].as_str()?).ok_or("Unknown point")?;
-                    let p2 = *pt_map.get(pos[1].as_str()?).ok_or("Unknown point")?;
-                    let d = pos[2].as_num()?;
+                    let p1 = *pt_map.get(pos.first().ok_or("distance requires 2 points and a value")?.as_str()?).ok_or("Unknown point")?;
+                    let p2 = *pt_map.get(pos.get(1).ok_or("distance requires 2 points and a value")?.as_str()?).ok_or("Unknown point")?;
+                    let d = require_non_neg(pos.get(2).ok_or("distance requires a numeric value")?.as_num()?, "distance")?;
                     sk.constrain(Constraint::Distance(p1, p2, d));
                 }
                 "horizontal_dist" => {
                     used_solver = true;
-                    let p1 = *pt_map.get(pos[0].as_str()?).ok_or("Unknown point")?;
-                    let p2 = *pt_map.get(pos[1].as_str()?).ok_or("Unknown point")?;
-                    let d = pos[2].as_num()?;
+                    let p1 = *pt_map.get(pos.first().ok_or("horizontal_dist requires 3 args")?.as_str()?).ok_or("Unknown point")?;
+                    let p2 = *pt_map.get(pos.get(1).ok_or("horizontal_dist requires 3 args")?.as_str()?).ok_or("Unknown point")?;
+                    let d = require_finite(pos.get(2).ok_or("horizontal_dist requires 3 args")?.as_num()?, "horizontal_dist")?;
                     sk.constrain(Constraint::HorizontalDist(p1, p2, d));
                 }
                 "vertical_dist" => {
                     used_solver = true;
-                    let p1 = *pt_map.get(pos[0].as_str()?).ok_or("Unknown point")?;
-                    let p2 = *pt_map.get(pos[1].as_str()?).ok_or("Unknown point")?;
-                    let d = pos[2].as_num()?;
+                    let p1 = *pt_map.get(pos.first().ok_or("vertical_dist requires 3 args")?.as_str()?).ok_or("Unknown point")?;
+                    let p2 = *pt_map.get(pos.get(1).ok_or("vertical_dist requires 3 args")?.as_str()?).ok_or("Unknown point")?;
+                    let d = require_finite(pos.get(2).ok_or("vertical_dist requires 3 args")?.as_num()?, "vertical_dist")?;
                     sk.constrain(Constraint::VerticalDist(p1, p2, d));
                 }
                 "radius" => {
                     used_solver = true;
-                    let name_id = pos[0].as_str()?;
-                    let r = pos[1].as_num()?;
+                    let name_id = pos.first().ok_or("radius requires target and value")?.as_str()?;
+                    let r = require_positive(pos.get(1).ok_or("radius requires numeric value")?.as_num()?, "radius")?;
                     if let Some(&c) = circ_map.get(name_id) {
                         sk.constrain(Constraint::RadiusCircle(c, r));
                     } else if let Some(&a) = arc_map.get(name_id) {
@@ -1741,8 +2029,8 @@ impl Env {
                 }
                 "tangent" => {
                     used_solver = true;
-                    let l = *line_map.get(pos[0].as_str()?).ok_or("Unknown line")?;
-                    let target = pos[1].as_str()?;
+                    let l = *line_map.get(pos.first().ok_or("tangent requires line and circle/arc")?.as_str()?).ok_or("Unknown line")?;
+                    let target = pos.get(1).ok_or("tangent requires line and circle/arc")?.as_str()?;
                     if let Some(&c) = circ_map.get(target) {
                         sk.constrain(Constraint::TangentLineCircle(l, c));
                     } else if let Some(&a) = arc_map.get(target) {
@@ -1753,73 +2041,73 @@ impl Env {
                 }
                 "tangent_circles" => {
                     used_solver = true;
-                    let c1 = *circ_map.get(pos[0].as_str()?).ok_or("Unknown circle")?;
-                    let c2 = *circ_map.get(pos[1].as_str()?).ok_or("Unknown circle")?;
+                    let c1 = *circ_map.get(pos.first().ok_or("tangent_circles requires 2 circles")?.as_str()?).ok_or("Unknown circle")?;
+                    let c2 = *circ_map.get(pos.get(1).ok_or("tangent_circles requires 2 circles")?.as_str()?).ok_or("Unknown circle")?;
                     let external = get_bool(&kw, "external", true);
                     sk.constrain(Constraint::TangentCircles { c1, c2, external });
                 }
                 "equal_length" => {
                     used_solver = true;
-                    let l1 = *line_map.get(pos[0].as_str()?).ok_or("Unknown line")?;
-                    let l2 = *line_map.get(pos[1].as_str()?).ok_or("Unknown line")?;
+                    let l1 = *line_map.get(pos.first().ok_or("equal_length requires 2 lines")?.as_str()?).ok_or("Unknown line")?;
+                    let l2 = *line_map.get(pos.get(1).ok_or("equal_length requires 2 lines")?.as_str()?).ok_or("Unknown line")?;
                     sk.constrain(Constraint::EqualLength(l1, l2));
                 }
                 "equal_radius" => {
                     used_solver = true;
-                    let c1 = *circ_map.get(pos[0].as_str()?).ok_or("Unknown circle")?;
-                    let c2 = *circ_map.get(pos[1].as_str()?).ok_or("Unknown circle")?;
+                    let c1 = *circ_map.get(pos.first().ok_or("equal_radius requires 2 circles")?.as_str()?).ok_or("Unknown circle")?;
+                    let c2 = *circ_map.get(pos.get(1).ok_or("equal_radius requires 2 circles")?.as_str()?).ok_or("Unknown circle")?;
                     sk.constrain(Constraint::EqualRadius(c1, c2));
                 }
                 "midpoint" => {
                     used_solver = true;
-                    let p = *pt_map.get(pos[0].as_str()?).ok_or("Unknown point")?;
-                    let l = *line_map.get(pos[1].as_str()?).ok_or("Unknown line")?;
+                    let p = *pt_map.get(pos.first().ok_or("midpoint requires point and line")?.as_str()?).ok_or("Unknown point")?;
+                    let l = *line_map.get(pos.get(1).ok_or("midpoint requires point and line")?.as_str()?).ok_or("Unknown line")?;
                     sk.constrain(Constraint::Midpoint(p, l));
                 }
                 "symmetric_x" => {
                     used_solver = true;
-                    let p1 = *pt_map.get(pos[0].as_str()?).ok_or("Unknown point")?;
-                    let p2 = *pt_map.get(pos[1].as_str()?).ok_or("Unknown point")?;
+                    let p1 = *pt_map.get(pos.first().ok_or("symmetric_x requires 2 points")?.as_str()?).ok_or("Unknown point")?;
+                    let p2 = *pt_map.get(pos.get(1).ok_or("symmetric_x requires 2 points")?.as_str()?).ok_or("Unknown point")?;
                     sk.constrain(Constraint::SymmetricX(p1, p2));
                 }
                 "symmetric_y" => {
                     used_solver = true;
-                    let p1 = *pt_map.get(pos[0].as_str()?).ok_or("Unknown point")?;
-                    let p2 = *pt_map.get(pos[1].as_str()?).ok_or("Unknown point")?;
+                    let p1 = *pt_map.get(pos.first().ok_or("symmetric_y requires 2 points")?.as_str()?).ok_or("Unknown point")?;
+                    let p2 = *pt_map.get(pos.get(1).ok_or("symmetric_y requires 2 points")?.as_str()?).ok_or("Unknown point")?;
                     sk.constrain(Constraint::SymmetricY(p1, p2));
                 }
                 "symmetric_line" => {
                     used_solver = true;
-                    let p1 = *pt_map.get(pos[0].as_str()?).ok_or("Unknown point")?;
-                    let p2 = *pt_map.get(pos[1].as_str()?).ok_or("Unknown point")?;
-                    let l = *line_map.get(pos[2].as_str()?).ok_or("Unknown line")?;
+                    let p1 = *pt_map.get(pos.first().ok_or("symmetric_line requires 2 points and a line")?.as_str()?).ok_or("Unknown point")?;
+                    let p2 = *pt_map.get(pos.get(1).ok_or("symmetric_line requires 2 points and a line")?.as_str()?).ok_or("Unknown point")?;
+                    let l = *line_map.get(pos.get(2).ok_or("symmetric_line requires 2 points and a line")?.as_str()?).ok_or("Unknown line")?;
                     sk.constrain(Constraint::SymmetricLine(p1, p2, l));
                 }
                 "point_on_line" => {
                     used_solver = true;
-                    let p = *pt_map.get(pos[0].as_str()?).ok_or("Unknown point")?;
-                    let l = *line_map.get(pos[1].as_str()?).ok_or("Unknown line")?;
+                    let p = *pt_map.get(pos.first().ok_or("point_on_line requires point and line")?.as_str()?).ok_or("Unknown point")?;
+                    let l = *line_map.get(pos.get(1).ok_or("point_on_line requires point and line")?.as_str()?).ok_or("Unknown line")?;
                     sk.constrain(Constraint::PointOnLine(p, l));
                 }
                 "point_on_circle" => {
                     used_solver = true;
-                    let p = *pt_map.get(pos[0].as_str()?).ok_or("Unknown point")?;
-                    let c = *circ_map.get(pos[1].as_str()?).ok_or("Unknown circle")?;
+                    let p = *pt_map.get(pos.first().ok_or("point_on_circle requires point and circle")?.as_str()?).ok_or("Unknown point")?;
+                    let c = *circ_map.get(pos.get(1).ok_or("point_on_circle requires point and circle")?.as_str()?).ok_or("Unknown circle")?;
                     sk.constrain(Constraint::PointOnCircle(p, c));
                 }
                 "concentric" => {
                     used_solver = true;
-                    let c1 = *circ_map.get(pos[0].as_str()?).ok_or("Unknown circle")?;
-                    let c2 = *circ_map.get(pos[1].as_str()?).ok_or("Unknown circle")?;
+                    let c1 = *circ_map.get(pos.first().ok_or("concentric requires 2 circles")?.as_str()?).ok_or("Unknown circle")?;
+                    let c2 = *circ_map.get(pos.get(1).ok_or("concentric requires 2 circles")?.as_str()?).ok_or("Unknown circle")?;
                     let p1 = sk.circles[c1.0].center;
                     let p2 = sk.circles[c2.0].center;
                     sk.constrain(Constraint::Coincident(p1, p2));
                 }
                 "angle" => {
                     used_solver = true;
-                    let l1 = *line_map.get(pos[0].as_str()?).ok_or("Unknown line")?;
-                    let l2 = *line_map.get(pos[1].as_str()?).ok_or("Unknown line")?;
-                    let th = pos[2].as_num()?;
+                    let l1 = *line_map.get(pos.first().ok_or("angle requires 2 lines and angle")?.as_str()?).ok_or("Unknown line")?;
+                    let l2 = *line_map.get(pos.get(1).ok_or("angle requires 2 lines and angle")?.as_str()?).ok_or("Unknown line")?;
+                    let th = require_finite(pos.get(2).ok_or("angle requires numeric angle")?.as_num()?, "angle")?;
                     sk.constrain(Constraint::Angle(l1, l2, th));
                 }
                 other => return Err(format!("Unknown sketch directive '{other}'")),
@@ -1951,7 +2239,13 @@ fn get_bool(kw: &HashMap<String, Value>, key: &str, default: bool) -> bool {
 fn parse_axis(kw: &HashMap<String, Value>, key: &str, default: Vec3) -> Result<Vec3, String> {
     match kw.get(key) {
         None => Ok(default),
-        Some(Value::Vec3(v)) => Ok(v.normalize()),
+        Some(Value::Vec3(v)) => {
+            if !v.x.is_finite() || !v.y.is_finite() || !v.z.is_finite() {
+                return Err(format!("Axis '{key}' must be finite"));
+            }
+            v.try_normalize()
+                .ok_or_else(|| format!("Axis '{key}' cannot be zero vector"))
+        }
         Some(Value::Str(s)) => match s.as_str() {
             "x" | "+x" => Ok(Vec3::X),
             "-x" => Ok(-Vec3::X),
@@ -2042,34 +2336,41 @@ fn parse_face_query(kw: &HashMap<String, Value>) -> Result<FaceQuery, String> {
 }
 
 fn parse_hole_spec(kw: &HashMap<String, Value>) -> Result<HoleSpec, String> {
-    let origin = kw
-        .get("at")
-        .ok_or("hole() requires `at=(x, y, z)`")?
-        .as_vec3()?;
+    let origin = require_finite_vec3(
+        kw.get("at")
+            .ok_or("hole() requires `at=(x, y, z)`")?
+            .as_vec3()?,
+        "hole.at",
+    )?;
     let axis = parse_axis(kw, "axis", -Vec3::Z)?;
     let diameter = if let Some(d) = kw.get("d") {
-        d.as_num()?
+        require_positive(d.as_num()?, "hole.d")?
     } else if let Some(r) = kw.get("r") {
-        2.0 * r.as_num()?
+        require_positive(2.0 * r.as_num()?, "hole.r")?
     } else {
         return Err("hole() requires `d` or `r`".to_string());
     };
     let depth = match kw.get("depth") {
         None => None,
         Some(Value::Str(s)) if s == "through" => None,
-        Some(v) => Some(v.as_num()?),
+        Some(v) => Some(require_positive(v.as_num()?, "hole.depth")?),
     };
     let counterbore = match (kw.get("cbore_d"), kw.get("cbore_depth")) {
-        (Some(d), Some(dp)) => Some((d.as_num()?, dp.as_num()?)),
+        (Some(d), Some(dp)) => Some((
+            require_positive(d.as_num()?, "hole.cbore_d")?,
+            require_positive(dp.as_num()?, "hole.cbore_depth")?,
+        )),
         _ => None,
     };
     let countersink = match kw.get("csink_d") {
         Some(d) => {
-            let ang = kw
-                .get("csink_angle")
-                .and_then(|v| v.as_num().ok())
-                .unwrap_or(90.0_f64.to_radians());
-            Some((d.as_num()?, ang))
+            let ang = require_positive(
+                kw.get("csink_angle")
+                    .and_then(|v| v.as_num().ok())
+                    .unwrap_or(90.0_f64.to_radians()),
+                "hole.csink_angle",
+            )?;
+            Some((require_positive(d.as_num()?, "hole.csink_d")?, ang))
         }
         None => None,
     };

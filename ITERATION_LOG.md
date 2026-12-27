@@ -451,3 +451,21 @@ Tracking every autonomous local milestone (`v0.1.0` → `v1.0.0` → `v2.0.0` �
   - `RUSTFLAGS="-D warnings" cargo test --workspace --release` — **76/76 passed** (160+ chaos/stress/determinism cases), zero warnings.
   - `git remote -v` empty (100% local only, zero pushes, zero remotes).
   - Clean `git status` with **47 clean local version tags (`v0.1.0` → `v4.3.0`)**.
+
+
+## v4.4.0 — Zero-Warning Clippy Hardening, Adversarial Chaos Suite, Cross-Platform Portability & 3-OS GitHub CI/Release Pipeline (All 9 Crates + `.github/workflows/`)
+- **Deliverables:**
+  - **Zero-Warning Clippy Cleanliness Across All 9 Crates:** Eliminated all 70 clippy lints across `kyrn-math`, `kyrn-geom`, `kyrn-brep`, `kyrn-sketch`, `kyrn-ops`, `kyrn-io`, `kyrn-render`, `kyrn-dsl`, and `kyrn-cli` (including `--no-default-features` / `--features lite` / `--all-features`) using idiomatic Rust (`is_none_or`, `as_chunks`, `matches!`, slice args, iterator enumeration, clean `type` aliases, `*=`) while strictly preserving `#![forbid(unsafe_code)]` and zero external crate dependencies.
+  - **Adversarial & Cross-Platform Hardening:**
+    - `kyrn-io/src/step_import.rs`: Replaced all unchecked slice indexing with bounds-checked `arg_at`, added UTF-8 char-boundary-safe error previews, bounded curve/surface/list recursion depth (`MAX_STEP_DEPTH = 32`), enforced finite positive radii & B-spline knot/degree/weight sanity checks (`MAX_STEP_KNOTS = 200_000`), and verified Windows CRLF (`\r\n`) STEP round-trips.
+    - `kyrn-math/src/linalg.rs` & `kyrn-sketch/src/solver.rs`: Fixed NaN-swallowing in `f64::max` inside `solve_lm`, guarded `solve_linear` against non-finite pivots, guarded `Sketch::solve` against NaN/Inf coordinates & constraint parameters, and replaced unbounded arc-angle `while` loops with bounded `rem_euclid(TAU)`.
+    - `kyrn-dsl/src/{lexer,parser,eval}.rs`: Added finite literal & arithmetic overflow/div-by-zero checks, parser nesting depth cap (`MAX_PARSE_DEPTH = 32`), user-function call depth cap (`MAX_CALL_DEPTH = 16`, isolated stack frame via `#[inline(never)]` so even a 1 MiB debug stack cannot overflow), positive/non-negative/coordinate-bound validation across all geometry/sketch operations, and overflow-safe `for` loop range checks.
+    - `kyrn-cli`: Case-insensitive `.step`/`.stp` detection on `inspect`, path-separator-safe `PathBuf::join` in `step_roundtrip.rs`, and added `crates/kyrn-cli/tests/adversarial_chaos.rs` (5 comprehensive test functions / 80+ adversarial cases covering malformed/truncated STEP, zero/negative DSL dimensions, empty/under/over-constrained/conflicting sketches, NaN/Inf/extreme coordinate guards, and `std::env::temp_dir()` CLI portability).
+  - **3-OS GitHub Actions CI & Prebuilt Release Workflows:**
+    - `.github/workflows/ci.yml`: Runs `cargo clippy --workspace --all-targets -- -D warnings`, lite clippy, `RUSTFLAGS="-D warnings" cargo test --workspace`, lite chaos tests, and `release-lite` full + lite binary builds & smoke tests on `ubuntu-latest`, `macos-latest`, and `windows-latest`.
+    - `.github/workflows/release.yml`: Builds and packages `kyrn` (full) + `kyrn-lite` (headless) for `macos-arm64` (`.tar.gz`), `linux-x86_64` (`.tar.gz`), and `windows-x86_64` (`.zip`) with `SHA256SUMS.txt` published via `softprops/action-gh-release@v2` on `v*` tags.
+  - **Docs & Binary Footprints (`v4.4.0`):**
+    - Full (`release-lite`): **1,118,880 bytes (`1.07 MiB`)** (`libSystem.B.dylib` only, 0 external crates).
+    - Lite (`--no-default-features --features lite`): **1,035,744 bytes (`0.99 MiB`)** (under 1 MiB!).
+    - Added GitHub CI/Release/License badges and prebuilt download instructions to `README.md` and `README_ZH.md`.
+- **Checks:** `cargo clippy --workspace --all-targets -- -D warnings`, `cargo clippy -p kyrn-cli --no-default-features --features lite --all-targets -- -D warnings`, and `RUSTFLAGS="-D warnings" cargo test --workspace --quiet` — **81/81 tests passed**, zero warnings, zero hardcoded local path leaks.

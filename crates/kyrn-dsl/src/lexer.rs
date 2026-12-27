@@ -128,6 +128,9 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                     _ => return Err(format!("Line {line}: unknown unit suffix '{unit}'")),
                 }
             }
+            if !val.is_finite() {
+                return Err(format!("Line {line}: number literal '{num_str}' is out of finite range"));
+            }
             out.push(Token {
                 kind: TokenKind::Number(val),
                 line,

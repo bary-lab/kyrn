@@ -1,14 +1,18 @@
 # Kyrn — 纯 Rust 零 C++、AI 原生真解析 B-Rep / NURBS 参数化机械 CAD 内核
 
+[![CI](https://github.com/bary-lab/kyrn/actions/workflows/ci.yml/badge.svg)](https://github.com/bary-lab/kyrn/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/bary-lab/kyrn?sort=semver)](https://github.com/bary-lab/kyrn/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 [English README](README.md) | [竞品深度调研](COMPETITOR_ANALYSIS.md) | [性能与精度基准报告](BENCHMARK_REPORT.md) | [版本迭代日志](ITERATION_LOG.md)
 
-**Kyrn**（`v4.3.0`，47 个完整本地迭代版本）是一个从零打造的 **100% 纯 Rust、零外部 Crate、零 C++（`#![forbid(unsafe_code)]`）真解析 B-Rep / NURBS 参数化机械 CAD 内核**，旨在彻底摆脱数百 MB 的 OpenCASCADE (OCCT) C++ 编译与部署地狱，并在解析精度、多体配合装配、钣金折弯展开、正交 `SECTION A-A` 剖视工程图、离线 3D WebGL B-Rep 检查器、STEP NAUO 彩色互通以及 AI Agent 增量缓存闭环上全面超越三角网 OpenSCAD / Mesh CSG 引擎。
+**Kyrn**（`v4.4.0`，48 个完整迭代版本）是一个从零打造的 **100% 纯 Rust、零外部 Crate、零 C++（`#![forbid(unsafe_code)]`）真解析 B-Rep / NURBS 参数化机械 CAD 内核**，旨在彻底摆脱数百 MB 的 OpenCASCADE (OCCT) C++ 编译与部署地狱，并在解析精度、多体配合装配、钣金折弯展开、正交 `SECTION A-A` 剖视工程图、离线 3D WebGL B-Rep 检查器、STEP NAUO 彩色互通以及 AI Agent 增量缓存闭环上全面超越三角网 OpenSCAD / Mesh CSG 引擎。
 
 ---
 
 ## 核心工程能力
 
-- **1.07 MB 极致单二进制（`lite` 档仅 `995 KB`，不足 1 MB）：** 零第三方依赖（100% Rust `std`）、零 OCCT、零 CGAL、零 Python，仅链接系统基础库（`libSystem.B.dylib`），冷启动仅 **1.55–1.84 ms**，内置平坦数组 $O(\log F)$ BVH + `std::thread::scope` 多核并行加速，100% 本地离线运行。
+- **1.07 MB 极致单二进制（`lite` 档仅 `0.99 MB`，不足 1 MB）：** 零第三方依赖（100% Rust `std`）、零 OCCT、零 CGAL、零 Python，冷启动仅 **1.55–1.84 ms**，内置平坦数组 $O(\log F)$ BVH + `std::thread::scope` 多核并行加速，全面通过 `Linux / macOS / Windows` 三平台零警告 CI，100% 本地离线运行。
 - **真解析 B-Rep 与精确 NURBS 拓扑引擎（绝不用三角网冒充 B-Rep）：**
   - Arena 规范拓扑结构（`Vertex / Edge / Wire / Loop / Face / Shell / Solid`），严格校验广义欧拉-庞加莱公式（$V - E + F - R = 2(S - G)$）、多壳内腔（$S \ge 2$）与特征语义血缘，内置 **B-Rep 拓扑自愈器（`heal_brep`）**。
   - 完整 ISO-10303-42 解析曲线与曲面：栈上零堆分配 NURBS 求值、Greville 控制网多圈螺旋投影、无 `sqrt` 四次多项式环面光线求交、以及 $O(N)$ 边共形结构化 UV 网格剖分。
@@ -77,11 +81,36 @@
 
 ## 快速上手
 
+### 直接下载预编译二进制（零依赖开箱即用）
+
+前往 [GitHub Releases](https://github.com/bary-lab/kyrn/releases) 下载对应平台压缩包（内置 `kyrn` 全功能版、`kyrn-lite` 极简版及 `SHA256SUMS.txt` 校验和）：
+
+```bash
+# macOS (Apple Silicon)
+curl -LO https://github.com/bary-lab/kyrn/releases/download/v4.4.0/kyrn-v4.4.0-macos-arm64.tar.gz
+tar -xzf kyrn-v4.4.0-macos-arm64.tar.gz
+./kyrn-v4.4.0-macos-arm64/kyrn --version
+
+# Linux (x86_64)
+curl -LO https://github.com/bary-lab/kyrn/releases/download/v4.4.0/kyrn-v4.4.0-linux-x86_64.tar.gz
+tar -xzf kyrn-v4.4.0-linux-x86_64.tar.gz
+./kyrn-v4.4.0-linux-x86_64/kyrn --version
+```
+
+```powershell
+# Windows (x86_64 PowerShell)
+Invoke-WebRequest -Uri https://github.com/bary-lab/kyrn/releases/download/v4.4.0/kyrn-v4.4.0-windows-x86_64.zip -OutFile kyrn.zip
+Expand-Archive kyrn.zip -DestinationPath .
+.\kyrn-v4.4.0-windows-x86_64\kyrn.exe --version
+```
+
+### 从源码编译与运行
+
 ```bash
 # 编译全功能单二进制（1.07 MB，零外部依赖！）
 cargo build --profile release-lite --bin kyrn
 
-# 编译极简 lite 档（995 KB，不足 1 MB！）
+# 编译极简 lite 档（0.99 MB，不足 1 MB！）
 cargo build --profile release-lite --no-default-features --features lite --bin kyrn
 
 # 审计八体周转行星齿轮箱（多材质 BOM、加权质心、彩色 NAUO STEP 与 25 组精确 B-Rep 干涉检测）
@@ -101,12 +130,13 @@ cargo build --profile release-lite --no-default-features --features lite --bin k
 # 启动内置特征树增量缓存的 Slim 5 工具 MCP 服务器（stdio）
 ./target/release-lite/kyrn mcp
 
-# 运行全量零警告测试套件（76 组测试函数，160+ 组混沌/压力/精度/往返验证）
+# 运行全量零警告测试与 Clippy 门禁（81 组测试函数，240+ 组混沌/压力/对抗/往返验证）
 RUSTFLAGS="-D warnings" cargo test --workspace --release
+cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 ---
 
 ## 开源许可
 
-MIT License — 纯本地 Rust 工程交付版。
+MIT License — 详见 [LICENSE](LICENSE)。

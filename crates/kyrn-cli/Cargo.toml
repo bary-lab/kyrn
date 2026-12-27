@@ -26,5 +26,8 @@ kyrn-dsl = { path = "../kyrn-dsl" }
 kyrn-sketch = { path = "../kyrn-sketch", optional = true }
 kyrn-render = { path = "../kyrn-render", optional = true }
 
+[dev-dependencies]
+kyrn-sketch = { path = "../kyrn-sketch" }
+
 [lints]
 workspace = true

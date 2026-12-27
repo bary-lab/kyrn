@@ -70,12 +70,8 @@ pub fn loft_profiles(sections: &[(Frame3, Loop2D)], name: &str) -> BRep {
         let pts3: Vec<Vec3> = pts2.iter().map(|p| frame.point_2d(p.x, p.y)).collect();
         let mut h0 = Vec::with_capacity(half_n + 1);
         let mut h1 = Vec::with_capacity(half_n + 1);
-        for k in 0..=half_n {
-            h0.push(pts3[k]);
-        }
-        for k in half_n..total_n {
-            h1.push(pts3[k]);
-        }
+        h0.extend_from_slice(&pts3[..=half_n]);
+        h1.extend_from_slice(&pts3[half_n..total_n]);
         h1.push(pts3[0]);
         half0_grid.push(h0);
         half1_grid.push(h1);

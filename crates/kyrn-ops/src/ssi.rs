@@ -531,7 +531,7 @@ fn split_circle_at_seams(c_frame: Frame3, radius: f64, seam_normals: &[Vec3]) ->
     angles.sort_by(|x, y| x.total_cmp(y));
     let mut uniq: Vec<f64> = Vec::new();
     for a in angles {
-        if uniq.last().map_or(true, |&last| (a - last).abs() > 1e-5) {
+        if uniq.last().is_none_or(|&last| (a - last).abs() > 1e-5) {
             uniq.push(a);
         }
     }
@@ -586,7 +586,7 @@ fn split_circle_at_seam_planes(
     angles.sort_by(|x, y| x.total_cmp(y));
     let mut uniq: Vec<f64> = Vec::new();
     for a in angles {
-        if uniq.last().map_or(true, |&last| (a - last).abs() > 1e-5) {
+        if uniq.last().is_none_or(|&last| (a - last).abs() > 1e-5) {
             uniq.push(a);
         }
     }
@@ -1181,7 +1181,7 @@ fn intersect_cylinder_cylinder(
     };
 
     let mut curves = Vec::new();
-    for pts in branch_neg.into_iter().chain(branch_pos.into_iter()) {
+    for pts in branch_neg.into_iter().chain(branch_pos) {
         // Also split any branch cleanly whenever it crosses OR touches the larger cylinder `fb`'s
         // seam plane (`y_local == 0`), inserting the exact analytic seam-generator intersection
         // so both half-cylinders share bit-identical seam vertices!
@@ -1396,7 +1396,7 @@ fn thin_polyline(pts: &[Vec3], max_pts: usize) -> Vec<Vec3> {
     for i in 0..max_pts {
         let idx = i * (pts.len() - 1) / (max_pts - 1);
         let p = pts[idx];
-        if out.last().map_or(true, |last: &Vec3| last.distance(p) > 1e-6) {
+        if out.last().is_none_or(|last: &Vec3| last.distance(p) > 1e-6) {
             out.push(p);
         }
     }
@@ -1505,15 +1505,15 @@ fn intersect_nurbs_plane(
     let nv = (ns.ctrl_pts[0].len() * 3).clamp(24, 64);
 
     let mut fgrid = vec![vec![0.0_f64; nv + 1]; nu + 1];
-    for iu in 0..=nu {
+    for (iu, row) in fgrid.iter_mut().enumerate().take(nu + 1) {
         let u = u0 + (u1 - u0) * (iu as f64) / (nu as f64);
-        for iv in 0..=nv {
+        for (iv, slot) in row.iter_mut().enumerate().take(nv + 1) {
             let v = v0 + (v1 - v0) * (iv as f64) / (nv as f64);
             let mut val = pf.signed_distance(ns.point(u, v));
             if val.abs() < 1e-11 {
                 val = 1e-11; // Simulation-of-Simplicity avoids degenerate exact-zero grid vertices
             }
-            fgrid[iu][iv] = val;
+            *slot = val;
         }
     }
 
@@ -1649,9 +1649,9 @@ fn intersect_nurbs_analytic_implicit(
     let mut fgrid = vec![vec![0.0_f64; nv + 1]; nu + 1];
     let mut has_pos = false;
     let mut has_neg = false;
-    for iu in 0..=nu {
+    for (iu, row) in fgrid.iter_mut().enumerate().take(nu + 1) {
         let u = u0 + (u1 - u0) * (iu as f64) / (nu as f64);
-        for iv in 0..=nv {
+        for (iv, slot) in row.iter_mut().enumerate().take(nv + 1) {
             let v = v0 + (v1 - v0) * (iv as f64) / (nv as f64);
             let mut val = analytic_signed_distance(analytic, ns.point(u, v)).unwrap_or(1.0);
             if val.abs() < 1e-11 {
@@ -1662,7 +1662,7 @@ fn intersect_nurbs_analytic_implicit(
             } else {
                 has_neg = true;
             }
-            fgrid[iu][iv] = val;
+            *slot = val;
         }
     }
     if !has_pos || !has_neg {
@@ -1820,11 +1820,11 @@ fn intersect_nurbs_nurbs(
         let (v0, v1) = ns.v_domain();
         let n = 14usize;
         let mut pts = vec![vec![Vec3::ZERO; n + 1]; n + 1];
-        for i in 0..=n {
+        for (i, row) in pts.iter_mut().enumerate().take(n + 1) {
             let u = u0 + (u1 - u0) * (i as f64) / (n as f64);
-            for j in 0..=n {
+            for (j, slot) in row.iter_mut().enumerate().take(n + 1) {
                 let v = v0 + (v1 - v0) * (j as f64) / (n as f64);
-                pts[i][j] = ns.point(u, v);
+                *slot = ns.point(u, v);
             }
         }
         let mut tris = Vec::with_capacity(n * n * 2);

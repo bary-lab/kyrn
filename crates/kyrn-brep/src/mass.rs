@@ -113,8 +113,8 @@ impl BRep {
                                 u * v3 * dv,            // I03: int u v^3 dv
                             ]
                         };
-                        for k in 0..10 {
-                            m_uv[k] += integrate_composite_gl8(ta, tb, panels, |t| integrands(t)[k]);
+                        for (k, slot) in m_uv.iter_mut().enumerate() {
+                            *slot += integrate_composite_gl8(ta, tb, panels, |t| integrands(t)[k]);
                         }
                     }
                 };

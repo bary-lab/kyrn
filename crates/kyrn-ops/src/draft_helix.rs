@@ -414,8 +414,7 @@ pub fn twist_extrude_loop(
     let mut e_rail = Vec::with_capacity(n_seg);
 
     // Create shared corner vertices & shared helical rail edges between segment `i-1` and segment `i`!
-    for i in 0..n_seg {
-        let ns = &surfs[i];
+    for ns in surfs.iter().take(n_seg) {
         let nv = ns.ctrl_pts[0].len();
         v_bot.push(b.add_vertex(ns.ctrl_pts[0][0]));
         v_top.push(b.add_vertex(ns.ctrl_pts[0][nv - 1]));

@@ -1,14 +1,18 @@
 # Kyrn — Pure-Rust AI-Native True B-Rep / NURBS Parametric Mechanical CAD Kernel
 
+[![CI](https://github.com/bary-lab/kyrn/actions/workflows/ci.yml/badge.svg)](https://github.com/bary-lab/kyrn/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/bary-lab/kyrn?sort=semver)](https://github.com/bary-lab/kyrn/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 [中文文档 (README_ZH.md)](README_ZH.md) | [Competitor Analysis](COMPETITOR_ANALYSIS.md) | [Benchmark Report](BENCHMARK_REPORT.md) | [Iteration Log](ITERATION_LOG.md)
 
-**Kyrn** (`v4.3.0`, 47 local iterative releases) is a zero-C++, zero-dependency, pure-Rust (`#![forbid(unsafe_code)]`) **true analytic B-Rep & NURBS parametric mechanical CAD engine** built from first principles to escape the 300+ MB OpenCASCADE C++ compilation nightmare while surpassing triangle-mesh OpenSCAD/CSG tools in precision, industrial STEP interoperability, multi-body mate-solved assemblies, sheet metal, orthogonal section drawings, offline 3D inspection, and AI-agent workflow velocity.
+**Kyrn** (`v4.4.0`, 48 iterative releases) is a zero-C++, zero-dependency, pure-Rust (`#![forbid(unsafe_code)]`) **true analytic B-Rep & NURBS parametric mechanical CAD engine** built from first principles to escape the 300+ MB OpenCASCADE C++ compilation nightmare while surpassing triangle-mesh OpenSCAD/CSG tools in precision, industrial STEP interoperability, multi-body mate-solved assemblies, sheet metal, orthogonal section drawings, offline 3D inspection, and AI-agent workflow velocity.
 
 ---
 
 ## Key Highlights
 
-- **1.07 MB Full Single Binary (`995 KB` `lite`):** Compiles with **zero external crates** (100% Rust `std`), links only against system libc (`libSystem.B.dylib`), boots in **1.55–1.84 ms**, scales across CPU cores with zero-dep `std::thread::scope` + flat-array $O(\log F)$ BVH acceleration, and runs 100% offline with zero cloud lock-in.
+- **1.07 MB Full Single Binary (`0.99 MB` `lite`):** Compiles with **zero external crates** (100% Rust `std`), links only against system libc (`libSystem.B.dylib` on macOS), boots in **1.55–1.84 ms**, scales across CPU cores with zero-dep `std::thread::scope` + flat-array $O(\log F)$ BVH acceleration, passes zero-warning 3-OS CI (`Linux`, `macOS`, `Windows`), and runs 100% offline with zero cloud lock-in.
 - **True Analytic B-Rep & Exact NURBS (Never Faked with Meshes):**
   - Arena-backed canonical topology (`Vertex / Edge / Wire / Loop / Face / Shell / Solid`) with generalized Euler-Poincaré validation ($V - E + F - R = 2(S - G)$), multi-shell internal voids ($S \ge 2$), feature provenance tags, and an automatic **B-Rep Topological Healer (`heal_brep`)**.
   - Exact ISO-10303-42 analytic curves (`Line`, `Circle`, `Ellipse`, rational `NurbsCurve`) and surfaces (`Plane`, `Cylinder`, `Cone`, `Sphere`, `Torus`, `Extruded`, `Revolved`, rational `NurbsSurface`) with stack-allocated B-spline evaluation, Greville control-net NURBS projection, quartic Torus raycasting, and an $O(N)$ edge-conformal structured UV grid tessellator.
@@ -99,11 +103,36 @@ All models below were compiled directly from `.kyrn` source, audited `VALID & WA
 
 ## Quick Start
 
+### Install Prebuilt Binary (Zero Dependencies)
+
+Download the latest single-binary archive (`kyrn` full + `kyrn-lite` headless + `SHA256SUMS.txt`) from [GitHub Releases](https://github.com/bary-lab/kyrn/releases):
+
+```bash
+# macOS (Apple Silicon)
+curl -LO https://github.com/bary-lab/kyrn/releases/download/v4.4.0/kyrn-v4.4.0-macos-arm64.tar.gz
+tar -xzf kyrn-v4.4.0-macos-arm64.tar.gz
+./kyrn-v4.4.0-macos-arm64/kyrn --version
+
+# Linux (x86_64)
+curl -LO https://github.com/bary-lab/kyrn/releases/download/v4.4.0/kyrn-v4.4.0-linux-x86_64.tar.gz
+tar -xzf kyrn-v4.4.0-linux-x86_64.tar.gz
+./kyrn-v4.4.0-linux-x86_64/kyrn --version
+```
+
+```powershell
+# Windows (x86_64 PowerShell)
+Invoke-WebRequest -Uri https://github.com/bary-lab/kyrn/releases/download/v4.4.0/kyrn-v4.4.0-windows-x86_64.zip -OutFile kyrn.zip
+Expand-Archive kyrn.zip -DestinationPath .
+.\kyrn-v4.4.0-windows-x86_64\kyrn.exe --version
+```
+
+### Build from Source & Run
+
 ```bash
 # Build full ultra-compact single binary (1.07 MB, zero external deps!)
 cargo build --profile release-lite --bin kyrn
 
-# Or build headless lite profile (995 KB, < 1 MB!)
+# Or build headless lite profile (0.99 MB, < 1 MB!)
 cargo build --profile release-lite --no-default-features --features lite --bin kyrn
 
 # Audit an 8-body epicyclic planetary gearbox (BOM, weighted COM, colored NAUO STEP & exact B-Rep clash audit!)
@@ -123,12 +152,13 @@ cargo build --profile release-lite --no-default-features --features lite --bin k
 # Start Slim 5-Tool JSON-RPC 2.0 MCP Server (with incremental feature-tree cache!)
 ./target/release-lite/kyrn mcp
 
-# Run full zero-warning test suite (76 test suites, 160+ chaos/stress/determinism cases)
+# Run full zero-warning test suite (81 test suites, 240+ chaos/stress/adversarial/determinism cases)
 RUSTFLAGS="-D warnings" cargo test --workspace --release
+cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 ---
 
 ## License
 
-MIT — Local pure-Rust engineering distribution.
+MIT — See [LICENSE](LICENSE).

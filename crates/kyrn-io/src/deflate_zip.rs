@@ -149,8 +149,8 @@ pub fn deflate_raw(input: &[u8]) -> Vec<u8> {
         if best_len >= 3 {
             // Emit length code
             let mut l_idx = 0;
-            for k in 0..LEN_TABLE.len() {
-                if best_len as u16 >= LEN_TABLE[k].2 {
+            for (k, &(_, _, base)) in LEN_TABLE.iter().enumerate() {
+                if best_len as u16 >= base {
                     l_idx = k;
                 } else {
                     break;
@@ -164,8 +164,8 @@ pub fn deflate_raw(input: &[u8]) -> Vec<u8> {
 
             // Emit distance code (5-bit fixed Huffman code MSB-first!)
             let mut d_idx = 0;
-            for k in 0..DIST_TABLE.len() {
-                if best_dist as u16 >= DIST_TABLE[k].2 {
+            for (k, &(_, _, base)) in DIST_TABLE.iter().enumerate() {
+                if best_dist as u16 >= base {
                     d_idx = k;
                 } else {
                     break;

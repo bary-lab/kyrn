@@ -294,7 +294,7 @@ fn render_assembly_meshes(
                     let fade = (1.0 - dist / (floor_r * 2.1)).max(0.0);
                     let shadow = shadow_map.sample(p_fl.x, p_fl.y);
                     let grid_hit = if gx > 0.485 || gy > 0.485 { 0.048 * fade } else { 0.0 };
-                    color_buf[y * sw + x] = color_buf[y * sw + x] * (1.0 - shadow - grid_hit);
+                    color_buf[y * sw + x] *= 1.0 - shadow - grid_hit;
                 }
             }
         }
@@ -555,7 +555,7 @@ fn render_assembly_meshes(
     }
     for i in 0..(sw * sh) {
         if depth_buf[i].is_finite() {
-            color_buf[i] = color_buf[i] * ao_buf[i];
+            color_buf[i] *= ao_buf[i];
         }
     }
 
@@ -856,7 +856,7 @@ fn render_mesh_view(brep: &BRep, mesh: &TriMesh, cfg: &RenderConfig) -> RgbImage
                     let shadow = shadow_map.sample(p_fl.x, p_fl.y);
                     let grid_hit = if gx > 0.485 || gy > 0.485 { 0.048 * fade } else { 0.0 };
                     let c = &mut color_buf[y * sw + x];
-                    *c = *c * (1.0 - shadow - grid_hit);
+                    *c *= 1.0 - shadow - grid_hit;
                 }
             }
         }
@@ -1126,7 +1126,7 @@ fn render_mesh_view(brep: &BRep, mesh: &TriMesh, cfg: &RenderConfig) -> RgbImage
     }
     for i in 0..(sw * sh) {
         if depth_buf[i].is_finite() {
-            color_buf[i] = color_buf[i] * ao_buf[i];
+            color_buf[i] *= ao_buf[i];
         }
     }
 

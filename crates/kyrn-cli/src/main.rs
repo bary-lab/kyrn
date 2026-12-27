@@ -15,6 +15,7 @@ use kyrn_io::{
 use kyrn_ops::{density_g_cm3, material_step_rgb, Assembly, ClashStatus};
 use std::env;
 use std::fs;
+use std::path::Path;
 use std::process;
 use std::time::Instant;
 
@@ -431,7 +432,7 @@ fn cmd_render(args: &[String]) -> Result<(), String> {
     #[cfg(not(feature = "render"))]
     {
         let _ = args;
-        return Err("kyrn was compiled in lite mode without --features render".to_string());
+        Err("kyrn was compiled in lite mode without --features render".to_string())
     }
     #[cfg(feature = "render")]
     {
@@ -529,7 +530,11 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
         return Err("Usage: kyrn inspect <file.kyrn|file.step> [--step-audit]".to_string());
     }
     let path = &args[0];
-    let (part_name, solid) = if path.ends_with(".step") || path.ends_with(".stp") {
+    let is_step = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("step") || e.eq_ignore_ascii_case("stp"));
+    let (part_name, solid) = if is_step {
         let step_txt = load_script(path)?;
         let audit = validate_step(&step_txt);
         let brep = import_step(&step_txt)?;

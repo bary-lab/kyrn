@@ -686,7 +686,7 @@ impl Surface {
         // Deduplicate close hits
         let mut dedup: Vec<(f64, f64, f64)> = Vec::new();
         for h in hits {
-            if dedup.last().map_or(true, |last| (last.0 - h.0).abs() > 1e-6) {
+            if dedup.last().is_none_or(|last| (last.0 - h.0).abs() > 1e-6) {
                 dedup.push(h);
             }
         }

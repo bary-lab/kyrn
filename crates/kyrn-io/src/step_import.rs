@@ -24,6 +24,30 @@ enum StepVal {
     Derived,
 }
 
+const MAX_STEP_DEPTH: usize = 32;
+const MAX_STEP_KNOTS: usize = 200_000;
+
+fn arg_at<'a>(args: &'a [StepVal], idx: usize, ctx: &str) -> Result<&'a StepVal, String> {
+    args.get(idx)
+        .ok_or_else(|| format!("STEP {ctx} missing argument #{idx}"))
+}
+
+fn require_finite_f64(v: f64, ctx: &str) -> Result<f64, String> {
+    if v.is_finite() {
+        Ok(v)
+    } else {
+        Err(format!("Non-finite STEP numeric value in {ctx}"))
+    }
+}
+
+fn require_positive_f64(v: f64, ctx: &str) -> Result<f64, String> {
+    if v.is_finite() && v > 0.0 {
+        Ok(v)
+    } else {
+        Err(format!("Non-positive or non-finite STEP value ({v}) in {ctx}"))
+    }
+}
+
 impl StepVal {
     fn as_ref(&self) -> Result<usize, String> {
         match self {
@@ -357,6 +381,9 @@ impl<'a> StepLoader<'a> {
             return Err(format!("Expected CLOSED_SHELL at #{id}, got {name}"));
         }
         let face_refs = args.get(1).ok_or("CLOSED_SHELL missing faces")?.as_list()?;
+        if face_refs.is_empty() {
+            return Err(format!("CLOSED_SHELL #{id} has no faces"));
+        }
         let mut faces = Vec::with_capacity(face_refs.len());
         for fr in face_refs {
             faces.push(self.load_advanced_face(fr.as_ref()?)?);
@@ -431,6 +458,9 @@ impl<'a> StepLoader<'a> {
             return Err(format!("Expected EDGE_LOOP at #{id}, got {name}"));
         }
         let oe_refs = args.get(1).ok_or("EDGE_LOOP missing edges")?.as_list()?;
+        if oe_refs.is_empty() {
+            return Err(format!("EDGE_LOOP #{id} has no edges"));
+        }
         let mut out = Vec::with_capacity(oe_refs.len());
         for oer in oe_refs {
             let oe_id = oer.as_ref()?;
@@ -551,9 +581,18 @@ impl<'a> StepLoader<'a> {
             return Err(format!("Expected CARTESIAN_POINT at #{id}, got {name}"));
         }
         let coords = args.get(1).ok_or("CARTESIAN_POINT missing coords")?.as_list()?;
-        let x = coords.first().and_then(|v| v.as_num().ok()).unwrap_or(0.0);
-        let y = coords.get(1).and_then(|v| v.as_num().ok()).unwrap_or(0.0);
-        let z = coords.get(2).and_then(|v| v.as_num().ok()).unwrap_or(0.0);
+        let x = require_finite_f64(
+            coords.first().and_then(|v| v.as_num().ok()).unwrap_or(0.0),
+            "CARTESIAN_POINT.x",
+        )?;
+        let y = require_finite_f64(
+            coords.get(1).and_then(|v| v.as_num().ok()).unwrap_or(0.0),
+            "CARTESIAN_POINT.y",
+        )?;
+        let z = require_finite_f64(
+            coords.get(2).and_then(|v| v.as_num().ok()).unwrap_or(0.0),
+            "CARTESIAN_POINT.z",
+        )?;
         Ok(Vec3::new(x, y, z))
     }
 
@@ -563,10 +602,21 @@ impl<'a> StepLoader<'a> {
             return Err(format!("Expected DIRECTION at #{id}, got {name}"));
         }
         let coords = args.get(1).ok_or("DIRECTION missing ratios")?.as_list()?;
-        let x = coords.first().and_then(|v| v.as_num().ok()).unwrap_or(0.0);
-        let y = coords.get(1).and_then(|v| v.as_num().ok()).unwrap_or(0.0);
-        let z = coords.get(2).and_then(|v| v.as_num().ok()).unwrap_or(1.0);
-        Ok(Vec3::new(x, y, z).normalize())
+        let x = require_finite_f64(
+            coords.first().and_then(|v| v.as_num().ok()).unwrap_or(0.0),
+            "DIRECTION.x",
+        )?;
+        let y = require_finite_f64(
+            coords.get(1).and_then(|v| v.as_num().ok()).unwrap_or(0.0),
+            "DIRECTION.y",
+        )?;
+        let z = require_finite_f64(
+            coords.get(2).and_then(|v| v.as_num().ok()).unwrap_or(1.0),
+            "DIRECTION.z",
+        )?;
+        Vec3::new(x, y, z)
+            .try_normalize()
+            .ok_or_else(|| format!("Zero-length DIRECTION vector at #{id}"))
     }
 
     fn load_vector(&self, id: usize) -> Result<Vec3, String> {
@@ -575,7 +625,10 @@ impl<'a> StepLoader<'a> {
             return Err(format!("Expected VECTOR at #{id}, got {name}"));
         }
         let d = self.load_direction(args.get(1).ok_or("VECTOR missing dir")?.as_ref()?)?;
-        let mag = args.get(2).and_then(|v| v.as_num().ok()).unwrap_or(1.0);
+        let mag = require_finite_f64(
+            args.get(2).and_then(|v| v.as_num().ok()).unwrap_or(1.0),
+            "VECTOR.magnitude",
+        )?;
         Ok(d * mag)
     }
 
@@ -597,30 +650,37 @@ impl<'a> StepLoader<'a> {
     }
 
     fn load_curve(&self, id: usize) -> Result<Curve3D, String> {
+        self.load_curve_depth(id, 0)
+    }
+
+    fn load_curve_depth(&self, id: usize, depth: usize) -> Result<Curve3D, String> {
+        if depth > MAX_STEP_DEPTH {
+            return Err(format!("STEP curve reference cycle or excessive nesting at #{id}"));
+        }
         match self.get_entity(id)? {
             StepEntity::Simple { name, args } => match name.as_str() {
                 "SURFACE_CURVE" | "SEAM_CURVE" | "INTERSECTION_CURVE" | "TRIMMED_CURVE" => {
                     // Unwrap ISO-10303-42 wrapper curves to their underlying 3D basis curve!
-                    let basis_ref = args
-                        .get(1)
-                        .ok_or_else(|| format!("{name} missing basis curve ref at #{id}"))?
-                        .as_ref()?;
-                    self.load_curve(basis_ref)
+                    let basis_ref = arg_at(args, 1, name)?.as_ref()?;
+                    self.load_curve_depth(basis_ref, depth + 1)
                 }
                 "LINE" => {
-                    let origin = self.load_cartesian_point(args[1].as_ref()?)?;
-                    let dir = self.load_vector(args[2].as_ref()?)?.normalize();
+                    let origin = self.load_cartesian_point(arg_at(args, 1, "LINE")?.as_ref()?)?;
+                    let dir = self
+                        .load_vector(arg_at(args, 2, "LINE")?.as_ref()?)?
+                        .try_normalize()
+                        .ok_or_else(|| format!("Degenerate zero-length LINE direction at #{id}"))?;
                     Ok(Curve3D::Line { origin, dir })
                 }
                 "CIRCLE" => {
-                    let frame = self.load_axis2(args[1].as_ref()?)?;
-                    let radius = args[2].as_num()?;
+                    let frame = self.load_axis2(arg_at(args, 1, "CIRCLE")?.as_ref()?)?;
+                    let radius = require_positive_f64(arg_at(args, 2, "CIRCLE")?.as_num()?, "CIRCLE.radius")?;
                     Ok(Curve3D::Circle { frame, radius })
                 }
                 "ELLIPSE" => {
-                    let frame = self.load_axis2(args[1].as_ref()?)?;
-                    let major = args[2].as_num()?;
-                    let minor = args[3].as_num()?;
+                    let frame = self.load_axis2(arg_at(args, 1, "ELLIPSE")?.as_ref()?)?;
+                    let major = require_positive_f64(arg_at(args, 2, "ELLIPSE")?.as_num()?, "ELLIPSE.major")?;
+                    let minor = require_positive_f64(arg_at(args, 3, "ELLIPSE")?.as_num()?, "ELLIPSE.minor")?;
                     Ok(Curve3D::Ellipse {
                         frame,
                         major,
@@ -629,16 +689,18 @@ impl<'a> StepLoader<'a> {
                 }
                 "B_SPLINE_CURVE_WITH_KNOTS" => {
                     // ('', degree, (cps...), form, closed, self_int, (mults...), (knots...), knot_spec)
-                    let degree = args[1].as_num()? as usize;
-                    let cp_refs = args[2].as_list()?;
+                    let degree_f = arg_at(args, 1, "B_SPLINE_CURVE_WITH_KNOTS")?.as_num()?;
+                    let degree = parse_positive_degree(degree_f, "B_SPLINE_CURVE_WITH_KNOTS")?;
+                    let cp_refs = arg_at(args, 2, "B_SPLINE_CURVE_WITH_KNOTS")?.as_list()?;
                     let mut ctrl_pts = Vec::with_capacity(cp_refs.len());
                     for r in cp_refs {
                         ctrl_pts.push(self.load_cartesian_point(r.as_ref()?)?);
                     }
-                    let mults = parse_usize_list(args[6].as_list()?)?;
-                    let uknots = parse_f64_list(args[7].as_list()?)?;
-                    let knots = expand_knots(&mults, &uknots);
+                    let mults = parse_usize_list(arg_at(args, 6, "B_SPLINE_CURVE_WITH_KNOTS")?.as_list()?)?;
+                    let uknots = parse_f64_list(arg_at(args, 7, "B_SPLINE_CURVE_WITH_KNOTS")?.as_list()?)?;
+                    let knots = expand_knots(&mults, &uknots)?;
                     let weights = vec![1.0; ctrl_pts.len()];
+                    validate_nurbs_curve_data(degree, &ctrl_pts, &weights, &knots, id)?;
                     Ok(Curve3D::Nurbs(Box::new(NurbsCurve {
                         degree,
                         ctrl_pts,
@@ -657,18 +719,27 @@ impl<'a> StepLoader<'a> {
                 for (pname, pargs) in parts {
                     match pname.as_str() {
                         "B_SPLINE_CURVE" => {
-                            degree = pargs[0].as_num()? as usize;
-                            for r in pargs[1].as_list()? {
+                            degree = parse_positive_degree(
+                                arg_at(pargs, 0, "B_SPLINE_CURVE")?.as_num()?,
+                                "B_SPLINE_CURVE",
+                            )?;
+                            for r in arg_at(pargs, 1, "B_SPLINE_CURVE")?.as_list()? {
                                 ctrl_pts.push(self.load_cartesian_point(r.as_ref()?)?);
                             }
                         }
                         "B_SPLINE_CURVE_WITH_KNOTS" => {
-                            let mults = parse_usize_list(pargs[0].as_list()?)?;
-                            let uknots = parse_f64_list(pargs[1].as_list()?)?;
-                            knots = expand_knots(&mults, &uknots);
+                            let mults = parse_usize_list(
+                                arg_at(pargs, 0, "B_SPLINE_CURVE_WITH_KNOTS")?.as_list()?,
+                            )?;
+                            let uknots = parse_f64_list(
+                                arg_at(pargs, 1, "B_SPLINE_CURVE_WITH_KNOTS")?.as_list()?,
+                            )?;
+                            knots = expand_knots(&mults, &uknots)?;
                         }
                         "RATIONAL_B_SPLINE_CURVE" => {
-                            weights = parse_f64_list(pargs[0].as_list()?)?;
+                            weights = parse_f64_list(
+                                arg_at(pargs, 0, "RATIONAL_B_SPLINE_CURVE")?.as_list()?,
+                            )?;
                         }
                         _ => {}
                     }
@@ -679,6 +750,7 @@ impl<'a> StepLoader<'a> {
                 if knots.is_empty() && !ctrl_pts.is_empty() {
                     knots = uniform_clamped_knots(ctrl_pts.len(), degree);
                 }
+                validate_nurbs_curve_data(degree, &ctrl_pts, &weights, &knots, id)?;
                 Ok(Curve3D::Nurbs(Box::new(NurbsCurve {
                     degree,
                     ctrl_pts,
@@ -690,21 +762,40 @@ impl<'a> StepLoader<'a> {
     }
 
     fn load_surface(&self, id: usize) -> Result<Surface, String> {
+        self.load_surface_depth(id, 0)
+    }
+
+    fn load_surface_depth(&self, id: usize, depth: usize) -> Result<Surface, String> {
+        if depth > MAX_STEP_DEPTH {
+            return Err(format!("STEP surface reference cycle or excessive nesting at #{id}"));
+        }
         match self.get_entity(id)? {
             StepEntity::Simple { name, args } => match name.as_str() {
                 "PLANE" => {
-                    let frame = self.load_axis2(args[1].as_ref()?)?;
+                    let frame = self.load_axis2(arg_at(args, 1, "PLANE")?.as_ref()?)?;
                     Ok(Surface::Plane { frame })
                 }
                 "CYLINDRICAL_SURFACE" => {
-                    let frame = self.load_axis2(args[1].as_ref()?)?;
-                    let radius = args[2].as_num()?;
+                    let frame = self.load_axis2(arg_at(args, 1, "CYLINDRICAL_SURFACE")?.as_ref()?)?;
+                    let radius = require_positive_f64(
+                        arg_at(args, 2, "CYLINDRICAL_SURFACE")?.as_num()?,
+                        "CYLINDRICAL_SURFACE.radius",
+                    )?;
                     Ok(Surface::Cylinder { frame, radius })
                 }
                 "CONICAL_SURFACE" => {
-                    let frame = self.load_axis2(args[1].as_ref()?)?;
-                    let radius = args[2].as_num()?;
-                    let semi_angle = args[3].as_num()?;
+                    let frame = self.load_axis2(arg_at(args, 1, "CONICAL_SURFACE")?.as_ref()?)?;
+                    let radius = require_finite_f64(
+                        arg_at(args, 2, "CONICAL_SURFACE")?.as_num()?,
+                        "CONICAL_SURFACE.radius",
+                    )?;
+                    if radius < 0.0 {
+                        return Err(format!("Negative CONICAL_SURFACE radius ({radius}) at #{id}"));
+                    }
+                    let semi_angle = require_finite_f64(
+                        arg_at(args, 3, "CONICAL_SURFACE")?.as_num()?,
+                        "CONICAL_SURFACE.semi_angle",
+                    )?;
                     Ok(Surface::Cone {
                         frame,
                         radius,
@@ -712,14 +803,23 @@ impl<'a> StepLoader<'a> {
                     })
                 }
                 "SPHERICAL_SURFACE" => {
-                    let frame = self.load_axis2(args[1].as_ref()?)?;
-                    let radius = args[2].as_num()?;
+                    let frame = self.load_axis2(arg_at(args, 1, "SPHERICAL_SURFACE")?.as_ref()?)?;
+                    let radius = require_positive_f64(
+                        arg_at(args, 2, "SPHERICAL_SURFACE")?.as_num()?,
+                        "SPHERICAL_SURFACE.radius",
+                    )?;
                     Ok(Surface::Sphere { frame, radius })
                 }
                 "TOROIDAL_SURFACE" | "DEGENERATE_TOROIDAL_SURFACE" => {
-                    let frame = self.load_axis2(args[1].as_ref()?)?;
-                    let major_radius = args[2].as_num()?;
-                    let minor_radius = args[3].as_num()?;
+                    let frame = self.load_axis2(arg_at(args, 1, name)?.as_ref()?)?;
+                    let major_radius = require_positive_f64(
+                        arg_at(args, 2, name)?.as_num()?,
+                        "TOROIDAL_SURFACE.major_radius",
+                    )?;
+                    let minor_radius = require_positive_f64(
+                        arg_at(args, 3, name)?.as_num()?,
+                        "TOROIDAL_SURFACE.minor_radius",
+                    )?;
                     Ok(Surface::Torus {
                         frame,
                         major_radius,
@@ -727,25 +827,41 @@ impl<'a> StepLoader<'a> {
                     })
                 }
                 "RECTANGULAR_TRIMMED_SURFACE" | "CURVE_BOUNDED_SURFACE" => {
-                    let basis_ref = args
-                        .get(1)
-                        .ok_or_else(|| format!("{name} missing basis surface at #{id}"))?
-                        .as_ref()?;
-                    self.load_surface(basis_ref)
+                    let basis_ref = arg_at(args, 1, name)?.as_ref()?;
+                    self.load_surface_depth(basis_ref, depth + 1)
                 }
                 "SURFACE_OF_LINEAR_EXTRUSION" => {
-                    let profile = Box::new(self.load_curve(args[1].as_ref()?)?);
-                    let dir = self.load_vector(args[2].as_ref()?)?;
+                    let profile = Box::new(
+                        self.load_curve_depth(
+                            arg_at(args, 1, "SURFACE_OF_LINEAR_EXTRUSION")?.as_ref()?,
+                            depth + 1,
+                        )?,
+                    );
+                    let dir = self.load_vector(
+                        arg_at(args, 2, "SURFACE_OF_LINEAR_EXTRUSION")?.as_ref()?,
+                    )?;
+                    if dir.norm_sq() <= 1e-18 {
+                        return Err(format!("Zero extrusion vector in SURFACE_OF_LINEAR_EXTRUSION at #{id}"));
+                    }
                     Ok(Surface::Extruded { profile, dir })
                 }
                 "SURFACE_OF_REVOLUTION" => {
-                    let profile = Box::new(self.load_curve(args[1].as_ref()?)?);
-                    let (ax_name, ax_args) = self.get_simple(args[2].as_ref()?)?;
+                    let profile = Box::new(
+                        self.load_curve_depth(
+                            arg_at(args, 1, "SURFACE_OF_REVOLUTION")?.as_ref()?,
+                            depth + 1,
+                        )?,
+                    );
+                    let (ax_name, ax_args) = self.get_simple(
+                        arg_at(args, 2, "SURFACE_OF_REVOLUTION")?.as_ref()?,
+                    )?;
                     if ax_name != "AXIS1_PLACEMENT" {
                         return Err(format!("Expected AXIS1_PLACEMENT, got {ax_name}"));
                     }
-                    let axis_origin = self.load_cartesian_point(ax_args[1].as_ref()?)?;
-                    let axis_dir = self.load_direction(ax_args[2].as_ref()?)?;
+                    let axis_origin =
+                        self.load_cartesian_point(arg_at(ax_args, 1, "AXIS1_PLACEMENT")?.as_ref()?)?;
+                    let axis_dir =
+                        self.load_direction(arg_at(ax_args, 2, "AXIS1_PLACEMENT")?.as_ref()?)?;
                     Ok(Surface::Revolved {
                         profile,
                         axis_origin,
@@ -754,26 +870,35 @@ impl<'a> StepLoader<'a> {
                 }
                 "B_SPLINE_SURFACE_WITH_KNOTS" => {
                     // ('', u_deg, v_deg, ((cps)...), form, u_closed, v_closed, self_int, (um), (vm), (uk), (vk), spec)
-                    let u_degree = args[1].as_num()? as usize;
-                    let v_degree = args[2].as_num()? as usize;
+                    let u_degree = parse_positive_degree(
+                        arg_at(args, 1, "B_SPLINE_SURFACE_WITH_KNOTS")?.as_num()?,
+                        "B_SPLINE_SURFACE_WITH_KNOTS.u_degree",
+                    )?;
+                    let v_degree = parse_positive_degree(
+                        arg_at(args, 2, "B_SPLINE_SURFACE_WITH_KNOTS")?.as_num()?,
+                        "B_SPLINE_SURFACE_WITH_KNOTS.v_degree",
+                    )?;
                     let mut ctrl_pts = Vec::new();
-                    for row in args[3].as_list()? {
+                    for row in arg_at(args, 3, "B_SPLINE_SURFACE_WITH_KNOTS")?.as_list()? {
                         let mut pts_row = Vec::new();
                         for r in row.as_list()? {
                             pts_row.push(self.load_cartesian_point(r.as_ref()?)?);
                         }
                         ctrl_pts.push(pts_row);
                     }
-                    let um = parse_usize_list(args[8].as_list()?)?;
-                    let vm = parse_usize_list(args[9].as_list()?)?;
-                    let uk = parse_f64_list(args[10].as_list()?)?;
-                    let vk = parse_f64_list(args[11].as_list()?)?;
-                    let u_knots = expand_knots(&um, &uk);
-                    let v_knots = expand_knots(&vm, &vk);
-                    let weights = ctrl_pts
+                    let um = parse_usize_list(arg_at(args, 8, "B_SPLINE_SURFACE_WITH_KNOTS")?.as_list()?)?;
+                    let vm = parse_usize_list(arg_at(args, 9, "B_SPLINE_SURFACE_WITH_KNOTS")?.as_list()?)?;
+                    let uk = parse_f64_list(arg_at(args, 10, "B_SPLINE_SURFACE_WITH_KNOTS")?.as_list()?)?;
+                    let vk = parse_f64_list(arg_at(args, 11, "B_SPLINE_SURFACE_WITH_KNOTS")?.as_list()?)?;
+                    let u_knots = expand_knots(&um, &uk)?;
+                    let v_knots = expand_knots(&vm, &vk)?;
+                    let weights: Vec<Vec<f64>> = ctrl_pts
                         .iter()
                         .map(|r| vec![1.0; r.len()])
                         .collect();
+                    validate_nurbs_surface_data(
+                        u_degree, v_degree, &ctrl_pts, &weights, &u_knots, &v_knots, id,
+                    )?;
                     Ok(Surface::Nurbs(Box::new(NurbsSurface {
                         u_degree,
                         v_degree,
@@ -795,9 +920,15 @@ impl<'a> StepLoader<'a> {
                 for (pname, pargs) in parts {
                     match pname.as_str() {
                         "B_SPLINE_SURFACE" => {
-                            u_degree = pargs[0].as_num()? as usize;
-                            v_degree = pargs[1].as_num()? as usize;
-                            for row in pargs[2].as_list()? {
+                            u_degree = parse_positive_degree(
+                                arg_at(pargs, 0, "B_SPLINE_SURFACE")?.as_num()?,
+                                "B_SPLINE_SURFACE.u_degree",
+                            )?;
+                            v_degree = parse_positive_degree(
+                                arg_at(pargs, 1, "B_SPLINE_SURFACE")?.as_num()?,
+                                "B_SPLINE_SURFACE.v_degree",
+                            )?;
+                            for row in arg_at(pargs, 2, "B_SPLINE_SURFACE")?.as_list()? {
                                 let mut pts_row = Vec::new();
                                 for r in row.as_list()? {
                                     pts_row.push(self.load_cartesian_point(r.as_ref()?)?);
@@ -806,15 +937,23 @@ impl<'a> StepLoader<'a> {
                             }
                         }
                         "B_SPLINE_SURFACE_WITH_KNOTS" => {
-                            let um = parse_usize_list(pargs[0].as_list()?)?;
-                            let vm = parse_usize_list(pargs[1].as_list()?)?;
-                            let uk = parse_f64_list(pargs[2].as_list()?)?;
-                            let vk = parse_f64_list(pargs[3].as_list()?)?;
-                            u_knots = expand_knots(&um, &uk);
-                            v_knots = expand_knots(&vm, &vk);
+                            let um = parse_usize_list(
+                                arg_at(pargs, 0, "B_SPLINE_SURFACE_WITH_KNOTS")?.as_list()?,
+                            )?;
+                            let vm = parse_usize_list(
+                                arg_at(pargs, 1, "B_SPLINE_SURFACE_WITH_KNOTS")?.as_list()?,
+                            )?;
+                            let uk = parse_f64_list(
+                                arg_at(pargs, 2, "B_SPLINE_SURFACE_WITH_KNOTS")?.as_list()?,
+                            )?;
+                            let vk = parse_f64_list(
+                                arg_at(pargs, 3, "B_SPLINE_SURFACE_WITH_KNOTS")?.as_list()?,
+                            )?;
+                            u_knots = expand_knots(&um, &uk)?;
+                            v_knots = expand_knots(&vm, &vk)?;
                         }
                         "RATIONAL_B_SPLINE_SURFACE" => {
-                            for row in pargs[0].as_list()? {
+                            for row in arg_at(pargs, 0, "RATIONAL_B_SPLINE_SURFACE")?.as_list()? {
                                 weights.push(parse_f64_list(row.as_list()?)?);
                             }
                         }
@@ -830,6 +969,9 @@ impl<'a> StepLoader<'a> {
                 if v_knots.is_empty() && !ctrl_pts.is_empty() && !ctrl_pts[0].is_empty() {
                     v_knots = uniform_clamped_knots(ctrl_pts[0].len(), v_degree);
                 }
+                validate_nurbs_surface_data(
+                    u_degree, v_degree, &ctrl_pts, &weights, &u_knots, &v_knots, id,
+                )?;
                 Ok(Surface::Nurbs(Box::new(NurbsSurface {
                     u_degree,
                     v_degree,
@@ -843,22 +985,116 @@ impl<'a> StepLoader<'a> {
     }
 }
 
+fn parse_positive_degree(v: f64, ctx: &str) -> Result<usize, String> {
+    if !v.is_finite() || v < 1.0 || v > 32.0 {
+        return Err(format!("Invalid B-spline degree ({v}) in {ctx}"));
+    }
+    Ok(v.round() as usize)
+}
+
+fn validate_nurbs_curve_data(
+    degree: usize,
+    ctrl_pts: &[Vec3],
+    weights: &[f64],
+    knots: &[f64],
+    id: usize,
+) -> Result<(), String> {
+    if ctrl_pts.len() <= degree {
+        return Err(format!(
+            "Invalid NURBS curve at #{id}: {} control points for degree {degree}",
+            ctrl_pts.len()
+        ));
+    }
+    if weights.len() != ctrl_pts.len() || weights.iter().any(|&w| !w.is_finite() || w <= 0.0) {
+        return Err(format!("Invalid NURBS curve weights at #{id}"));
+    }
+    let expected_knots = ctrl_pts.len() + degree + 1;
+    if knots.len() != expected_knots || knots.iter().any(|&k| !k.is_finite()) {
+        return Err(format!(
+            "Invalid NURBS curve knot count at #{id}: got {}, expected {expected_knots}",
+            knots.len()
+        ));
+    }
+    Ok(())
+}
+
+fn validate_nurbs_surface_data(
+    u_degree: usize,
+    v_degree: usize,
+    ctrl_pts: &[Vec<Vec3>],
+    weights: &[Vec<f64>],
+    u_knots: &[f64],
+    v_knots: &[f64],
+    id: usize,
+) -> Result<(), String> {
+    let nu = ctrl_pts.len();
+    if nu <= u_degree {
+        return Err(format!(
+            "Invalid NURBS surface at #{id}: {nu} U control rows for degree {u_degree}"
+        ));
+    }
+    let nv = ctrl_pts[0].len();
+    if nv <= v_degree || ctrl_pts.iter().any(|r| r.len() != nv) {
+        return Err(format!(
+            "Invalid NURBS surface control grid at #{id} (nv={nv}, v_degree={v_degree})"
+        ));
+    }
+    if weights.len() != nu
+        || weights
+            .iter()
+            .any(|r| r.len() != nv || r.iter().any(|&w| !w.is_finite() || w <= 0.0))
+    {
+        return Err(format!("Invalid NURBS surface weights at #{id}"));
+    }
+    if u_knots.len() != nu + u_degree + 1 || v_knots.len() != nv + v_degree + 1 {
+        return Err(format!("Invalid NURBS surface knot vector length at #{id}"));
+    }
+    if u_knots.iter().any(|&k| !k.is_finite()) || v_knots.iter().any(|&k| !k.is_finite()) {
+        return Err(format!("Non-finite NURBS surface knots at #{id}"));
+    }
+    Ok(())
+}
+
 fn parse_usize_list(list: &[StepVal]) -> Result<Vec<usize>, String> {
-    list.iter().map(|v| Ok(v.as_num()? as usize)).collect()
+    list.iter()
+        .map(|v| {
+            let n = v.as_num()?;
+            if !n.is_finite() || n < 0.0 || n > (MAX_STEP_KNOTS as f64) {
+                return Err(format!("Invalid STEP integer value ({n})"));
+            }
+            Ok(n.round() as usize)
+        })
+        .collect()
 }
 
 fn parse_f64_list(list: &[StepVal]) -> Result<Vec<f64>, String> {
-    list.iter().map(|v| v.as_num()).collect()
+    list.iter()
+        .map(|v| require_finite_f64(v.as_num()?, "f64 list"))
+        .collect()
 }
 
-fn expand_knots(mults: &[usize], uknots: &[f64]) -> Vec<f64> {
-    let mut out = Vec::new();
+fn expand_knots(mults: &[usize], uknots: &[f64]) -> Result<Vec<f64>, String> {
+    if mults.len() != uknots.len() {
+        return Err(format!(
+            "STEP knot multiplicity/value count mismatch ({} vs {})",
+            mults.len(),
+            uknots.len()
+        ));
+    }
+    let total: usize = mults
+        .iter()
+        .try_fold(0usize, |acc, &m| acc.checked_add(m))
+        .ok_or("STEP knot multiplicity overflow")?;
+    if total > MAX_STEP_KNOTS {
+        return Err(format!("STEP knot vector exceeds limit ({total})"));
+    }
+    let mut out = Vec::with_capacity(total);
     for (&m, &k) in mults.iter().zip(uknots.iter()) {
         for _ in 0..m {
             out.push(k);
         }
     }
-    out
+    Ok(out)
 }
 
 fn uniform_clamped_knots(n_ctrl: usize, degree: usize) -> Vec<f64> {
@@ -978,6 +1214,7 @@ struct Parser<'a> {
     src: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -986,7 +1223,16 @@ impl<'a> Parser<'a> {
             src,
             bytes: src.as_bytes(),
             pos: 0,
+            depth: 0,
         }
+    }
+
+    fn preview(&self, max_chars: usize) -> String {
+        let mut start = self.pos.min(self.src.len());
+        while start < self.src.len() && !self.src.is_char_boundary(start) {
+            start += 1;
+        }
+        self.src[start..].chars().take(max_chars).collect()
     }
 
     fn skip_ws(&mut self) {
@@ -1009,10 +1255,7 @@ impl<'a> Parser<'a> {
             self.pos += 1;
         }
         if self.pos == start {
-            return Err(format!(
-                "Expected identifier at '{}'",
-                &self.src[self.pos..self.src.len().min(self.pos + 24)]
-            ));
+            return Err(format!("Expected identifier at '{}'", self.preview(24)));
         }
         Ok(self.src[start..self.pos].to_ascii_uppercase())
     }
@@ -1022,6 +1265,9 @@ impl<'a> Parser<'a> {
             self.pos += 1;
             let mut parts = Vec::new();
             while self.peek() != Some(b')') {
+                if self.peek().is_none() {
+                    return Err("Unterminated complex STEP entity".to_string());
+                }
                 let name = self.parse_ident()?;
                 let args = self.parse_arg_list()?;
                 parts.push((name, args));
@@ -1036,6 +1282,16 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_arg_list(&mut self) -> Result<Vec<StepVal>, String> {
+        if self.depth >= MAX_STEP_DEPTH {
+            return Err("STEP argument list nesting depth exceeded".to_string());
+        }
+        self.depth += 1;
+        let res = self.parse_arg_list_inner();
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_arg_list_inner(&mut self) -> Result<Vec<StepVal>, String> {
         self.skip_ws();
         if self.peek() != Some(b'(') {
             return Err("Expected '(' starting STEP argument list".to_string());
@@ -1058,7 +1314,7 @@ impl<'a> Parser<'a> {
                     return Err(format!(
                         "Expected ',' or ')' in STEP list, got {:?} near '{}'",
                         other.map(|b| b as char),
-                        &self.src[self.pos..self.src.len().min(self.pos + 24)]
+                        self.preview(24)
                     ));
                 }
             }
@@ -1082,6 +1338,7 @@ impl<'a> Parser<'a> {
             Some(b'\'') => {
                 self.pos += 1;
                 let mut s = String::new();
+                let mut closed = false;
                 while self.pos < self.bytes.len() {
                     let b = self.bytes[self.pos];
                     self.pos += 1;
@@ -1090,11 +1347,15 @@ impl<'a> Parser<'a> {
                             s.push('\'');
                             self.pos += 1;
                         } else {
+                            closed = true;
                             break;
                         }
                     } else {
                         s.push(b as char);
                     }
+                }
+                if !closed {
+                    return Err("Unterminated STEP string literal".to_string());
                 }
                 Ok(StepVal::Str(s))
             }
@@ -1104,10 +1365,11 @@ impl<'a> Parser<'a> {
                 while self.pos < self.bytes.len() && self.bytes[self.pos] != b'.' {
                     self.pos += 1;
                 }
-                let e = self.src[start..self.pos].to_ascii_uppercase();
-                if self.pos < self.bytes.len() {
-                    self.pos += 1;
+                if self.pos >= self.bytes.len() {
+                    return Err("Unterminated STEP enum literal".to_string());
                 }
+                let e = self.src[start..self.pos].to_ascii_uppercase();
+                self.pos += 1;
                 Ok(StepVal::Enum(e))
             }
             Some(b'(') => Ok(StepVal::List(self.parse_arg_list()?)),
@@ -1140,6 +1402,12 @@ impl<'a> Parser<'a> {
                 let n: f64 = self.src[start..self.pos]
                     .parse()
                     .map_err(|_| format!("Invalid STEP number '{}'", &self.src[start..self.pos]))?;
+                if !n.is_finite() {
+                    return Err(format!(
+                        "Non-finite STEP number '{}'",
+                        &self.src[start..self.pos]
+                    ));
+                }
                 Ok(StepVal::Num(n))
             }
             Some(b) if b.is_ascii_alphabetic() => {

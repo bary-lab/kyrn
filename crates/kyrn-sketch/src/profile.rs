@@ -169,55 +169,56 @@ impl Loop2D {
         } else {
             (0.0, 0.0, w, h)
         };
-        let mut segs = Vec::with_capacity(8);
-        // Bottom edge
-        segs.push(Segment2D::Line {
-            start: Vec2::new(x0 + r, y0),
-            end: Vec2::new(x1 - r, y0),
-        });
-        // Bottom-right arc (-PI/2 -> 0)
-        segs.push(Segment2D::Arc {
-            center: Vec2::new(x1 - r, y0 + r),
-            radius: r,
-            start_angle: -0.5 * PI,
-            end_angle: 0.0,
-        });
-        // Right edge
-        segs.push(Segment2D::Line {
-            start: Vec2::new(x1, y0 + r),
-            end: Vec2::new(x1, y1 - r),
-        });
-        // Top-right arc (0 -> PI/2)
-        segs.push(Segment2D::Arc {
-            center: Vec2::new(x1 - r, y1 - r),
-            radius: r,
-            start_angle: 0.0,
-            end_angle: 0.5 * PI,
-        });
-        // Top edge
-        segs.push(Segment2D::Line {
-            start: Vec2::new(x1 - r, y1),
-            end: Vec2::new(x0 + r, y1),
-        });
-        // Top-left arc (PI/2 -> PI)
-        segs.push(Segment2D::Arc {
-            center: Vec2::new(x0 + r, y1 - r),
-            radius: r,
-            start_angle: 0.5 * PI,
-            end_angle: PI,
-        });
-        // Left edge
-        segs.push(Segment2D::Line {
-            start: Vec2::new(x0, y1 - r),
-            end: Vec2::new(x0, y0 + r),
-        });
-        // Bottom-left arc (PI -> 3*PI/2)
-        segs.push(Segment2D::Arc {
-            center: Vec2::new(x0 + r, y0 + r),
-            radius: r,
-            start_angle: PI,
-            end_angle: 1.5 * PI,
-        });
+        let segs = vec![
+            // Bottom edge
+            Segment2D::Line {
+                start: Vec2::new(x0 + r, y0),
+                end: Vec2::new(x1 - r, y0),
+            },
+            // Bottom-right arc (-PI/2 -> 0)
+            Segment2D::Arc {
+                center: Vec2::new(x1 - r, y0 + r),
+                radius: r,
+                start_angle: -0.5 * PI,
+                end_angle: 0.0,
+            },
+            // Right edge
+            Segment2D::Line {
+                start: Vec2::new(x1, y0 + r),
+                end: Vec2::new(x1, y1 - r),
+            },
+            // Top-right arc (0 -> PI/2)
+            Segment2D::Arc {
+                center: Vec2::new(x1 - r, y1 - r),
+                radius: r,
+                start_angle: 0.0,
+                end_angle: 0.5 * PI,
+            },
+            // Top edge
+            Segment2D::Line {
+                start: Vec2::new(x1 - r, y1),
+                end: Vec2::new(x0 + r, y1),
+            },
+            // Top-left arc (PI/2 -> PI)
+            Segment2D::Arc {
+                center: Vec2::new(x0 + r, y1 - r),
+                radius: r,
+                start_angle: 0.5 * PI,
+                end_angle: PI,
+            },
+            // Left edge
+            Segment2D::Line {
+                start: Vec2::new(x0, y1 - r),
+                end: Vec2::new(x0, y0 + r),
+            },
+            // Bottom-left arc (PI -> 3*PI/2)
+            Segment2D::Arc {
+                center: Vec2::new(x0 + r, y0 + r),
+                radius: r,
+                start_angle: PI,
+                end_angle: 1.5 * PI,
+            },
+        ];
         Self { segments: segs }
     }
 

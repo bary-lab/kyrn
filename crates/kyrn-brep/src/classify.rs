@@ -649,10 +649,11 @@ fn ray_intersect_nurbs_seeded(
                 break;
             }
         }
-        if t > 1e-7 && surf.point(u, v).distance(origin + dir * t) < 1e-4 {
-            if !hits.iter().any(|&(ht, _, _)| (ht - t).abs() < 1e-4) {
-                hits.push((t, u, v));
-            }
+        if t > 1e-7
+            && surf.point(u, v).distance(origin + dir * t) < 1e-4
+            && !hits.iter().any(|&(ht, _, _)| (ht - t).abs() < 1e-4)
+        {
+            hits.push((t, u, v));
         }
     }
     hits.sort_by(|a, b| a.0.total_cmp(&b.0));
