@@ -4,14 +4,14 @@ use kyrn_geom::{Curve3D, NurbsCurve, SurfaceKind};
 use kyrn_math::{Frame3, Transform, Vec2, Vec3};
 use kyrn_ops::{
     add_hole, chamfer_edges, chamfer_edges_angle, chamfer_edges_asymmetric, draft_solid,
-    extrude_profile, fillet_edges, intersect, loft_profiles, make_box, make_cone, make_cylinder,
-    make_helical_gear, make_helical_spring, make_hole_tool, make_internal_ring_gear,
-    make_iso_metric_thread, make_sheet_metal_part, make_sphere, make_torus, mirror_solid,
-    pattern_circular_subtract, pattern_circular_union, pattern_linear_subtract,
-    pattern_linear_union, revolve_profile, shell_solid, subtract, sweep_helix,
-    sweep_pipe_polyline, sweep_profile, union, Assembly, BendFlange, EdgeQuery, EdgeSelector,
-    ExtrudeOptions, FaceQuery, FaceSelector, FlatPattern, HoleSpec, RevolveOptions, SheetHole,
-    SheetMetalSpec,
+    extrude_profile, fillet_edge_variable_radius, fillet_edges, intersect, loft_profiles, make_box,
+    make_cone, make_cylinder, make_helical_gear, make_helical_spring, make_hole_tool,
+    make_internal_ring_gear, make_iso_metric_thread, make_sheet_metal_part, make_sphere,
+    make_torus, mirror_solid, pattern_circular_subtract, pattern_circular_union,
+    pattern_linear_subtract, pattern_linear_union, revolve_profile, shell_solid, subtract,
+    sweep_helix, sweep_pipe_polyline, sweep_profile, union, Assembly, BendFlange, EdgeQuery,
+    EdgeSelector, ExtrudeOptions, FaceQuery, FaceSelector, FlatPattern, HoleSpec, RevolveOptions,
+    SheetHole, SheetMetalSpec,
 };
 use kyrn_sketch::{involute_gear_loop, Constraint, GearSpec, Loop2D, Profile2D, Sketch};
 use std::collections::HashMap;
@@ -1269,12 +1269,23 @@ impl Env {
                 let ids = FaceSelector::select(&solid, Some(SolidId(0)), &q);
                 Ok(Value::FaceSelection(solid, ids))
             }
-            // Apply fillet to selected edges
+            // Apply fillet to selected edges (supports constant `r` OR variable `r_start`..`r_end` NURBS blend!)
             (Value::EdgeSelection(solid, ids), "fillet") => {
-                let r = get_num(&pos, &kw, "r", 0)?;
-                let out = fillet_edges(&solid, &ids, r, "fillet")?;
-                self.record(&format!("fillet(r={r:.2})"), &out);
-                Ok(Value::Solid(out))
+                if kw.contains_key("r_start") || kw.contains_key("r_end") {
+                    let r_s = get_num(&pos, &kw, "r_start", 0)?;
+                    let r_e = get_num(&pos, &kw, "r_end", 1)?;
+                    if ids.is_empty() {
+                        return Err("No edges selected for variable-radius fillet".to_string());
+                    }
+                    let out = fillet_edge_variable_radius(&solid, ids[0], r_s, r_e, "var_fillet")?;
+                    self.record(&format!("fillet(r={r_s:.2}..{r_e:.2})"), &out);
+                    Ok(Value::Solid(out))
+                } else {
+                    let r = get_num(&pos, &kw, "r", 0)?;
+                    let out = fillet_edges(&solid, &ids, r, "fillet")?;
+                    self.record(&format!("fillet(r={r:.2})"), &out);
+                    Ok(Value::Solid(out))
+                }
             }
             // Apply chamfer to selected edges (supports symmetric `d`, asymmetric `d1`/`d2`, or `d`+`angle`!)
             (Value::EdgeSelection(solid, ids), "chamfer") => {

@@ -141,12 +141,13 @@ impl Assembly {
         };
     }
 
-    /// 3D Mechanical Mate: align `part`'s XY axis center coaxially with `target`'s XY center.
+    /// 3D Mechanical Mate: align `part`'s XY centroid coaxially with `target`'s XY centroid
+    /// (uses exact mass centroid so odd-toothed gears align on their true pitch axis!).
     pub fn mate_coaxial(&mut self, part_name: &str, target_name: &str) -> Result<(), String> {
         let ip = self.find_part_idx(part_name)?;
         let it = self.find_part_idx(target_name)?;
-        let cp = self.parts[ip].brep.bbox().center();
-        let ct = self.parts[it].brep.bbox().center();
+        let cp = self.parts[ip].brep.mass_properties(Some(SolidId(0))).centroid;
+        let ct = self.parts[it].brep.mass_properties(Some(SolidId(0))).centroid;
         let delta = Vec3::new(ct.x - cp.x, ct.y - cp.y, 0.0);
         self.apply_delta_transform(ip, &Transform::translate(delta));
         Ok(())
@@ -197,7 +198,8 @@ impl Assembly {
         let ip = self.find_part_idx(part_name)?;
         let it = self.find_part_idx(target_name)?;
         let bbt = self.parts[it].brep.bbox();
-        let tc = bbt.center();
+        // Exact center of mass lies on the true rotational pitch axis even for odd-toothed gears!
+        let tc = self.parts[it].brep.mass_properties(Some(SolidId(0))).centroid;
         let cd = 0.5 * module * ((z_target + z_part) as f64);
 
         // Universal exact meshing phase formula: guarantees target phase + part phase == PI (mod 2*PI)

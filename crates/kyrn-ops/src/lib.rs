@@ -29,7 +29,8 @@ pub use features::{
     pattern_linear_subtract, pattern_linear_union, shell_solid, HoleSpec,
 };
 pub use fillet::{
-    chamfer_edges, chamfer_edges_angle, chamfer_edges_asymmetric, fillet_edges, BlendKind,
+    chamfer_edges, chamfer_edges_angle, chamfer_edges_asymmetric, fillet_edge_variable_radius,
+    fillet_edges, BlendKind,
 };
 pub use primitives::{make_box, make_cone, make_cylinder, make_sphere, make_torus};
 pub use revolve::{revolve_profile, RevolveOptions};

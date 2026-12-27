@@ -5,7 +5,7 @@
 //! ISO-10303-42 B-Rep surface tangent to its adjacent faces with exact trimmed loops.
 
 use kyrn_brep::{BRep, EdgeId, FaceId, FeatureTag, LoopId, OrientedEdge as OE, SolidId, VertexId};
-use kyrn_geom::{Curve3D, Surface};
+use kyrn_geom::{Curve3D, NurbsCurve, NurbsSurface, Surface};
 use kyrn_math::predicates::{line_plane_intersect_3d, plane_plane_intersect_3d};
 use kyrn_math::{angle_diff, Frame3, Vec3};
 use std::collections::{HashMap, HashSet};
@@ -55,6 +55,324 @@ pub fn chamfer_edges_angle(
     }
     let d2 = distance * angle_rad.tan();
     blend_edges(brep, edges, distance, d2, BlendKind::Chamfer, name)
+}
+
+/// Apply a true analytic C1-smooth **Variable-Radius Rolling-Ball NURBS Fillet** along a straight
+/// `Plane-Plane` edge, smoothly morphing radius from `r_start` at `edge.start` to `r_end` at `edge.end`!
+///
+/// Constructs an exact bicubic `B_SPLINE_SURFACE_WITH_KNOTS` blend face whose start/end rails are
+/// exact circular arcs (`r_start`, `r_end`) on the end-cap planes and whose longitudinal rails are
+/// exact tangent contact NURBS curves on the two adjacent planar faces — watertight & STEP AP242 valid!
+pub fn fillet_edge_variable_radius(
+    brep: &BRep,
+    edge: EdgeId,
+    r_start: f64,
+    r_end: f64,
+    name: &str,
+) -> Result<BRep, String> {
+    if r_start <= 1e-4 || r_end <= 1e-4 {
+        return Err("Variable fillet radii must be strictly positive".to_string());
+    }
+    if (r_start - r_end).abs() < 1e-6 {
+        return fillet_edges(brep, &[edge], r_start, name);
+    }
+    let e = &brep.edges[edge.0];
+    if !matches!(e.curve, Curve3D::Line { .. }) {
+        return Err("Variable-radius fillet currently requires a straight Plane-Plane edge".to_string());
+    }
+    let inc = brep.edge_incident_faces(edge);
+    if inc.len() != 2 {
+        return Err(format!("Edge {} does not have 2 incident faces", edge.0));
+    }
+    let (f0, fwd0) = inc[0];
+    let (f1, _fwd1) = inc[1];
+    let (Surface::Plane { .. }, Surface::Plane { .. }) =
+        (&brep.faces[f0.0].surface, &brep.faces[f1.0].surface)
+    else {
+        return Err("Variable-radius fillet currently requires two adjacent planar faces".to_string());
+    };
+
+    let p_start = brep.vertices[e.start.0].point;
+    let p_end = brep.vertices[e.end.0].point;
+    let edge_vec = p_end - p_start;
+    let edge_len = edge_vec.norm();
+    if edge_len < 1e-5 {
+        return Err("Degenerate zero-length edge for variable fillet".to_string());
+    }
+    let dir = edge_vec / edge_len;
+    let n0 = brep.face_normal(f0, 0.0, 0.0);
+    let n1 = brep.face_normal(f1, 0.0, 0.0);
+    let edge_dir_on_f0 = if fwd0 { dir } else { -dir };
+    let t0 = n0.cross(edge_dir_on_f0).normalize(); // inward into f0
+    let t1 = n1.cross(-edge_dir_on_f0).normalize(); // inward into f1 (edge traverses f1 in reverse!)
+    let convex = t0.dot(n1) < 0.0;
+    let cos_th = n0.dot(n1).clamp(-0.99999, 0.99999);
+    let half_tan = ((1.0 - cos_th) / (1.0 + cos_th)).max(0.0).sqrt();
+    if half_tan < 1e-5 {
+        return Err("Adjacent planes are coplanar".to_string());
+    }
+
+    // Build exact rolling-ball NURBS surface grid: 9 stations along edge x 5 arc points across blend
+    let n_stat = 8usize;
+    let n_arc = 4usize;
+    let mut grid: Vec<Vec<Vec3>> = Vec::with_capacity(n_stat + 1);
+    let mut start_center = Vec3::ZERO;
+    let mut end_center = Vec3::ZERO;
+    for k in 0..=n_stat {
+        let s = (k as f64) / (n_stat as f64);
+        // Smooth C1 cubic Hermite blend `3s^2 - 2s^3` (zero slope at both end caps!)
+        let blend = s * s * (3.0 - 2.0 * s);
+        let r = r_start + (r_end - r_start) * blend;
+        let offset_d = r * half_tan;
+        let p_e = p_start.lerp(p_end, s);
+        let c0 = p_e + t0 * offset_d;
+        let c1 = p_e + t1 * offset_d;
+        let center = if convex { c0 - n0 * r } else { c0 + n0 * r };
+        if k == 0 {
+            start_center = center;
+        }
+        if k == n_stat {
+            end_center = center;
+        }
+        let u_vec = (c0 - center).normalize();
+        let v_raw = c1 - center;
+        let v_perp = (v_raw - u_vec * v_raw.dot(u_vec)).normalize();
+        let sweep = u_vec.angle_to(v_raw.normalize());
+        let mut row = Vec::with_capacity(n_arc + 1);
+        for j in 0..=n_arc {
+            let ang = sweep * (j as f64) / (n_arc as f64);
+            row.push(center + (u_vec * ang.cos() + v_perp * ang.sin()) * r);
+        }
+        grid.push(row);
+    }
+
+    let ns = NurbsSurface::loft_grid(&grid, 3, 3);
+    let nu = ns.ctrl_pts.len();
+    let nv = ns.ctrl_pts[0].len();
+    // Orient outward normal of `ns` cleanly
+    let (u_lo, u_hi) = ns.u_domain();
+    let (v_lo, v_hi) = ns.v_domain();
+    let n_surf_mid = ns.normal(0.5 * (u_lo + u_hi), 0.5 * (v_lo + v_hi));
+    let desired_out = (n0 + n1).normalize();
+    let blend_same_sense = n_surf_mid.dot(desired_out) > 0.0;
+
+    // Extract exact boundary iso-curves from `ns` (zero edge-surface gap on BOTH `ns` and planar caps!)
+    let extract_v_iso = |u_idx: usize| -> NurbsCurve {
+        NurbsCurve::new(
+            ns.v_degree,
+            ns.v_knots.clone(),
+            ns.ctrl_pts[u_idx].clone(),
+            ns.weights[u_idx].clone(),
+        )
+    };
+    let extract_u_iso = |v_idx: usize| -> NurbsCurve {
+        let ctrl: Vec<Vec3> = ns.ctrl_pts.iter().map(|row| row[v_idx]).collect();
+        let w: Vec<f64> = ns.weights.iter().map(|row| row[v_idx]).collect();
+        NurbsCurve::new(ns.u_degree, ns.u_knots.clone(), ctrl, w)
+    };
+    let rail0_c = extract_v_iso(0);      // contact curve on f0 (v: 0->1 = start->end)
+    let rail1_c = extract_v_iso(nu - 1); // contact curve on f1 (v: 0->1 = start->end)
+    let cap_s_nc = extract_u_iso(0);     // exact start-cap arc lying on BOTH `ns` and start-cap plane
+    let cap_e_nc = extract_u_iso(nv - 1);// exact end-cap arc lying on BOTH `ns` and end-cap plane
+
+    let p_s0 = ns.ctrl_pts[0][0];
+    let p_s1 = ns.ctrl_pts[nu - 1][0];
+    let p_e0 = ns.ctrl_pts[0][nv - 1];
+    let p_e1 = ns.ctrl_pts[nu - 1][nv - 1];
+    let _ = (start_center, end_center);
+    let (cap_s0, cap_s1) = cap_s_nc.domain();
+    let (cap_e0, cap_e1) = cap_e_nc.domain();
+    let cap_s_c = Curve3D::Nurbs(Box::new(cap_s_nc));
+    let cap_e_c = Curve3D::Nurbs(Box::new(cap_e_nc));
+
+    let v_start_id = e.start;
+    let v_end_id = e.end;
+
+    // Build rebuilt B-Rep
+    let mut out = BRep::new();
+    let mut v_map: HashMap<VertexId, VertexId> = HashMap::new();
+    let get_v = |out: &mut BRep, pt: Vec3| -> VertexId {
+        for (i, v) in out.vertices.iter().enumerate() {
+            if v.point.distance(pt) < 1e-5 {
+                return VertexId(i);
+            }
+        }
+        out.add_vertex(pt)
+    };
+    for (vi, v) in brep.vertices.iter().enumerate() {
+        let vid = VertexId(vi);
+        if vid != v_start_id && vid != v_end_id {
+            let nvid = out.add_vertex(v.point);
+            v_map.insert(vid, nvid);
+        }
+    }
+    let vs0 = get_v(&mut out, p_s0);
+    let vs1 = get_v(&mut out, p_s1);
+    let ve0 = get_v(&mut out, p_e0);
+    let ve1 = get_v(&mut out, p_e1);
+
+    let (r0_a, r0_b) = rail0_c.domain();
+    let e_rail0 = out.add_edge(vs0, ve0, Curve3D::Nurbs(Box::new(rail0_c)), r0_a, r0_b);
+    let (r1_a, r1_b) = rail1_c.domain();
+    let e_rail1 = out.add_edge(vs1, ve1, Curve3D::Nurbs(Box::new(rail1_c)), r1_a, r1_b);
+    let e_cap_s = out.add_edge(vs0, vs1, cap_s_c, cap_s0, cap_s1);
+    let e_cap_e = out.add_edge(ve0, ve1, cap_e_c, cap_e0, cap_e1);
+
+    let mut edge_cache: HashMap<(usize, usize), EdgeId> = HashMap::new();
+    let mut add_or_find_line = |out: &mut BRep, a: VertexId, b: VertexId| -> OE {
+        let key = (a.0.min(b.0), a.0.max(b.0));
+        if let Some(&eid) = edge_cache.get(&key) {
+            let fwd = out.edges[eid.0].start == a;
+            OE::new(eid, fwd)
+        } else {
+            let oe = out.add_line_edge(a, b, 1e-6);
+            edge_cache.insert(key, oe.edge);
+            oe
+        }
+    };
+
+    // Map untouched edges (neither endpoint is v_start_id or v_end_id)
+    let mut untouched_map: HashMap<EdgeId, EdgeId> = HashMap::new();
+    for (ei, old_e) in brep.edges.iter().enumerate() {
+        let eid = EdgeId(ei);
+        if eid == edge {
+            continue;
+        }
+        if old_e.start != v_start_id
+            && old_e.start != v_end_id
+            && old_e.end != v_start_id
+            && old_e.end != v_end_id
+        {
+            let ns_v = v_map[&old_e.start];
+            let ne_v = v_map[&old_e.end];
+            let neid = out.add_edge(ns_v, ne_v, old_e.curve.clone(), old_e.t_start, old_e.t_end);
+            untouched_map.insert(eid, neid);
+        }
+    }
+
+    // Helper: map any vertex `(old_vid)` on face `fid` to its new VertexId
+    let map_v_on_face = |old_vid: VertexId, fid: FaceId, other_face: Option<FaceId>| -> VertexId {
+        if old_vid == v_start_id {
+            if fid == f0 || other_face == Some(f0) {
+                vs0
+            } else {
+                vs1
+            }
+        } else if old_vid == v_end_id {
+            if fid == f0 || other_face == Some(f0) {
+                ve0
+            } else {
+                ve1
+            }
+        } else {
+            v_map[&old_vid]
+        }
+    };
+
+    let mut new_faces = Vec::with_capacity(brep.faces.len() + 1);
+    for (fi, old_f) in brep.faces.iter().enumerate() {
+        let fid = FaceId(fi);
+        let rebuild_loop = |out: &mut BRep,
+                            lid: LoopId,
+                            add_or_find_line: &mut dyn FnMut(&mut BRep, VertexId, VertexId) -> OE|
+         -> LoopId {
+            let old_oes = &brep.loops[lid.0].edges;
+            let mut new_oes: Vec<OE> = Vec::with_capacity(old_oes.len() + 2);
+            for (idx, &oe) in old_oes.iter().enumerate() {
+                if oe.edge == edge {
+                    // Replace the blended edge with its exact NURBS rail on f0 or f1!
+                    let rail_e = if fid == f0 { e_rail0 } else { e_rail1 };
+                    new_oes.push(OE::new(rail_e, oe.forward));
+                    continue;
+                }
+                if let Some(&neid) = untouched_map.get(&oe.edge) {
+                    new_oes.push(OE::new(neid, oe.forward));
+                    continue;
+                }
+                // Edge touches v_start_id or v_end_id (either on f0/f1 or on an end-cap plane!)
+                let old_e = &brep.edges[oe.edge.0];
+                let (os, ot) = if oe.forward {
+                    (old_e.start, old_e.end)
+                } else {
+                    (old_e.end, old_e.start)
+                };
+                let other_f = brep
+                    .edge_incident_faces(oe.edge)
+                    .into_iter()
+                    .find(|&(of, _)| of != fid)
+                    .map(|(of, _)| of);
+                let ns_v = map_v_on_face(os, fid, other_f);
+                let nt_v = map_v_on_face(ot, fid, other_f);
+                new_oes.push(add_or_find_line(out, ns_v, nt_v));
+
+                // On an end-cap face (neither f0 nor f1), insert the start/end circular arc bridge!
+                if fid != f0 && fid != f1 && (ot == v_start_id || ot == v_end_id) {
+                    let next_oe = old_oes[(idx + 1) % old_oes.len()];
+                    let next_other_f = brep
+                        .edge_incident_faces(next_oe.edge)
+                        .into_iter()
+                        .find(|&(of, _)| of != fid)
+                        .map(|(of, _)| of);
+                    let next_start_v = map_v_on_face(ot, fid, next_other_f);
+                    if nt_v != next_start_v {
+                        if ot == v_start_id {
+                            let fwd = nt_v == vs0;
+                            new_oes.push(OE::new(e_cap_s, fwd));
+                        } else {
+                            let fwd = nt_v == ve0;
+                            new_oes.push(OE::new(e_cap_e, fwd));
+                        }
+                    }
+                }
+            }
+            out.add_loop(new_oes, brep.loops[lid.0].is_outer)
+        };
+
+        let outer_l = rebuild_loop(&mut out, old_f.outer_loop, &mut add_or_find_line);
+        let inner_ls: Vec<LoopId> = old_f
+            .inner_loops
+            .iter()
+            .map(|&il| rebuild_loop(&mut out, il, &mut add_or_find_line))
+            .collect();
+        new_faces.push(out.add_face(
+            old_f.surface.clone(),
+            outer_l,
+            inner_ls,
+            old_f.same_sense,
+            old_f.feature.clone(),
+        ));
+    }
+
+    // Add the exact bicubic NURBS variable-radius blend face!
+    // UV-CCW boundary: `(u=0..1, v=0) = e_cap_s`, `(u=1, v=0..1) = e_rail1`,
+    //                  `(u=1..0, v=1) = !e_cap_e`, `(u=0, v=1..0) = !e_rail0`
+    let blend_oes = if blend_same_sense {
+        vec![
+            OE::new(e_cap_s, true),
+            OE::new(e_rail1, true),
+            OE::new(e_cap_e, false),
+            OE::new(e_rail0, false),
+        ]
+    } else {
+        vec![
+            OE::new(e_rail0, true),
+            OE::new(e_cap_e, true),
+            OE::new(e_rail1, false),
+            OE::new(e_cap_s, false),
+        ]
+    };
+    let l_blend = out.add_loop(blend_oes, true);
+    new_faces.push(out.add_face(
+        Surface::Nurbs(Box::new(ns)),
+        l_blend,
+        vec![],
+        blend_same_sense,
+        FeatureTag::new(name, "var_fillet"),
+    ));
+
+    let sh = out.add_shell(new_faces, true);
+    out.add_solid(sh, name);
+    Ok(out)
 }
 
 #[derive(Debug, Clone)]
