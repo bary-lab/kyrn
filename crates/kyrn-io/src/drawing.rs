@@ -2102,57 +2102,72 @@ pub fn export_assembly_exploded_bom_svg(
         )
     };
 
-    // Emit one ISO 6433 balloon per unique BOM item anchored cleanly on a visible front surface point
-    let mut balloon_targets: Vec<(usize, f64, f64, &str)> = Vec::new();
+    // Emit one ISO 6433 balloon per unique BOM item anchored cleanly on the side closest to its
+    // exterior silhouette (minimizing leader length and preventing leader-line crossings!).
+    let mut left_targets: Vec<(usize, f64, f64)> = Vec::new();
+    let mut right_targets: Vec<(usize, f64, f64)> = Vec::new();
     for row in bom_rows {
-        let mut best: Option<(f64, f64)> = None;
+        let mut left_cand: Option<(f64, f64)> = None;
+        let mut right_cand: Option<(f64, f64)> = None;
         for (p, (_, bb, cen, _)) in parts.iter().zip(part_data.iter()) {
             if p.item_no != row.item_no {
                 continue;
             }
-            // Anchor on lower-front rim for bottom-exploded bodies, outer front rim otherwise
             let z_anchor = if p.explode_offset.z < -5.0 {
-                bb.min.z + (bb.size().z * 0.22).min(5.0)
+                bb.min.z + (bb.size().z * 0.28).min(5.0)
             } else {
                 cen.z
             };
-            let anchor3 = Vec3::new(cen.x + bb.size().x * 0.24, cen.y - bb.size().y * 0.14, z_anchor);
-            let (sx, sy) = iso_map(iso_view.project(anchor3));
-            if best.is_none_or(|(bx, _)| sx > bx) {
-                best = Some((sx, sy));
+            let a_left = Vec3::new(cen.x - bb.size().x * 0.20, cen.y - bb.size().y * 0.12, z_anchor);
+            let a_right = Vec3::new(cen.x + bb.size().x * 0.20, cen.y - bb.size().y * 0.12, z_anchor);
+            let (lx, ly) = iso_map(iso_view.project(a_left));
+            let (rx, ry) = iso_map(iso_view.project(a_right));
+            if left_cand.is_none_or(|(bx, _)| lx < bx) {
+                left_cand = Some((lx, ly));
+            }
+            if right_cand.is_none_or(|(bx, _)| rx > bx) {
+                right_cand = Some((rx, ry));
             }
         }
-        if let Some((sx, sy)) = best {
-            balloon_targets.push((row.item_no, sx, sy, row.part_name));
+        if let (Some((lx, ly)), Some((rx, ry))) = (left_cand, right_cand) {
+            let d_left = (lx - 96.0).abs();
+            let d_right = (672.0 - rx).abs();
+            // Assign to nearest margin; break near-ties by balancing column count
+            let go_right = if (d_left - d_right).abs() < 45.0 {
+                right_targets.len() <= left_targets.len()
+            } else {
+                d_right < d_left
+            };
+            if go_right {
+                right_targets.push((row.item_no, rx, ry));
+            } else {
+                left_targets.push((row.item_no, lx, ly));
+            }
         }
     }
-    // Sort top-to-bottom in SVG screen Y so leader lines never cross!
-    balloon_targets.sort_by(|a, b| a.2.total_cmp(&b.2));
 
-    let mut left_ys: Vec<f64> = Vec::new();
-    let mut right_ys: Vec<f64> = Vec::new();
-    svg.push_str("<g>\n");
-    for (idx, (item_no, ax, ay, _name)) in balloon_targets.into_iter().enumerate() {
-        let go_right = idx % 2 == 0;
+    // Sort each column strictly top-to-bottom in SVG screen Y so leader lines NEVER cross!
+    let emit_column = |svg: &mut String, mut col: Vec<(usize, f64, f64)>, go_right: bool| {
+        col.sort_by(|a, b| a.2.total_cmp(&b.2));
         let bx = if go_right { 672.0 } else { 96.0 };
-        let used = if go_right { &mut right_ys } else { &mut left_ys };
-        let mut by = ay.clamp(92.0, 910.0);
-        while used.iter().any(|&py| (py - by).abs() < 42.0) {
-            by += 44.0;
-        }
-        by = by.clamp(92.0, 922.0);
-        used.push(by);
-
         let r = 14.0_f64;
         let lx = if go_right { bx - r } else { bx + r };
-        svg.push_str(&format!(
-            "<line class=\"leader\" x1=\"{ax:.1}\" y1=\"{ay:.1}\" x2=\"{lx:.1}\" y2=\"{by:.1}\"/>\n\
-             <circle cx=\"{ax:.1}\" cy=\"{ay:.1}\" r=\"2.6\" fill=\"#0f172a\"/>\n\
-             <circle class=\"balloon\" cx=\"{bx:.1}\" cy=\"{by:.1}\" r=\"{r:.1}\"/>\n\
-             <text class=\"balloon-txt\" x=\"{bx:.1}\" y=\"{:.1}\" text-anchor=\"middle\">{item_no}</text>\n",
-            by + 4.2
-        ));
-    }
+        let mut prev_y = 64.0_f64;
+        for (item_no, ax, ay) in col {
+            let by = ay.clamp(92.0, 916.0).max(prev_y + 44.0).min(922.0);
+            prev_y = by;
+            svg.push_str(&format!(
+                "<line class=\"leader\" x1=\"{ax:.1}\" y1=\"{ay:.1}\" x2=\"{lx:.1}\" y2=\"{by:.1}\"/>\n\
+                 <circle cx=\"{ax:.1}\" cy=\"{ay:.1}\" r=\"2.6\" fill=\"#0f172a\"/>\n\
+                 <circle class=\"balloon\" cx=\"{bx:.1}\" cy=\"{by:.1}\" r=\"{r:.1}\"/>\n\
+                 <text class=\"balloon-txt\" x=\"{bx:.1}\" y=\"{:.1}\" text-anchor=\"middle\">{item_no}</text>\n",
+                by + 4.2
+            ));
+        }
+    };
+    svg.push_str("<g>\n");
+    emit_column(&mut svg, left_targets, false);
+    emit_column(&mut svg, right_targets, true);
     svg.push_str(&format!(
         "<text class=\"view-lbl\" x=\"48.0\" y=\"56.0\">EXPLODED ISOMETRIC ASSEMBLY (FACTOR {:.2}×, ISO 6433 BALLOONS)</text>\n</g>\n",
         explode_factor

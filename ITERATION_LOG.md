@@ -489,3 +489,31 @@ Tracking every autonomous local milestone (`v0.1.0` → `v1.0.0` → `v2.0.0` �
     - Added `docs/gallery/10_planetary_gearbox_exploded_bom.png` (multi-body BVH HLR exploded isometric + ISO 6433 balloons + BOM table) & `docs/gallery/10_planetary_gearbox_exploded_quad.png` (4-view exploded PBR + cutaway).
     - Binary footprints (`release-lite`, 0 external crates, `#![forbid(unsafe_code)]`, `libSystem.B.dylib` only): **1,186,064 bytes (`1.13 MiB`)** full / **1,068,992 bytes (`1.02 MiB`)** `kyrn-lite`.
 - **Checks:** Added `crates/kyrn-cli/tests/v45_engineering_suite.rs` (3 test suites) + `watch::tests::test_watch_server_endpoints_and_live_hot_reload` (1 test suite); `cargo clippy --workspace --all-targets -- -D warnings` (full + `--no-default-features --features lite`) and `RUSTFLAGS="-D warnings" cargo test --workspace --quiet` — **85/85 tests passed**, zero warnings, zero hardcoded local path leaks.
+
+
+
+## v4.6.0 — Automated Pure-Analytic B-Rep DFM Auditor (`kyrn dfm`), ISO / DIN Standard Mechanical Hardware Library, Multi-Axis Exploded Drawings & Showcase 11 Pillow Block Bearing Assembly
+- **Deliverables:**
+  - **Automated Pure-Analytic B-Rep DFM Auditor (`crates/kyrn-ops/src/dfm.rs`, `kyrn dfm`, `kyrn eval`, MCP `kyrn_eval`):**
+    - Implemented `run_dfm_audit` & `run_assembly_dfm_audit` across 4 manufacturing processes (`cnc`, `fdm`, `sla`, `sheet`) returning a `0–100` manufacturability score, structured `PASS`/`WARN`/`FAIL` findings, exact measured metrics, and concrete fix suggestions:
+      - Opposing-normal multi-point minimum wall thickness check (`< 1.0 mm` CNC / `< 0.8 mm` FDM / `< 0.6 mm` SLA / `< 0.5 mm` Sheet, rejecting 45° chamfer grazing hits).
+      - CNC sharp vertical internal concave corner detection + 72-bin coaxial cylinder angular-coverage classification distinguishing full drilled bores from internal pocket corner fillets (`depth / R > 6` deep-pocket ratio) + 6-direction orthogonal accessibility / undercut check.
+      - Exact analytic 3D-printing overhang area (`> 45°` downward normal vs `+Z` build plate, excluding build-plate-seated base faces).
+      - Coaxial deep-hole aspect ratio (`L / D > 8`) & process-specific minimum hole diameter checks.
+      - Sheet Metal DIN 6935 bend-radius (`R_in < t`) & hole-to-bend tangent clearance (`< 2t + R`) checks (both exact `FlatPattern` & pure B-Rep fallback).
+    - Exposed via `kyrn dfm <file.kyrn> [--process cnc|fdm|sla|sheet] [--json]`, integrated into `kyrn eval` (single part + multi-body assembly JSON & summary), and exposed in Slim MCP `kyrn_eval` (`process` parameter) so AI CAD agents close the loop on manufacturability automatically!
+  - **ISO / DIN Standard Mechanical Hardware DSL Library (`crates/kyrn-ops/src/hardware.rs` + `crates/kyrn-dsl/src/eval.rs`):**
+    - `iso_bolt(size="M3".."M12", len=...)` — ISO 4762 Socket Head Cap Screw (exact revolved chamfered shank + head + rotated 30° hex socket recess).
+    - `iso_nut(size="M3".."M12")` — ISO 4032 hex nut with double-sided 45° chamfered through-bore & clash-free thread pitch clearance.
+    - `iso_washer(size="M3".."M12")` — ISO 7089 Form A flat washer.
+    - `ball_bearing(code="608"|"6000"|"6001"|"6200"|"6201"|"6202"|"6204"|"6205")` — ISO 15 Deep-Groove Ball Bearing with chamfered inner/outer races, central retainer cage, and exact `SPHERICAL_SURFACE` rolling balls (`VALID & WATERTIGHT`, `genus = 1`, `FACETED_BREP = 0`).
+    - `keyway_shaft(d=..., len=..., key_w=..., key_d=..., key_len=...)` — DIN 6885-A chamfered shaft with round-ended parallel keyway slot along `+frame.y` (seam-free!).
+  - **Multi-Axis Kinematic Exploded Assemblies & Non-Crossing ISO 6433 Balloons (`kyrn-ops/src/assembly.rs`, `kyrn-io/src/drawing.rs`):**
+    - Enhanced `Assembly::explode_offsets` with dominant cylinder-axis detection so horizontal shafts/bearings telescope cleanly out the front (`-Y`) while off-center vertical fastener stacks (washers -> bolts `+Z`, nuts `-Z`) disassemble along their true mounting axes!
+    - Upgraded ISO 6433 callout balloon routing in `export_assembly_exploded_bom_svg` to proximity-based Left/Right exterior column assignment sorted top-to-bottom — eliminating leader-line crossings!
+  - **CI Hygiene Fix (`.github/workflows/ci.yml`):** Removed `tags: ["v*"]` under `on.push` so tag pushes trigger only `release.yml` without duplicating macOS CI runs.
+  - **Flagship Showcase 11 (`examples/11_pillow_block_bearing_assembly.kyrn`) & Binary Footprints (`v4.6.0`):**
+    - 9-body CNC UCP204 Pillow Block Bearing Assembly (`pillow_block_housing` + `ball_bearing("6204")` + `keyway_shaft` + 2× M8 SHCS bolts/washers/nuts): built in `27 ms`, ALL 9 bodies `VALID & WATERTIGHT`, `0 hard clashes` across 13 mating pairs, `STEP AP242 valid=true & FACETED_BREP=0`, CNC DFM `100/100 PASS` on housing/bearing/shaft/washers/nuts (`96/100` aggregate, 0 fails).
+    - Rendered & visually verified `docs/gallery/11_pillow_block_quad.png` and `docs/gallery/11_pillow_block_exploded_bom.png`.
+    - Binary footprints (`release-lite`, 0 external crates, `#![forbid(unsafe_code)]`): **1,252,384 bytes (`1.19 MiB`)** full / **1,118,784 bytes (`1.07 MiB`)** `kyrn-lite` (`<= 1.10 MiB` budget!).
+- **Checks:** Added `crates/kyrn-cli/tests/v46_dfm_hardware_suite.rs` (7 test suites verifying all 5 DFM rules, all 7 metric fastener sizes, all 8 ISO 15 ball bearings, DIN 6885 keyed shaft, Showcase 11, and `kyrn dfm`/`kyrn eval` CLI JSON); `cargo clippy --workspace --all-targets -- -D warnings` (full + `--no-default-features` + `--no-default-features --features lite`) and `RUSTFLAGS="-D warnings" cargo test --workspace --quiet` — **92/92 tests passed**, zero warnings, zero hardcoded local path leaks.

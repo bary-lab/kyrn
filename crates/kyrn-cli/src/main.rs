@@ -18,7 +18,7 @@ use kyrn_io::{
 };
 use kyrn_ops::{
     bom_items_to_csv, bom_items_to_json, bom_items_to_markdown, density_g_cm3, material_step_rgb,
-    single_part_bom, Assembly, ClashStatus,
+    run_assembly_dfm_audit, run_dfm_audit, single_part_bom, Assembly, ClashStatus, DfmProcess,
 };
 use std::env;
 use std::fs;
@@ -38,7 +38,8 @@ fn print_help() {
                                   [--html viewer.html]\n\
                                   [--png out.png] [--quad out_quad.png]\n\
                                   [--material aluminum|steel|titanium|blue|brass]\n\
-           kyrn eval  <file.kyrn> [--material aluminum|steel|titanium] [--min-wall 1.5] [--json]\n\
+           kyrn eval  <file.kyrn> [--material aluminum|steel|titanium] [--min-wall 1.5] [--process cnc|fdm|sla|sheet] [--json]\n\
+           kyrn dfm   <file.kyrn> [--process cnc|fdm|sla|sheet] [--json]\n\
            kyrn view  <file.kyrn> -o <viewer.html> [--explode 0.6] [--material aluminum|...]\n\
            kyrn watch <file.kyrn> [--port 4175] [--explode 0.0] [--material aluminum|...]\n\
            kyrn render <file.kyrn> -o <out.png> [--quad] [--explode 0.6] [--width 800] [--height 600]\n\
@@ -62,6 +63,7 @@ fn main() {
     let res = match args[0].as_str() {
         "build" => cmd_build(&args[1..]),
         "eval" => cmd_eval(&args[1..]),
+        "dfm" => cmd_dfm(&args[1..]),
         "view" => cmd_view(&args[1..]),
         "watch" => cmd_watch(&args[1..]),
         "render" => cmd_render(&args[1..]),
@@ -497,11 +499,12 @@ fn cmd_watch(args: &[String]) -> Result<(), String> {
 
 fn cmd_eval(args: &[String]) -> Result<(), String> {
     if args.is_empty() {
-        return Err("Usage: kyrn eval <file.kyrn> [--material aluminum] [--min-wall 1.5] [--json]".to_string());
+        return Err("Usage: kyrn eval <file.kyrn> [--material aluminum] [--min-wall 1.5] [--process cnc|fdm|sla|sheet] [--json]".to_string());
     }
     let src = load_script(&args[0])?;
     let mut material = "aluminum".to_string();
     let mut min_wall = 1.5_f64;
+    let mut process_override: Option<DfmProcess> = None;
     let mut as_json = false;
     let mut i = 1;
     while i < args.len() {
@@ -518,6 +521,11 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
                     min_wall = v.parse().map_err(|_| "invalid --min-wall")?;
                 }
             }
+            "--process" => {
+                i += 1;
+                let p = args.get(i).ok_or("Missing --process value")?;
+                process_override = Some(DfmProcess::parse(p)?);
+            }
             "--json" => as_json = true,
             other => return Err(format!("Unknown flag '{other}'")),
         }
@@ -525,15 +533,82 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
     }
 
     let out = eval_script(&src)?;
+    let proc = process_override.unwrap_or_else(|| {
+        if out.flat_pattern.is_some() {
+            DfmProcess::Sheet
+        } else {
+            DfmProcess::Cnc
+        }
+    });
     if let Some(ref asm) = out.assembly {
-        print_assembly_eval(asm, as_json);
+        print_assembly_eval(asm, proc, as_json);
         return Ok(());
     }
-    let audit = run_engineering_audit(&out.solid, Some(SolidId(0)), &out.part_name, &material, min_wall);
+    let audit = run_engineering_audit(
+        &out.solid,
+        Some(SolidId(0)),
+        &out.part_name,
+        &material,
+        min_wall,
+        proc,
+        out.flat_pattern.as_ref(),
+    );
     if as_json {
         println!("{}", audit.to_json());
     } else {
         print!("{}", audit.to_pretty_summary());
+    }
+    Ok(())
+}
+
+fn cmd_dfm(args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err("Usage: kyrn dfm <file.kyrn> [--process cnc|fdm|sla|sheet] [--json]".to_string());
+    }
+    let src = load_script(&args[0])?;
+    let mut process_override: Option<DfmProcess> = None;
+    let mut as_json = false;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--process" | "-p" => {
+                i += 1;
+                let p = args.get(i).ok_or("Missing --process value")?;
+                process_override = Some(DfmProcess::parse(p)?);
+            }
+            "--json" => as_json = true,
+            other => return Err(format!("Unknown dfm flag '{other}'")),
+        }
+        i += 1;
+    }
+    let out = eval_script(&src)?;
+    let proc = process_override.unwrap_or_else(|| {
+        if out.flat_pattern.is_some() {
+            DfmProcess::Sheet
+        } else {
+            DfmProcess::Cnc
+        }
+    });
+    if let Some(ref asm) = out.assembly {
+        let rep = run_assembly_dfm_audit(asm, proc);
+        if as_json {
+            println!("{}", rep.to_json());
+        } else {
+            print!("{}", rep.to_pretty_summary());
+        }
+        return Ok(());
+    }
+    let rep = run_dfm_audit(
+        &out.solid,
+        Some(SolidId(0)),
+        &out.part_name,
+        proc,
+        out.flat_pattern.as_ref(),
+    );
+    if as_json {
+        println!("{}", rep.to_json());
+    } else {
+        print!("{}", rep.to_pretty_summary());
     }
     Ok(())
 }
@@ -1011,9 +1086,10 @@ fn finish_assembly_build(
     Ok(())
 }
 
-fn print_assembly_eval(asm: &Assembly, as_json: bool) {
+fn print_assembly_eval(asm: &Assembly, process: DfmProcess, as_json: bool) {
     let (total_vol, total_mass, com) = asm.mass_summary();
     let clashes = asm.check_clashes();
+    let dfm = run_assembly_dfm_audit(asm, process);
     let hard_clashes = clashes
         .iter()
         .filter(|c| c.status == ClashStatus::HardClash)
@@ -1066,7 +1142,7 @@ fn print_assembly_eval(asm: &Assembly, as_json: bool) {
             })
             .collect();
         println!(
-            r#"{{"assembly":"{}","bodies":{},"all_valid":{},"total_volume_mm3":{:.3},"total_mass_g":{:.3},"centroid_mm":[{:.3},{:.3},{:.3}],"step_ap242":{{"valid":{},"bodies":{},"faceted_breps":{},"faces":{}}},"hard_clashes":{},"clashes":[{}],"parts":[{}]}}"#,
+            r#"{{"assembly":"{}","bodies":{},"all_valid":{},"total_volume_mm3":{:.3},"total_mass_g":{:.3},"centroid_mm":[{:.3},{:.3},{:.3}],"step_ap242":{{"valid":{},"bodies":{},"faceted_breps":{},"faces":{}}},"hard_clashes":{},"clashes":[{}],"dfm":{},"parts":[{}]}}"#,
             asm.name,
             asm.parts.len(),
             all_valid,
@@ -1081,6 +1157,7 @@ fn print_assembly_eval(asm: &Assembly, as_json: bool) {
             step_audit.advanced_faces,
             hard_clashes,
             clash_json.join(","),
+            dfm.to_json(),
             parts_json.join(",")
         );
     } else {
@@ -1126,6 +1203,12 @@ fn print_assembly_eval(asm: &Assembly, as_json: bool) {
             "  Clash Audit:   {} hard clash(es) across {} mating/proximal pairs",
             hard_clashes,
             clashes.len()
+        );
+        println!(
+            "  DFM Score:     {}/100 ({}) [{}]",
+            dfm.score,
+            dfm.status.as_str(),
+            dfm.process.label()
         );
         for c in &clashes {
             println!(

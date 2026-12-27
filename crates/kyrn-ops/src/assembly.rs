@@ -4,8 +4,38 @@
 
 use crate::boolean::intersect;
 use kyrn_brep::{BRep, SolidId};
+use kyrn_geom::Surface;
 use kyrn_math::{BBox3, Frame3, Transform, Vec3};
 use std::f64::consts::PI;
+
+fn dominant_cyl_axis(brep: &BRep) -> Option<Vec3> {
+    let mut w_x = 0.0_f64;
+    let mut w_y = 0.0_f64;
+    let mut w_z = 0.0_f64;
+    for f in &brep.faces {
+        if let Surface::Cylinder { frame, radius } = f.surface {
+            let ax = frame.z;
+            let w = radius.max(0.5);
+            if ax.x.abs() > 0.9 {
+                w_x += w;
+            } else if ax.y.abs() > 0.9 {
+                w_y += w;
+            } else if ax.z.abs() > 0.9 {
+                w_z += w;
+            }
+        }
+    }
+    let best = w_x.max(w_y).max(w_z);
+    if best <= 0.0 {
+        None
+    } else if w_y >= w_x && w_y >= w_z {
+        Some(Vec3::Y)
+    } else if w_x >= w_y && w_x >= w_z {
+        Some(Vec3::X)
+    } else {
+        Some(Vec3::Z)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct AssemblyPart {
@@ -491,6 +521,10 @@ impl Assembly {
         let mut up_parts: Vec<usize> = Vec::new();
         let mut down_parts: Vec<usize> = Vec::new();
         let mut radial_parts: Vec<(usize, usize, Vec3)> = Vec::new();
+        let mut horiz_y_parts: Vec<usize> = Vec::new();
+        let mut horiz_x_parts: Vec<usize> = Vec::new();
+        // Fastener columns seated at off-center (x, y) mounting stations: (station_xy, part_indices)
+        let mut fastener_cols: Vec<((f64, f64), Vec<usize>)> = Vec::new();
 
         for i in 0..n {
             if i == anchor_idx {
@@ -501,9 +535,32 @@ impl Assembly {
                 continue;
             }
             let c = centroids[i];
+            let dom_ax = dominant_cyl_axis(&self.parts[i].brep);
+            if dom_ax.is_some_and(|a| a.y.abs() > 0.9) {
+                horiz_y_parts.push(i);
+                continue;
+            }
+            if dom_ax.is_some_and(|a| a.x.abs() > 0.9) {
+                horiz_x_parts.push(i);
+                continue;
+            }
+
             let xy_dist = (c.x - ac.x).hypot(c.y - ac.y);
             let dz_from_anchor = (c.z - ac.z).abs();
-            // Side-by-side non-coaxial parts explode radially along their XY offset
+            let part_xy = bbs[i].size().x.max(bbs[i].size().y);
+            // Off-center vertical fasteners (bolts/washers/nuts on mounting ears) stack coaxially along +-Z!
+            if xy_dist > xy_span * 0.20 && part_xy < xy_span * 0.35 && dom_ax.is_some_and(|a| a.z.abs() > 0.9) {
+                if let Some((_, list)) = fastener_cols
+                    .iter_mut()
+                    .find(|((sx, sy), _)| (*sx - c.x).hypot(*sy - c.y) < 3.0)
+                {
+                    list.push(i);
+                } else {
+                    fastener_cols.push(((c.x, c.y), vec![i]));
+                }
+                continue;
+            }
+            // Side-by-side non-coaxial large sub-bodies explode radially along their XY offset
             if xy_dist > xy_span * 0.25 && dz_from_anchor < z_span * 0.25 {
                 let r_dir = Vec3::new(c.x - ac.x, c.y - ac.y, 0.0)
                     .try_normalize()
@@ -516,6 +573,73 @@ impl Assembly {
                 down_parts.push(i);
             } else {
                 up_parts.push(i);
+            }
+        }
+
+        // Order horizontal Y-axis coaxial parts (e.g. bearing + shaft in pillow block):
+        // widest outer diameter clears first along -Y (toward isometric front camera), shaft follows!
+        if !horiz_y_parts.is_empty() {
+            horiz_y_parts.sort_by(|&a, &b| {
+                let rad_a = bbs[a].size().x.max(bbs[a].size().z);
+                let rad_b = bbs[b].size().x.max(bbs[b].size().z);
+                rad_b.total_cmp(&rad_a)
+            });
+            let y_gap = (anchor_bb.size().y * 0.95).clamp(28.0, 44.0);
+            let mut cursor_y = anchor_bb.min.y - y_gap;
+            for &idx in &horiz_y_parts {
+                let dy = cursor_y - bbs[idx].max.y;
+                base_offsets[idx] = Vec3::new(0.0, dy, 0.0);
+                cursor_y -= bbs[idx].size().y + y_gap * 0.95;
+            }
+        }
+
+        // Order horizontal X-axis coaxial parts along +X
+        if !horiz_x_parts.is_empty() {
+            horiz_x_parts.sort_by(|&a, &b| {
+                let rad_a = bbs[a].size().y.max(bbs[a].size().z);
+                let rad_b = bbs[b].size().y.max(bbs[b].size().z);
+                rad_b.total_cmp(&rad_a)
+            });
+            let x_gap = (anchor_bb.size().x * 0.55).clamp(18.0, 34.0);
+            let mut cursor_x = anchor_bb.max.x + x_gap;
+            for &idx in &horiz_x_parts {
+                let dx = cursor_x - bbs[idx].min.x;
+                base_offsets[idx] = Vec3::new(dx, 0.0, 0.0);
+                cursor_x += bbs[idx].size().x + x_gap * 0.9;
+            }
+        }
+
+        // Stack vertical off-center fastener columns along +Z (washers -> bolts) and -Z (nuts)
+        let f_gap = (z_span * 0.24).clamp(14.0, 26.0);
+        for (_, col) in fastener_cols {
+            let mut col_up: Vec<usize> = Vec::new();
+            let mut col_dn: Vec<usize> = Vec::new();
+            for idx in col {
+                if centroids[idx].z < anchor_bb.min.z + 1.0 {
+                    col_dn.push(idx);
+                } else {
+                    col_up.push(idx);
+                }
+            }
+            // Washers (smaller Z height / lower top) lift first, bolts lift cleanly above washers!
+            col_up.sort_by(|&a, &b| bbs[a].max.z.total_cmp(&bbs[b].max.z));
+            let base_top = col_up
+                .iter()
+                .map(|&idx| bbs[idx].max.z)
+                .fold(anchor_bb.min.z, f64::max);
+            let mut cur_z = base_top + f_gap * 1.1;
+            for idx in col_up {
+                let dz = cur_z - bbs[idx].min.z;
+                base_offsets[idx] = Vec3::new(0.0, 0.0, dz);
+                cur_z += bbs[idx].size().z + f_gap;
+            }
+
+            col_dn.sort_by(|&a, &b| bbs[b].min.z.total_cmp(&bbs[a].min.z));
+            let mut cur_dn = anchor_bb.min.z - f_gap * 1.2;
+            for idx in col_dn {
+                let dz = cur_dn - bbs[idx].max.z;
+                base_offsets[idx] = Vec3::new(0.0, 0.0, dz);
+                cur_dn -= bbs[idx].size().z + f_gap;
             }
         }
 

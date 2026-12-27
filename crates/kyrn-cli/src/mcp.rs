@@ -15,7 +15,7 @@ use kyrn_io::{
     export_step, export_step_assembly_styled, export_stl_binary, export_svg_4view,
     export_svg_4view_section, StepAssemblyPart, StepSchema, ViewerPart,
 };
-use kyrn_ops::{material_step_rgb, ClashStatus};
+use kyrn_ops::{material_step_rgb, run_assembly_dfm_audit, ClashStatus, DfmProcess};
 use kyrn_sketch::{Constraint, Sketch};
 use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
@@ -83,7 +83,7 @@ pub fn run_mcp_stdio() {
 fn slim_5_tools_schema() -> &'static str {
     concat!(
         r#"{"name":"kyrn_build","description":"Execute a .kyrn parametric B-Rep CAD script (with incremental feature-tree cache) and export STEP AP214/AP242, STL, 3MF, GLB, DXF, flat-pattern DXF, SVG/Section A-A SVG, interactive HTML5 3D viewer, or PNG.","inputSchema":{"type":"object","properties":{"script":{"type":"string"},"step_path":{"type":"string"},"ap242":{"type":"boolean"},"stl_path":{"type":"string"},"threemf_path":{"type":"string"},"glb_path":{"type":"string"},"dxf_path":{"type":"string"},"flat_dxf_path":{"type":"string"},"svg_path":{"type":"string"},"section_svg_path":{"type":"string"},"html_path":{"type":"string"},"png_path":{"type":"string"}},"required":["script"]}},"#,
-        r#"{"name":"kyrn_eval","description":"Run exact engineering audit: analytic volume, mass, centroid, inertia, Euler topology, STEP conformance, min wall thickness, and CNC accessibility.","inputSchema":{"type":"object","properties":{"script":{"type":"string"},"material":{"type":"string"},"min_wall_mm":{"type":"number"}},"required":["script"]}},"#,
+        r#"{"name":"kyrn_eval","description":"Run exact engineering + DFM audit: analytic volume, mass, centroid, inertia, Euler topology, STEP check, wall thickness, CNC/FDM/SLA/Sheet DFM score & fix suggestions.","inputSchema":{"type":"object","properties":{"script":{"type":"string"},"material":{"type":"string"},"min_wall_mm":{"type":"number"},"process":{"type":"string","enum":["cnc","fdm","sla","sheet"]}},"required":["script"]}},"#,
         r#"{"name":"kyrn_render","description":"Render studio PBR + B-Rep feature-edge PNG (single view or 4-view quad sheet with cutaway section).","inputSchema":{"type":"object","properties":{"script":{"type":"string"},"out_path":{"type":"string"},"quad":{"type":"boolean"},"material":{"type":"string"},"camera":{"type":"string"}},"required":["script","out_path"]}},"#,
         r#"{"name":"kyrn_inspect","description":"Inspect B-Rep analytic faces and edges (surface types, radii, normals, coordinates) to guide semantic fillet/hole selection.","inputSchema":{"type":"object","properties":{"script":{"type":"string"}},"required":["script"]}},"#,
         r#"{"name":"kyrn_sketch_solve","description":"Solve a 2D parametric constrained sketch (points, lines, circles, horizontal, vertical, parallel, perpendicular, tangent, distance, radius, angle) and return solved coordinates, DOF, and SVG.","inputSchema":{"type":"object","properties":{"points":{"type":"array"},"lines":{"type":"array"},"circles":{"type":"array"},"constraints":{"type":"array"}},"required":["points"]}}"#
@@ -236,6 +236,16 @@ fn dispatch_tool(tool: &str, args: Option<&Json>) -> Result<String, String> {
                 .and_then(|v| v.as_f64())
                 .unwrap_or(1.5);
             let out = eval_script_cached(script)?;
+            let proc = match args.get("process").and_then(|v| v.as_str()) {
+                Some(p) => DfmProcess::parse(p)?,
+                None => {
+                    if out.flat_pattern.is_some() {
+                        DfmProcess::Sheet
+                    } else {
+                        DfmProcess::Cnc
+                    }
+                }
+            };
             if let Some(ref asm) = out.assembly {
                 let (total_vol, total_mass, com) = asm.mass_summary();
                 let clashes = asm.check_clashes();
@@ -243,8 +253,9 @@ fn dispatch_tool(tool: &str, args: Option<&Json>) -> Result<String, String> {
                     .iter()
                     .filter(|c| c.status == ClashStatus::HardClash)
                     .count();
+                let dfm = run_assembly_dfm_audit(asm, proc);
                 return Ok(format!(
-                    r#"{{"assembly":"{}","bodies":{},"total_volume_mm3":{:.3},"total_mass_g":{:.3},"centroid_mm":[{:.3},{:.3},{:.3}],"hard_clashes":{},"checked_pairs":{}}}"#,
+                    r#"{{"assembly":"{}","bodies":{},"total_volume_mm3":{:.3},"total_mass_g":{:.3},"centroid_mm":[{:.3},{:.3},{:.3}],"hard_clashes":{},"checked_pairs":{},"dfm":{}}}"#,
                     escape_str(&asm.name),
                     asm.parts.len(),
                     total_vol,
@@ -253,11 +264,19 @@ fn dispatch_tool(tool: &str, args: Option<&Json>) -> Result<String, String> {
                     com.y,
                     com.z,
                     hard,
-                    clashes.len()
+                    clashes.len(),
+                    dfm.to_json()
                 ));
             }
-            let audit =
-                run_engineering_audit(&out.solid, Some(SolidId(0)), &out.part_name, material, min_wall);
+            let audit = run_engineering_audit(
+                &out.solid,
+                Some(SolidId(0)),
+                &out.part_name,
+                material,
+                min_wall,
+                proc,
+                out.flat_pattern.as_ref(),
+            );
             Ok(audit.to_json())
         }
         "kyrn_render" => {

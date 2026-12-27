@@ -9,6 +9,7 @@ use kyrn_brep::{BRep, FaceId, MassProperties, SolidId, TopologyReport};
 use kyrn_geom::{Surface, SurfaceKind};
 use kyrn_io::{export_step, import_step, validate_step, StepAudit, StepSchema};
 use kyrn_math::Vec3;
+use kyrn_ops::{run_dfm_audit, DfmProcess, DfmReport, DfmSeverity, FlatPattern};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone)]
@@ -48,6 +49,7 @@ pub struct EngineeringAudit {
     pub step_roundtrip_vol_err: Option<f64>,
     pub wall_thickness: WallThicknessAudit,
     pub cnc: CncAccessibilityAudit,
+    pub dfm: DfmReport,
 }
 
 pub fn material_density(name: &str) -> (&'static str, f64) {
@@ -66,6 +68,8 @@ pub fn run_engineering_audit(
     part_name: &str,
     material: &str,
     min_wall_threshold_mm: f64,
+    process: DfmProcess,
+    flat_pattern: Option<&FlatPattern>,
 ) -> EngineeringAudit {
     let (mat_label, density) = material_density(material);
     let bb = brep.bbox();
@@ -230,6 +234,8 @@ pub fn run_engineering_audit(
 
     let _ = SurfaceKind::Plane;
 
+    let dfm = run_dfm_audit(brep, solid_id, part_name, process, flat_pattern);
+
     EngineeringAudit {
         part_name: part_name.to_string(),
         material_name: mat_label.to_string(),
@@ -260,6 +266,7 @@ pub fn run_engineering_audit(
             recommended_max_tool_d_mm,
             grade,
         },
+        dfm,
     }
 }
 
@@ -348,7 +355,8 @@ impl EngineeringAudit {
                 "    \"min_concave_fillet_r_mm\": {},\n",
                 "    \"recommended_max_tool_d_mm\": {},\n",
                 "    \"grade\": \"{}\"\n",
-                "  }}\n",
+                "  }},\n",
+                "  \"dfm\": {}\n",
                 "}}"
             ),
             crate::json::escape_str(&self.part_name),
@@ -412,6 +420,7 @@ impl EngineeringAudit {
             min_r_json,
             tool_d_json,
             self.cnc.grade,
+            self.dfm.to_json(),
         )
     }
 
@@ -430,7 +439,7 @@ impl EngineeringAudit {
             Some(d) => format!(" | max_endmill=Ø{d:.1}mm"),
             None => String::new(),
         };
-        format!(
+        let mut out = format!(
             "=== Kyrn Engineering Audit: {} ===\n\
              Material       : {} ({:.2} g/cm3)\n\
              Bounding Box   : {:.2} x {:.2} x {:.2} mm\n\
@@ -441,7 +450,8 @@ impl EngineeringAudit {
              Surface Gaps   : vert-edge={:.2e} mm | edge-surf={:.2e} mm\n\
              STEP AP242     : {} (entities={}, FACETED_BREP={}, {}, surfaces=[{}])\n\
              Wall Thickness : min={:.2} mm | median={:.2} mm | samples={} | threshold={:.2} mm -> {}\n\
-             CNC DFM Audit  : 3-axis={:.1}% | 2-setup={:.1}% | 6-side={:.1}% | undercuts={}{} | {}\n",
+             CNC DFM Audit  : 3-axis={:.1}% | 2-setup={:.1}% | 6-side={:.1}% | undercuts={}{} | {}\n\
+             DFM Score      : {}/100 ({}) [{}]\n",
             self.part_name,
             self.material_name,
             self.density_g_cm3,
@@ -483,6 +493,23 @@ impl EngineeringAudit {
             self.cnc.undercut_faces,
             tool_str,
             self.cnc.grade,
-        )
+            self.dfm.score,
+            self.dfm.status.as_str(),
+            self.dfm.process.label(),
+        );
+        for f in &self.dfm.findings {
+            if f.severity != DfmSeverity::Pass {
+                out.push_str(&format!(
+                    "  DFM [{:<4}] {}: {}\n",
+                    f.severity.as_str(),
+                    f.check,
+                    f.message
+                ));
+                if let Some(ref s) = f.suggestion {
+                    out.push_str(&format!("         FIX -> {s}\n"));
+                }
+            }
+        }
+        out
     }
 }

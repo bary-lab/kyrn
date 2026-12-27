@@ -4,14 +4,15 @@ use kyrn_geom::{Curve3D, NurbsCurve, SurfaceKind};
 use kyrn_math::{Frame3, Transform, Vec2, Vec3};
 use kyrn_ops::{
     add_hole, chamfer_edges, chamfer_edges_angle, chamfer_edges_asymmetric, draft_solid,
-    extrude_profile, fillet_edge_variable_radius, fillet_edges, intersect, loft_profiles, make_box,
-    make_cone, make_cylinder, make_helical_gear, make_helical_spring, make_hole_tool,
-    make_internal_ring_gear, make_iso_metric_thread, make_sheet_metal_part, make_sphere,
-    make_torus, mirror_solid, pattern_circular_subtract, pattern_circular_union,
-    pattern_linear_subtract, pattern_linear_union, revolve_profile, shell_solid, subtract,
-    sweep_helix, sweep_pipe_polyline, sweep_profile, union, Assembly, BendFlange, EdgeQuery,
-    EdgeSelector, ExtrudeOptions, FaceQuery, FaceSelector, FlatPattern, HoleSpec, RevolveOptions,
-    SheetHole, SheetMetalSpec,
+    extrude_profile, fillet_edge_variable_radius, fillet_edges, intersect, loft_profiles,
+    make_ball_bearing, make_box, make_cone, make_cylinder, make_helical_gear, make_helical_spring,
+    make_hole_tool, make_internal_ring_gear, make_iso_bolt, make_iso_metric_thread, make_iso_nut,
+    make_iso_washer, make_keyway_shaft, make_sheet_metal_part, make_sphere, make_torus,
+    mirror_solid, pattern_circular_subtract, pattern_circular_union, pattern_linear_subtract,
+    pattern_linear_union, revolve_profile, shell_solid, subtract, sweep_helix,
+    sweep_pipe_polyline, sweep_profile, union, Assembly, BendFlange, EdgeQuery, EdgeSelector,
+    ExtrudeOptions, FaceQuery, FaceSelector, FlatPattern, HoleSpec, RevolveOptions, SheetHole,
+    SheetMetalSpec,
 };
 use kyrn_sketch::{involute_gear_loop, Constraint, GearSpec, Loop2D, Profile2D, Sketch};
 use std::collections::HashMap;
@@ -921,6 +922,164 @@ impl Env {
                     "iso_thread",
                 );
                 self.record("iso_thread", &s);
+                Ok(Value::Solid(s))
+            }
+            "iso_bolt" => {
+                let size = match kw.get("size").or_else(|| pos.first()) {
+                    Some(Value::Str(s)) => s.clone(),
+                    None => "M6".to_string(),
+                    Some(other) => {
+                        return Err(format!(
+                            "iso_bolt() size must be a string like \"M6\" (got {})",
+                            other.kind_str()
+                        ))
+                    }
+                };
+                let len = require_positive(
+                    kw.get("len")
+                        .or_else(|| kw.get("length"))
+                        .or_else(|| kw.get("h"))
+                        .or_else(|| pos.get(1))
+                        .map(|v| v.as_num())
+                        .transpose()?
+                        .unwrap_or(20.0),
+                    "len",
+                )?;
+                let at = require_finite_vec3(
+                    kw.get("at")
+                        .and_then(|v| v.as_vec3().ok())
+                        .unwrap_or(Vec3::ZERO),
+                    "at",
+                )?;
+                let axis = parse_axis(&kw, "axis", Vec3::Z)?;
+                let s = make_iso_bolt(Frame3::from_origin_normal(at, axis), &size, len)?;
+                self.record("iso_bolt", &s);
+                Ok(Value::Solid(s))
+            }
+            "iso_nut" => {
+                let size = match kw.get("size").or_else(|| pos.first()) {
+                    Some(Value::Str(s)) => s.clone(),
+                    None => "M6".to_string(),
+                    Some(other) => {
+                        return Err(format!(
+                            "iso_nut() size must be a string like \"M6\" (got {})",
+                            other.kind_str()
+                        ))
+                    }
+                };
+                let at = require_finite_vec3(
+                    kw.get("at")
+                        .and_then(|v| v.as_vec3().ok())
+                        .unwrap_or(Vec3::ZERO),
+                    "at",
+                )?;
+                let axis = parse_axis(&kw, "axis", Vec3::Z)?;
+                let s = make_iso_nut(Frame3::from_origin_normal(at, axis), &size)?;
+                self.record("iso_nut", &s);
+                Ok(Value::Solid(s))
+            }
+            "iso_washer" => {
+                let size = match kw.get("size").or_else(|| pos.first()) {
+                    Some(Value::Str(s)) => s.clone(),
+                    None => "M6".to_string(),
+                    Some(other) => {
+                        return Err(format!(
+                            "iso_washer() size must be a string like \"M6\" (got {})",
+                            other.kind_str()
+                        ))
+                    }
+                };
+                let at = require_finite_vec3(
+                    kw.get("at")
+                        .and_then(|v| v.as_vec3().ok())
+                        .unwrap_or(Vec3::ZERO),
+                    "at",
+                )?;
+                let axis = parse_axis(&kw, "axis", Vec3::Z)?;
+                let s = make_iso_washer(Frame3::from_origin_normal(at, axis), &size)?;
+                self.record("iso_washer", &s);
+                Ok(Value::Solid(s))
+            }
+            "ball_bearing" => {
+                let code = match kw.get("code").or_else(|| pos.first()) {
+                    Some(Value::Str(s)) => s.clone(),
+                    Some(Value::Num(n)) if n.is_finite() && *n > 0.0 => format!("{}", n.round() as u64),
+                    None => "6204".to_string(),
+                    Some(other) => {
+                        return Err(format!(
+                            "ball_bearing() code must be a string like \"6204\" (got {})",
+                            other.kind_str()
+                        ))
+                    }
+                };
+                let at = require_finite_vec3(
+                    kw.get("at")
+                        .and_then(|v| v.as_vec3().ok())
+                        .unwrap_or(Vec3::ZERO),
+                    "at",
+                )?;
+                let axis = parse_axis(&kw, "axis", Vec3::Z)?;
+                let s = make_ball_bearing(Frame3::from_origin_normal(at, axis), &code)?;
+                self.record("ball_bearing", &s);
+                Ok(Value::Solid(s))
+            }
+            "keyway_shaft" => {
+                let d = require_positive(get_num(&pos, &kw, "d", 0)?, "d")?;
+                let len = require_positive(
+                    kw.get("len")
+                        .or_else(|| kw.get("length"))
+                        .or_else(|| kw.get("h"))
+                        .or_else(|| pos.get(1))
+                        .map(|v| v.as_num())
+                        .transpose()?
+                        .unwrap_or(80.0),
+                    "len",
+                )?;
+                let key_w = require_positive(
+                    kw.get("key_w")
+                        .or_else(|| pos.get(2))
+                        .map(|v| v.as_num())
+                        .transpose()?
+                        .unwrap_or(6.0),
+                    "key_w",
+                )?;
+                let key_d = require_positive(
+                    kw.get("key_d")
+                        .or_else(|| pos.get(3))
+                        .map(|v| v.as_num())
+                        .transpose()?
+                        .unwrap_or(3.5),
+                    "key_d",
+                )?;
+                let key_len = require_positive(
+                    kw.get("key_len")
+                        .or_else(|| pos.get(4))
+                        .map(|v| v.as_num())
+                        .transpose()?
+                        .unwrap_or(32.0),
+                    "key_len",
+                )?;
+                let key_offset = kw
+                    .get("key_offset")
+                    .map(|v| require_finite(v.as_num()?, "key_offset"))
+                    .transpose()?;
+                let at = require_finite_vec3(
+                    kw.get("at")
+                        .and_then(|v| v.as_vec3().ok())
+                        .unwrap_or(Vec3::ZERO),
+                    "at",
+                )?;
+                let axis = parse_axis(&kw, "axis", Vec3::Z)?;
+                let s = make_keyway_shaft(
+                    Frame3::from_origin_normal(at, axis),
+                    d,
+                    len,
+                    key_w,
+                    key_d,
+                    key_len,
+                    key_offset,
+                )?;
+                self.record("keyway_shaft", &s);
                 Ok(Value::Solid(s))
             }
             "sheet_metal" | "sheet_bracket" => {

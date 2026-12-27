@@ -4,10 +4,12 @@
 
 pub mod assembly;
 pub mod boolean;
+pub mod dfm;
 pub mod draft_helix;
 pub mod extrude;
 pub mod features;
 pub mod fillet;
+pub mod hardware;
 pub mod primitives;
 pub mod revolve;
 pub mod select;
@@ -20,6 +22,10 @@ pub use assembly::{
     single_part_bom, Assembly, AssemblyPart, BomItem, ClashReport, ClashStatus,
 };
 pub use boolean::{boolean_op, intersect, subtract, union, BoolOp};
+pub use dfm::{
+    run_assembly_dfm_audit, run_dfm_audit, AssemblyDfmReport, DfmFinding, DfmProcess, DfmReport,
+    DfmSeverity,
+};
 pub use draft_helix::{
     draft_solid, make_helical_gear, make_helical_spring, make_internal_ring_gear,
     make_iso_metric_thread, sweep_helix, twist_extrude_loop,
@@ -32,6 +38,11 @@ pub use features::{
 pub use fillet::{
     chamfer_edges, chamfer_edges_angle, chamfer_edges_asymmetric, fillet_edge_variable_radius,
     fillet_edges, BlendKind,
+};
+pub use hardware::{
+    lookup_ball_bearing, lookup_iso_metric, make_ball_bearing, make_iso_bolt, make_iso_nut,
+    make_iso_washer, make_keyway_shaft, BallBearingSpec, IsoMetricSpec, ISO_BEARING_TABLE,
+    ISO_METRIC_TABLE,
 };
 pub use primitives::{make_box, make_cone, make_cylinder, make_sphere, make_torus};
 pub use revolve::{revolve_profile, RevolveOptions};
