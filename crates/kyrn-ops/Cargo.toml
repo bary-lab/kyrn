@@ -3,6 +3,7 @@ name = "kyrn-ops"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 kyrn-math = { path = "../kyrn-math" }

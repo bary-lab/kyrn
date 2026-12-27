@@ -16,6 +16,7 @@ members = [
 version = "4.3.0"
 edition = "2021"
 license = "MIT"
+repository = "https://github.com/bary-lab/kyrn"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
